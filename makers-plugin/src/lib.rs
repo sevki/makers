@@ -524,7 +524,7 @@ pub fn expand_recipe_line(node: &Node, line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_with, Automatics};
+    use super::{Automatics, expand_with};
 
     /// Look `name` up in a small table, so each test says exactly what the
     /// host would have answered.
@@ -551,7 +551,10 @@ mod tests {
     /// reference to `$`.
     #[test]
     fn a_doubled_dollar_is_a_literal() {
-        assert_eq!(expand("echo $$HOME $(CC)", &[("CC", "cc")]), "echo $HOME cc");
+        assert_eq!(
+            expand("echo $$HOME $(CC)", &[("CC", "cc")]),
+            "echo $HOME cc"
+        );
     }
 
     /// Anything the lookup cannot answer survives verbatim. This is the
@@ -597,7 +600,12 @@ mod tests {
     /// truncating: a plugin that traps takes the whole run with it.
     #[test]
     fn malformed_references_survive_intact() {
-        for input in ["cc $(unterminated", "trailing $", "$", "${also unterminated"] {
+        for input in [
+            "cc $(unterminated",
+            "trailing $",
+            "$",
+            "${also unterminated",
+        ] {
             assert_eq!(expand(input, &[]), input, "input: {input:?}");
         }
     }

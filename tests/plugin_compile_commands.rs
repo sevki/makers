@@ -13,7 +13,7 @@
 #![cfg(feature = "wasmtime")]
 
 mod plugin_common;
-use plugin_common::{assert_clean, component, run_make, workdir, Run};
+use plugin_common::{Run, assert_clean, component, run_make, workdir};
 
 const SOURCES: &[&str] = &["main.c", "util.c", "debug.c"];
 

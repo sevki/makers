@@ -1,37 +1,12 @@
 pub use crate::ffi_types::{
-    __blkcnt_t,
-    __blksize_t,
-    __dev_t,
-    __gid_t,
-    __ino_t,
-    __mode_t,
-    __nlink_t,
-    __off64_t,
-    __off_t,
-    __syscall_slong_t,
-    __time_t,
-    __uid_t,
-    off_t,
-    size_t,
-    ssize_t,
-    time_t,
-    uintmax_t,
+    __blkcnt_t, __blksize_t, __dev_t, __gid_t, __ino_t, __mode_t, __nlink_t, __off_t, __off64_t,
+    __syscall_slong_t, __time_t, __uid_t, off_t, size_t, ssize_t, time_t, uintmax_t,
 };
 use {
     crate::{
         file::{
-            cs_deps_running,
-            cs_finished,
-            cs_not_started,
-            cs_running,
-            us_failed,
-            us_none,
-            us_question,
-            us_success,
-            CommandState,
-            UpdateStatus,
-            VariableSet,
-            VariableSetList,
+            CommandState, UpdateStatus, VariableSet, VariableSetList, cs_deps_running, cs_finished,
+            cs_not_started, cs_running, us_failed, us_none, us_question, us_success,
         },
         misc::{find_next_token, print_spaces},
         output::FmtArg,
@@ -73,19 +48,13 @@ pub type hash_func_t = crate::hash::hash_func_t;
 use crate::floc::Floc;
 
 use crate::{
-    ar::{ar_member_date, ar_name_err, ar_touch, ParsedArName},
+    ar::{ParsedArName, ar_member_date, ar_name_err, ar_touch},
     commands::{chop_commands, execute_file_commands},
     entry::{db_level, opt_rebuilding_makefiles, second_expansion},
     expand::{allocated_expand_variable, variable_buffer_output},
     file::{
-        enter_file,
-        expand_deps,
-        file_timestamp_cons,
-        file_timestamp_now,
-        lookup_file,
-        rehash_file,
-        rename_file,
-        system_time_from_unix,
+        enter_file, expand_deps, file_timestamp_cons, file_timestamp_now, lookup_file, rehash_file,
+        rename_file, system_time_from_unix,
     },
     implicit::try_implicit_rule,
     job::{reap_children, start_waiting_jobs},
@@ -204,15 +173,15 @@ fn ordinary_mtime_max() -> uintmax_t {
         .wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
         >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })
         << (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 }))
-    .wrapping_add(ORDINARY_MTIME_MIN as uintmax_t)
-    .wrapping_add(
-        (if FILE_TIMESTAMP_HI_RES != 0 {
-            1000000000_i32
-        } else {
-            1
-        }) as uintmax_t,
-    )
-    .wrapping_sub(1 as uintmax_t)
+        .wrapping_add(ORDINARY_MTIME_MIN as uintmax_t)
+        .wrapping_add(
+            (if FILE_TIMESTAMP_HI_RES != 0 {
+                1000000000_i32
+            } else {
+                1
+            }) as uintmax_t,
+        )
+        .wrapping_sub(1 as uintmax_t)
 }
 
 /// `NEW_MTIME` — the "freshly built" sentinel the c2rust code wrote into
@@ -274,12 +243,10 @@ pub fn check_also_make(ctx: &crate::execctx::ExecContext, file: FileId) {
             return;
         };
         let n = node.lock().expect("file node lock poisoned");
-        let floc = n.recipe.as_ref().map(|r| {
-            Floc {
-                filenm: None,
-                lineno: r.defined_lineno,
-                offset: 0,
-            }
+        let floc = n.recipe.as_ref().map(|r| Floc {
+            filenm: None,
+            lineno: r.defined_lineno,
+            offset: 0,
         });
         let peers = n
             .also_make
@@ -322,8 +289,8 @@ pub fn check_also_make(ctx: &crate::execctx::ExecContext, file: FileId) {
                         ctx,
                         floc_ptr,
                         0,
-                        b"warning: pattern recipe did not update peer target '%s'\0" as *const u8
-                            as *const ::core::ffi::c_char,
+                        b"warning: pattern recipe did not update peer target '%s'\0"
+                            as *const u8 as *const ::core::ffi::c_char,
                         &[FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char)],
                     );
                 }
@@ -517,8 +484,8 @@ pub fn update_goal_chain(
                             1,
                             head_name.len() as size_t,
                             if phony || !has_recipe {
-                                b"Nothing to be done for '%s'.\0" as *const u8
-                                    as *const ::core::ffi::c_char
+                                b"Nothing to be done for '%s'.\0"
+                                    as *const u8 as *const ::core::ffi::c_char
                             } else {
                                 b"'%s' is up to date.\0" as *const u8 as *const ::core::ffi::c_char
                             },
@@ -920,8 +887,7 @@ fn update_file_1(
         && with_entry!(n, { n.low_resolution_time })
     {
         let ns: i32 = (this_mtime.wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
-            & (((1) << (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })) - 1) as uintmax_t)
-            as i32;
+            & (((1) << (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })) - 1) as uintmax_t) as i32;
         if ns != 0 {
             unsafe {
                 error(
@@ -1079,8 +1045,8 @@ fn update_file_1(
                             ctx,
                             ::core::ptr::null_mut::<Floc>(),
                             (name.len() as size_t).wrapping_add(dep_name.len() as size_t),
-                            b"circular %s <- %s dependency detected\0" as *const u8
-                                as *const ::core::ffi::c_char,
+                            b"circular %s <- %s dependency detected\0"
+                                as *const u8 as *const ::core::ffi::c_char,
                             &[
                                 FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
                                 FmtArg::Str(dcn.as_ptr() as *const ::core::ffi::c_char),
@@ -1095,8 +1061,8 @@ fn update_file_1(
                             ctx,
                             ::core::ptr::null_mut::<Floc>(),
                             (name.len() as size_t).wrapping_add(dep_name.len() as size_t),
-                            b"circular %s <- %s dependency dropped\0" as *const u8
-                                as *const ::core::ffi::c_char,
+                            b"circular %s <- %s dependency dropped\0"
+                                as *const u8 as *const ::core::ffi::c_char,
                             &[
                                 FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
                                 FmtArg::Str(dcn.as_ptr() as *const ::core::ffi::c_char),
@@ -1296,8 +1262,8 @@ fn update_file_1(
                     ctx,
                     ::core::ptr::null_mut::<Floc>(),
                     name.len() as size_t,
-                    b"Target '%s' not remade because of errors.\0" as *const u8
-                        as *const ::core::ffi::c_char,
+                    b"Target '%s' not remade because of errors.\0"
+                        as *const u8 as *const ::core::ffi::c_char,
                     &[FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char)],
                 );
             }
@@ -1797,8 +1763,8 @@ pub fn check_dep(
                             ctx,
                             ::core::ptr::null_mut::<Floc>(),
                             0,
-                            b"circular %s <- %s dependency dropped\0" as *const u8
-                                as *const ::core::ffi::c_char,
+                            b"circular %s <- %s dependency dropped\0"
+                                as *const u8 as *const ::core::ffi::c_char,
                             &[
                                 FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
                                 FmtArg::Str(dcn.as_ptr() as *const ::core::ffi::c_char),
@@ -2187,8 +2153,7 @@ pub fn f_mtime(
         if member_date == -1_i32 as time_t
             || memmtime != NONEXISTENT_MTIME as uintmax_t
                 && (memmtime.wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
-                    >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 }))
-                    as time_t
+                    >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })) as time_t
                     > member_date
         {
             mtime = NONEXISTENT_MTIME as uintmax_t;
@@ -2271,21 +2236,20 @@ pub fn f_mtime(
             let adjusted_now: uintmax_t = adjusted_now_from_clock(now, resolution);
             ctx.mtime_adjusted_now.set(adjusted_now);
             if adjusted_now < adjusted_mtime {
-                let from_now: ::core::ffi::c_double = (mtime
-                    .wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
-                    >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 }))
-                .wrapping_sub(
-                    now.wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
-                        >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 }),
-                ) as ::core::ffi::c_double
-                    + ((mtime.wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
-                        & (((1) << (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })) - 1)
-                            as uintmax_t) as i32
-                        - (now.wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
+                let from_now: ::core::ffi::c_double =
+                    (mtime.wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
+                        >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 }))
+                        .wrapping_sub(
+                            now.wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
+                                >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 }),
+                        ) as ::core::ffi::c_double
+                        + ((mtime.wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
                             & (((1) << (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })) - 1)
-                                as uintmax_t) as i32)
-                        as ::core::ffi::c_double
-                        / 1e9f64;
+                                as uintmax_t) as i32
+                            - (now.wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
+                                & (((1) << (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })) - 1)
+                                    as uintmax_t) as i32) as ::core::ffi::c_double
+                            / 1e9f64;
                 let mut from_now_string: [::core::ffi::c_char; 100] = [0; 100];
                 unsafe {
                     if from_now >= 100.0f64 && from_now < ULONG_MAX as ::core::ffi::c_double {
@@ -2536,8 +2500,8 @@ unsafe fn library_search(
                 ctx,
                 ::core::ptr::null_mut::<Floc>(),
                 strlen(p) as size_t,
-                b".LIBPATTERNS element '%s' is not a pattern\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b".LIBPATTERNS element '%s' is not a pattern\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[FmtArg::Str((p) as *const ::core::ffi::c_char)],
             );
             *p.offset(len as isize) = c;
@@ -2891,7 +2855,7 @@ mod touch_file_tests {
 
     use {
         super::touch_file,
-        crate::file::{enter_file, UpdateStatus},
+        crate::file::{UpdateStatus, enter_file},
     };
 
     fn fresh_ctx() -> crate::execctx::ExecContext {

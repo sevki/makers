@@ -5,7 +5,7 @@
 //! still C-shaped APIs shared across modules.
 
 use ::core::{
-    ffi::{c_char, CStr},
+    ffi::{CStr, c_char},
     ptr::null,
 };
 
@@ -14,7 +14,7 @@ use crate::{
     ffi_types::size_t,
     file::{enter_file, enter_prereqs},
     floc::Floc,
-    read::{parse_file_seq, MAP_NUL, PARSEFS_NONE},
+    read::{MAP_NUL, PARSEFS_NONE, parse_file_seq},
     recipe::Recipe,
     rule::install_pattern_rule,
     variable::{define_variable_in_set, o_default, undefine_variable_in_set},
@@ -466,8 +466,7 @@ pub unsafe fn define_default_variables(
             1,
             (*ctx.variable_globals.current_variable_set_list.get()).set,
             null::<Floc>(),
-        )
-        .map(|_| ())
+        ).map(|_| ())
     })
 }
 

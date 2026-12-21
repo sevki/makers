@@ -16,7 +16,7 @@ use crate::{
     dep::{DepFlags, DepNode},
     dir::{file_exists_p, file_impossible, file_impossible_p},
     entry::{db_level, stopchar_map},
-    file::{enter_file, lookup_file, FileId},
+    file::{FileId, enter_file, lookup_file},
     misc::{print_spaces, skip_reference},
     recipe::Recipe,
     rule::{with_pattern_rules, with_pattern_rules_mut},
@@ -306,14 +306,16 @@ fn parse_deps(
     // NUL-terminated and lives for the call.
     let parsed =
         unsafe { crate::read::parse_file_seq(ctx, &raw mut p, 0, stopmap, prefix, flags) }?;
-    Ok(parsed
-        .into_iter()
-        .map(|pn| {
-            let mut d = dep_with_name(pn.name);
-            d.wait_here = pn.wait;
-            d
-        })
-        .collect())
+    Ok(
+        parsed
+            .into_iter()
+            .map(|pn| {
+                let mut d = dep_with_name(pn.name);
+                d.wait_here = pn.wait;
+                d
+            })
+            .collect(),
+    )
 }
 
 /// `parse_file_seq` flags (see `dep.h`).
@@ -965,14 +967,13 @@ fn merge_intermediate(ctx: &crate::execctx::ExecContext, id: FileId, pe: &PatDep
     // Enter each dep's file and propagate `changed` into tried_implicit.
     let changed_flags: Vec<bool> = {
         match ctx.filenodes.get(id) {
-            Some(node) => {
-                node.lock()
-                    .expect("file node lock poisoned")
-                    .deps
-                    .iter()
-                    .map(|d| d.changed)
-                    .collect()
-            }
+            Some(node) => node
+                .lock()
+                .expect("file node lock poisoned")
+                .deps
+                .iter()
+                .map(|d| d.changed)
+                .collect(),
             None => Vec::new(),
         }
     };

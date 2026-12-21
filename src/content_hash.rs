@@ -33,7 +33,7 @@ macro_rules! tuple_impls {
                 }
             }
         )+
-    }
+    };
 }
 
 tuple_impls! {
@@ -267,13 +267,10 @@ mod tests {
             x: Vec<Option<i32>>,
             y: i64,
         }
-        let foo_hash = encode_hex(
-            hash(&Foo {
-                x: vec![None, Some(42)],
-                y: 17,
-            })
-            .as_bytes(),
-        );
+        let foo_hash = encode_hex(hash(&Foo {
+            x: vec![None, Some(42)],
+            y: 17,
+        }).as_bytes());
         insta::assert_snapshot!(
             foo_hash,
             @"d242e9f29529e380ffcb47ffd18bf4d6aab3fd7822950f029e30f1acc3424ad7"
@@ -286,13 +283,10 @@ mod tests {
             y: Y,
         }
         assert_eq!(
-            encode_hex(
-                hash(&GenericFoo {
-                    x: vec![None, Some(42)],
-                    y: 17i64
-                })
-                .as_bytes()
-            ),
+            encode_hex(hash(&GenericFoo {
+                x: vec![None, Some(42)],
+                y: 17i64,
+            }).as_bytes()),
             foo_hash
         );
     }

@@ -253,7 +253,10 @@ fn do_match(pat: &[u8], mut pi: usize, text: &[u8], mut ti: usize, flags: c_int)
                 ti += 1;
             }
             b'[' => {
-                let Some(close) = pat[pi + 1..].iter().position(|&b| b == b']').map(|i| i + pi + 1)
+                let Some(close) = pat[pi + 1..]
+                    .iter()
+                    .position(|&b| b == b']')
+                    .map(|i| i + pi + 1)
                 else {
                     // No closing `]`: treat `[` as a literal, like glibc does.
                     if ti >= text.len() || text[ti] != b'[' {
@@ -305,7 +308,7 @@ pub unsafe fn fnmatch(pattern: *const c_char, string: *const c_char, flags: c_in
 
 #[cfg(test)]
 mod tests {
-    use super::{fnmatch, stpcpy, FNM_NOMATCH, FNM_PATHNAME, FNM_PERIOD};
+    use super::{FNM_NOMATCH, FNM_PATHNAME, FNM_PERIOD, fnmatch, stpcpy};
     use std::ffi::CString;
 
     fn matches(pattern: &str, text: &str, flags: ::core::ffi::c_int) -> bool {

@@ -1,6 +1,6 @@
-use crate::output::FmtArg;
 #[cfg(target_family = "wasm")]
 use crate::compat::fnmatch;
+use crate::output::FmtArg;
 #[cfg(unix)]
 use libc::fnmatch;
 
@@ -127,18 +127,16 @@ pub fn ar_name_err(
     match classify_ar_name(name.to_bytes()) {
         ArName::Plain => Ok(false),
         ArName::Member => Ok(true),
-        ArName::Unsupported => {
-            Err(unsafe {
-                fatal_err(
-                    ctx,
-                    ::core::ptr::null_mut::<Floc>(),
-                    name.to_bytes().len() as size_t,
-                    b"attempt to use unsupported feature: '%s'\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                    &[FmtArg::Str((name.as_ptr()) as *const ::core::ffi::c_char)],
-                )
-            })
-        }
+        ArName::Unsupported => Err(unsafe {
+            fatal_err(
+                ctx,
+                ::core::ptr::null_mut::<Floc>(),
+                name.to_bytes().len() as size_t,
+                b"attempt to use unsupported feature: '%s'\0"
+                    as *const u8 as *const ::core::ffi::c_char,
+                &[FmtArg::Str((name.as_ptr()) as *const ::core::ffi::c_char)],
+            )
+        }),
     }
 }
 
@@ -323,8 +321,8 @@ pub unsafe fn ar_touch(
                 ctx,
                 ::core::ptr::null_mut::<Floc>(),
                 (strlen(memname) as size_t).wrapping_add(strlen(arname) as size_t),
-                b"touch: member '%s' does not exist in '%s'\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"touch: member '%s' does not exist in '%s'\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[
                     FmtArg::Str((memname) as *const ::core::ffi::c_char),
                     FmtArg::Str((arname) as *const ::core::ffi::c_char),
@@ -339,8 +337,8 @@ pub unsafe fn ar_touch(
                 ctx,
                 ::core::ptr::null_mut::<Floc>(),
                 strlen(name) as size_t,
-                b"touch: bad return code from ar_member_touch on '%s'\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"touch: bad return code from ar_member_touch on '%s'\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[FmtArg::Str((name) as *const ::core::ffi::c_char)],
             );
         }
@@ -376,8 +374,7 @@ unsafe fn ar_glob_match<T: SeqNode>(
                     b"(",
                     cstr_bytes_or_empty(mem),
                     b")",
-                ])
-                .as_ptr() as *const ::core::ffi::c_char,
+                ]).as_ptr() as *const ::core::ffi::c_char,
             ),
         );
         T::set_next(new, (*state).chain);
@@ -541,7 +538,7 @@ pub const __CHAR_BIT__: i32 = 8;
 
 #[cfg(test)]
 mod ar_name_tests {
-    use super::{classify_ar_name, ArName};
+    use super::{ArName, classify_ar_name};
 
     fn kind(s: &str) -> &'static str {
         match classify_ar_name(s.as_bytes()) {

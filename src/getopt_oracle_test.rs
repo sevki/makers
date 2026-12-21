@@ -7,13 +7,13 @@
 #![cfg(test)]
 
 use super::{
-    CommandSwitch, error, expand_command_line_file, flag, handle_non_switch_argument,
-    make_toui, opt_origin_cell, opt_set_flag, opt_set_str, option, strcache_add, string, strlist,
-    Options, FmtArg, TEMP_STDIN_OPT, WARN_OPT,
+    CommandSwitch, FmtArg, Options, TEMP_STDIN_OPT, WARN_OPT, error, expand_command_line_file, flag,
+    handle_non_switch_argument, make_toui, opt_origin_cell, opt_set_flag, opt_set_str, option,
+    strcache_add, string, strlist,
 };
 use crate::execctx::ExecContext;
 use crate::ffi_types::size_t;
-use libc::{atof, strlen, EOF};
+use libc::{EOF, atof, strlen};
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -140,8 +140,8 @@ pub unsafe fn decode_switches_oracle(
     alloca_allocations.push(::std::vec::from_elem(
         0,
         (targets.max as usize)
-            .wrapping_mul(::core::mem::size_of::<*mut *const ::core::ffi::c_char>() as usize)
-            as usize,
+            .wrapping_mul(::core::mem::size_of::<*mut *const ::core::ffi::c_char>()
+                as usize) as usize,
     ));
     targets.list =
         alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut *const ::core::ffi::c_char;
@@ -180,8 +180,7 @@ pub unsafe fn decode_switches_oracle(
                         || (*cs).env() as i32 != 0
                             && (cs_origin.is_none()
                                 || origin as ::core::ffi::c_uint
-                                    >= cs_origin.unwrap().get() as ::core::ffi::c_uint))
-                        as i32;
+                                    >= cs_origin.unwrap().get() as ::core::ffi::c_uint)) as i32;
                     if doit != 0 {
                         (*cs).set_specified(1 as ::core::ffi::c_uint as ::core::ffi::c_uint);
                     }
@@ -199,29 +198,27 @@ pub unsafe fn decode_switches_oracle(
                         }
                         2 | 3 | 4 => {
                             if !(doit == 0) {
-                                let arg_ok =
-                                    if coptarg.is_null() {
-                                        coptarg = (*cs).noarg_value as *const ::core::ffi::c_char;
-                                        true
-                                    } else if *coptarg as i32 == 0 {
-                                        let mut opt: [::core::ffi::c_char; 2] =
-                                            ::core::mem::transmute::<
-                                                [u8; 2],
-                                                [::core::ffi::c_char; 2],
-                                            >(*b"c\0");
-                                        let mut op: *const ::core::ffi::c_char =
-                                            &raw mut opt as *mut ::core::ffi::c_char;
-                                        if (*cs).c <= CHAR_MAX {
-                                            opt[0_i32 as usize] = (*cs).c as ::core::ffi::c_char;
-                                        } else {
-                                            op = (*cs).long_name;
-                                        }
-                                        error(ctx,
+                                let arg_ok = if coptarg.is_null() {
+                                    coptarg = (*cs).noarg_value as *const ::core::ffi::c_char;
+                                    true
+                                } else if *coptarg as i32 == 0 {
+                                    let mut opt: [::core::ffi::c_char; 2] =
+                                        ::core::mem::transmute::<[u8; 2], [::core::ffi::c_char; 2]>(
+                                            *b"c\0",
+                                        );
+                                    let mut op: *const ::core::ffi::c_char =
+                                        &raw mut opt as *mut ::core::ffi::c_char;
+                                    if (*cs).c <= CHAR_MAX {
+                                        opt[0_i32 as usize] = (*cs).c as ::core::ffi::c_char;
+                                    } else {
+                                        op = (*cs).long_name;
+                                    }
+                                    error(
+                                        ctx,
                                         super::NILF,
                                         strlen(op) as size_t,
                                         b"the '%s%s' option requires a non-empty string argument\0"
-                                            as *const u8
-                                            as *const ::core::ffi::c_char,
+                                            as *const u8 as *const ::core::ffi::c_char,
                                         &[
                                             FmtArg::Str(if (*cs).c <= CHAR_MAX {
                                                 b"-\0" as *const u8 as *const ::core::ffi::c_char
@@ -231,11 +228,11 @@ pub unsafe fn decode_switches_oracle(
                                             FmtArg::Str(op),
                                         ],
                                     );
-                                        bad = 1;
-                                        false
-                                    } else {
-                                        true
-                                    };
+                                    bad = 1;
+                                    false
+                                } else {
+                                    true
+                                };
                                 if arg_ok {
                                     if (*cs).type_0 as ::core::ffi::c_uint
                                         == string as i32 as ::core::ffi::c_uint
@@ -299,19 +296,27 @@ pub unsafe fn decode_switches_oracle(
                                                     // `fatal`; the production
                                                     // path now bridges through
                                                     // `fatal_err`/`exit_on_err`.
-                                                    crate::output::fatal(ctx, super::NILF, 0, b"INTERNAL: multiple --temp-stdin options provided!\0"
-                                                                    as *const u8 as *const ::core::ffi::c_char, &[]);
+                                                    crate::output::fatal(
+                                                        ctx,
+                                                        super::NILF,
+                                                        0,
+                                                        b"INTERNAL: multiple --temp-stdin options provided!\0"
+                                                            as *const u8
+                                                            as *const ::core::ffi::c_char,
+                                                        &[],
+                                                    );
                                                 }
                                                 options.stdin_offset.set(list.len() as i32);
                                                 let cached = strcache_add(ctx, coptarg);
-                                                let name = ::core::ffi::CStr::from_ptr(cached).to_owned();
-                                                *ctx.temp_stdin_name.borrow_mut() = Some(name.clone());
+                                                let name =
+                                                    ::core::ffi::CStr::from_ptr(cached).to_owned();
+                                                *ctx.temp_stdin_name.borrow_mut() =
+                                                    Some(name.clone());
                                                 name
                                             } else {
                                                 ::core::ffi::CStr::from_ptr(
                                                     expand_command_line_file(ctx, coptarg)?,
-                                                )
-                                                .to_owned()
+                                                ).to_owned()
                                             };
                                             list.push(stored);
                                             if let Some(oc) = cs_origin {
@@ -343,13 +348,14 @@ pub unsafe fn decode_switches_oracle(
                                     let i = make_toui(::core::ffi::CStr::from_ptr(coptarg))
                                         .unwrap_or(0);
                                     if i == 0 {
-                                        error(ctx,
+                                        error(
+                                            ctx,
                                             super::NILF,
                                             0,
                                             b"the '-%c' option requires a positive integer argument\0"
                                                 as *const u8 as *const ::core::ffi::c_char,
-                        &[FmtArg::Int(((*cs).c) as i64)],
-                    );
+                                            &[FmtArg::Int(((*cs).c) as i64)],
+                                        );
                                         bad = 1;
                                     } else {
                                         options.arg_job_slots.set(Some(i));

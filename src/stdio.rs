@@ -13,7 +13,7 @@ pub struct _IO_marker {
     _private: [u8; 0],
 }
 
-pub use crate::ffi_types::{__off64_t, __off_t, size_t};
+pub use crate::ffi_types::{__off_t, __off64_t, size_t};
 
 #[derive(Copy, Clone)]
 #[repr(C)]

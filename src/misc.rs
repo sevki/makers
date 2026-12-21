@@ -5,30 +5,18 @@
 //! their callers (the makefile reader, the variable expander, the job
 //! runner) are still C-shaped.
 
+#[cfg(target_family = "wasm")]
+use crate::compat::{getpid, mkstemp, stpcpy, umask};
 use ::core::{
     ffi::{c_char, c_longlong, c_uint, c_ulonglong, c_void},
     ptr::{null, null_mut},
 };
-#[cfg(target_family = "wasm")]
-use crate::compat::{getpid, mkstemp, stpcpy, umask};
 #[cfg(unix)]
 use libc::{getpid, mkstemp, stpcpy, umask};
 
 use libc::{
-    __errno_location,
-    calloc,
-    free,
-    getenv,
-    malloc,
-    realloc,
-    sleep,
-    sprintf,
-    strcpy,
-    strdup,
-    strerror,
-    strlen,
-    strndup,
-    EINTR,
+    __errno_location, EINTR, calloc, free, getenv, malloc, realloc, sleep, sprintf, strcpy, strdup,
+    strerror, strlen, strndup,
 };
 
 use crate::{
@@ -36,7 +24,7 @@ use crate::{
     ffi_types::{__mode_t, mode_t, pid_t, size_t, ssize_t},
     file::nameseq,
     floc::Floc,
-    output::{error, out_of_memory, FmtArg},
+    output::{FmtArg, error, out_of_memory},
     posixos::os_anontmp,
     stdio::FILE,
     sys_stat::stat,
@@ -1096,7 +1084,7 @@ mod tmpfile_tests {
 
 #[cfg(test)]
 mod make_toui_tests {
-    use super::{make_toui, MakeToUiError};
+    use super::{MakeToUiError, make_toui};
 
     #[test]
     fn parses_plain_decimals() {
@@ -1132,7 +1120,7 @@ mod make_toui_tests {
         // u64 and the `(unsigned int)` cast truncates, so a value that is valid
         // in u64 but overflows u32 wraps rather than erroring.
         assert_eq!(make_toui(c"4294967296"), Ok(0)); // u32::MAX + 1 -> 0
-                                                     // True u64 overflow saturates to ULONG_MAX, whose low 32 bits are all-ones.
+        // True u64 overflow saturates to ULONG_MAX, whose low 32 bits are all-ones.
         assert_eq!(make_toui(c"99999999999999999999999"), Ok(u32::MAX));
     }
 }
@@ -1273,7 +1261,7 @@ mod next_token_tests {
     use {
         super::next_token,
         crate::entry::initialize_stopchar_map,
-        std::ffi::{c_char, CStr, CString},
+        std::ffi::{CStr, CString, c_char},
     };
 
     /// `next_token` advances past leading blanks/newlines and returns the first
@@ -1460,7 +1448,7 @@ mod skip_reference_unsafe_oracle {
 #[cfg(test)]
 mod end_of_token_unsafe_oracle {
     use {
-        super::{end_of_token, MAP_NUL, MAP_SPACE},
+        super::{MAP_NUL, MAP_SPACE, end_of_token},
         ::core::ffi::c_char,
     };
 
@@ -1516,7 +1504,7 @@ mod end_of_token_unsafe_oracle {
 
 #[cfg(test)]
 mod eval_tmpdir_var_tests {
-    use super::{eval_tmpdir_var, TmpdirCandidate};
+    use super::{TmpdirCandidate, eval_tmpdir_var};
 
     /// An unset variable yields `Unset`; a variable pointing at a real directory
     /// yields `Usable` carrying its value. Drives the common (non-error) arms of

@@ -53,8 +53,7 @@ pub fn workdir(fixture: &str, sources: &[&str]) -> PathBuf {
     std::fs::copy(
         manifest_dir().join("tests/fixtures").join(fixture),
         dir.join("Makefile"),
-    )
-    .expect("copy fixture");
+    ).expect("copy fixture");
     for source in sources {
         let path = dir.join(source);
         // Sources may sit in subdirectories: a fixture with targets in more

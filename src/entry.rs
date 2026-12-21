@@ -1,28 +1,19 @@
 #[cfg(target_family = "wasm")]
 use crate::compat::{stpcpy, ttyname};
 pub use crate::ffi_types::{
-    __clock_t,
-    __off64_t,
-    __off_t,
-    __pid_t,
-    __sig_atomic_t,
-    __uid_t,
-    pid_t,
-    sig_atomic_t,
-    size_t,
+    __clock_t, __off_t, __off64_t, __pid_t, __sig_atomic_t, __uid_t, pid_t, sig_atomic_t, size_t,
     uintmax_t,
 };
+#[cfg(unix)]
+use libc::{stpcpy, ttyname};
 use {
     crate::{
         default::{
-            define_default_variables,
-            install_default_implicit_rules,
-            install_default_suffix_rules,
-            set_default_suffixes,
-            undefine_default_variables,
+            define_default_variables, install_default_implicit_rules, install_default_suffix_rules,
+            set_default_suffixes, undefine_default_variables,
         },
         dir::print_dir_data_base,
-        file::{file, us_success, NameSeq, UpdateStatus, VariableSet, VariableSetList},
+        file::{NameSeq, UpdateStatus, VariableSet, VariableSetList, file, us_success},
         floc::Floc,
         load::unload_all,
         misc::{get_tmpdir, get_tmpfile, make_toui, spin, xmalloc, xstrdup},
@@ -32,25 +23,11 @@ use {
         vpath::{build_vpath_lists, print_vpath_data_base},
     },
     libc::{
-        self,
-        __errno_location,
-        _exit,
-        atof,
-        exit,
-        free,
-        isatty,
-        putenv,
-        setlocale,
-        sprintf,
-        strchr,
-        strcmp,
-        strerror,
-        tolower,
+        self, __errno_location, _exit, atof, exit, free, isatty, putenv, setlocale, sprintf, strchr,
+        strcmp, strerror, tolower,
     },
     std::sync::atomic::Ordering,
 };
-#[cfg(unix)]
-use libc::{stpcpy, ttyname};
 
 /// Differential-test oracle for the clap-based `decode_switches`: the
 /// original `getopt_long`-based implementation, preserved verbatim per
@@ -319,65 +296,33 @@ pub const flag: OptionArgKind = 0;
 use crate::{
     commands::{fatal_error_signal, handling_fatal_signal},
     expand::{
-        expand_string_buf,
-        expand_variable_buf,
-        initialize_variable_output,
-        install_variable_buffer,
-        restore_variable_buffer,
-        variable_buffer_output,
+        expand_string_buf, expand_variable_buf, initialize_variable_output, install_variable_buffer,
+        restore_variable_buffer, variable_buffer_output,
     },
     file::{
-        enter_file,
-        file_timestamp_now,
-        file_timestamp_string,
-        lookup_file,
-        print_file_data_base,
-        print_targets,
-        remove_intermediates,
-        snap_deps,
-        verify_file_data_base,
+        enter_file, file_timestamp_now, file_timestamp_string, lookup_file, print_file_data_base,
+        print_targets, remove_intermediates, snap_deps, verify_file_data_base,
     },
     function::hash_init_function_table,
     job::{child_handler, exec_command, job_slots_used, jobserver_tokens, reap_children},
     load::load_file,
     misc::{concat, cstr_bytes_or_empty},
     output::{
-        error,
-        fatal_err,
-        output_context,
-        perror_with_name,
-        pfatal_with_name_err,
-        set_output_context,
-        set_stdio_traced,
-        stdio_traced,
-        FmtArg,
+        FmtArg, error, fatal_err, output_context, perror_with_name, pfatal_with_name_err,
+        set_output_context, set_stdio_traced, stdio_traced,
     },
     posixos::{
-        check_io_state,
-        jobserver_acquire_all,
-        jobserver_clear,
-        jobserver_enabled,
-        jobserver_get_auth,
-        jobserver_parse_auth,
-        jobserver_post_child,
-        jobserver_pre_child,
-        jobserver_release,
-        jobserver_setup,
-        osync_clear,
-        osync_get_mutex,
-        osync_parse_mutex,
+        check_io_state, jobserver_acquire_all, jobserver_clear, jobserver_enabled,
+        jobserver_get_auth, jobserver_parse_auth, jobserver_post_child, jobserver_pre_child,
+        jobserver_release, jobserver_setup, osync_clear, osync_get_mutex, osync_parse_mutex,
         osync_setup,
     },
     read::{eval_buffer, parse_file_seq, read_all_makefiles, tilde_expand},
     remake::{f_mtime, update_goal_chain},
     rule::{convert_to_pattern, print_rule_data_base, snap_implicit_rules},
     variable::{
-        define_automatic_variables,
-        define_variable_in_set,
-        init_hash_global_variable_set,
-        lookup_variable,
-        reset_env_override,
-        try_variable_definition,
+        define_automatic_variables, define_variable_in_set, init_hash_global_variable_set,
+        lookup_variable, reset_env_override, try_variable_definition,
     },
 };
 pub use crate::{file::nameseq, output::output, read::goaldep};
@@ -491,15 +436,8 @@ pub fn set_db_level(ctx: &crate::execctx::ExecContext, level: i32) {
 mod db_level_tests {
     use {
         super::{
-            db_level,
+            DB_ALL, DB_BASIC, DB_IMPLICIT, DB_JOBS, DB_NONE, DB_PRINT, DB_WHY, db_level,
             set_db_level,
-            DB_ALL,
-            DB_BASIC,
-            DB_IMPLICIT,
-            DB_JOBS,
-            DB_NONE,
-            DB_PRINT,
-            DB_WHY,
         },
         crate::execctx::ExecContext,
     };
@@ -1613,13 +1551,7 @@ mod expand_command_line_file_tests {
     /// past the end yield 0 — and returns the resulting file-name bytes (`./`
     /// when the name collapses to empty).
     fn unsafe_oracle(name: &[u8]) -> Vec<u8> {
-        let g = |i: usize| -> u8 {
-            if i < name.len() {
-                name[i]
-            } else {
-                0
-            }
-        };
+        let g = |i: usize| -> u8 { if i < name.len() { name[i] } else { 0 } };
         let mut i = 0usize;
         while g(i) == b'.' && g(i + 1) == b'/' {
             i += 2;
@@ -1736,8 +1668,8 @@ pub unsafe fn decode_debug_flags(
                             ctx,
                             ::core::ptr::null_mut::<Floc>(),
                             strlen(p) as size_t,
-                            b"unknown debug level specification '%s'\0" as *const u8
-                                as *const ::core::ffi::c_char,
+                            b"unknown debug level specification '%s'\0"
+                                as *const u8 as *const ::core::ffi::c_char,
                             &[FmtArg::Str((p) as *const ::core::ffi::c_char)],
                         ));
                     }
@@ -2122,8 +2054,9 @@ pub unsafe fn main_0(
         o_default,
         0,
     )?;
-    let features: *const ::core::ffi::c_char = b"target-specific order-only second-expansion else-if shortest-stem undefine oneshell nocomment grouped-target extra-prereqs notintermediate shell-export archives jobserver jobserver-fifo output-sync check-symlink maintainer\0"
-        as *const u8 as *const ::core::ffi::c_char;
+    let features: *const ::core::ffi::c_char =
+        b"target-specific order-only second-expansion else-if shortest-stem undefine oneshell nocomment grouped-target extra-prereqs notintermediate shell-export archives jobserver jobserver-fifo output-sync check-symlink maintainer\0"
+            as *const u8 as *const ::core::ffi::c_char;
     crate::variable::define_named(&ctx, b".FEATURES\0", features, o_default, 0)?;
     let mut i: ::core::ffi::c_uint;
     i = 0;
@@ -2144,8 +2077,8 @@ pub unsafe fn main_0(
             if len == 13
                 && memcmp(
                     *envp.offset(i as isize) as *const ::core::ffi::c_void,
-                    b"MAKE_RESTARTS\0" as *const u8 as *const ::core::ffi::c_char
-                        as *const ::core::ffi::c_void,
+                    b"MAKE_RESTARTS\0"
+                        as *const u8 as *const ::core::ffi::c_char as *const ::core::ffi::c_void,
                     (::core::mem::size_of::<[::core::ffi::c_char; 14]>() as size_t).wrapping_sub(1),
                 ) == 0
             {
@@ -2430,14 +2363,11 @@ pub unsafe fn main_0(
         && !strchr(*argv.offset(0_i32 as isize), '/' as i32).is_null()
     {
         let fresh41 = &mut (*argv.offset(0_i32 as isize));
-        *fresh41 = xstrdup(
-            concat(&[
-                cstr_bytes_or_empty(&raw mut current_directory as *const ::core::ffi::c_char),
-                b"/",
-                cstr_bytes_or_empty(*argv.offset(0_i32 as isize)),
-            ])
-            .as_ptr() as *const ::core::ffi::c_char,
-        );
+        *fresh41 = xstrdup(concat(&[
+            cstr_bytes_or_empty(&raw mut current_directory as *const ::core::ffi::c_char),
+            b"/",
+            cstr_bytes_or_empty(*argv.offset(0_i32 as isize)),
+        ]).as_ptr() as *const ::core::ffi::c_char);
     }
     *ctx.starting_directory.borrow_mut() = Some(cwd_buffer_path(&current_directory));
     if !options.directories.borrow().is_empty() {
@@ -2508,8 +2438,8 @@ pub unsafe fn main_0(
                 &ctx,
                 ::core::ptr::null_mut::<Floc>(),
                 INTSTR_LENGTH,
-                b"warning: -j%d forced in submake: resetting jobserver mode\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"warning: -j%d forced in submake: resetting jobserver mode\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[FmtArg::Int((argv_slots.unwrap_or(0)) as i32 as i64)],
             );
         }
@@ -2594,8 +2524,8 @@ pub unsafe fn main_0(
                         &ctx,
                         ::core::ptr::null_mut::<Floc>(),
                         0,
-                        b"Makefile from standard input specified twice\0" as *const u8
-                            as *const ::core::ffi::c_char,
+                        b"Makefile from standard input specified twice\0"
+                            as *const u8 as *const ::core::ffi::c_char,
                         &[],
                     ));
                 }
@@ -2604,8 +2534,8 @@ pub unsafe fn main_0(
                         &ctx,
                         ::core::ptr::null_mut::<Floc>(),
                         0,
-                        b"cannot store makefile from stdin to a temporary file\0" as *const u8
-                            as *const ::core::ffi::c_char,
+                        b"cannot store makefile from stdin to a temporary file\0"
+                            as *const u8 as *const ::core::ffi::c_char,
                         &[],
                     ));
                 };
@@ -2628,8 +2558,8 @@ pub unsafe fn main_0(
                                 &ctx,
                                 ::core::ptr::null_mut::<Floc>(),
                                 (strlen(newnm) as size_t).wrapping_add(strlen(es) as size_t),
-                                b"fwrite: temporary file %s: %s\0" as *const u8
-                                    as *const ::core::ffi::c_char,
+                                b"fwrite: temporary file %s: %s\0"
+                                    as *const u8 as *const ::core::ffi::c_char,
                                 &[
                                     FmtArg::Str((newnm) as *const ::core::ffi::c_char),
                                     FmtArg::Str(es as *const ::core::ffi::c_char),
@@ -2821,8 +2751,8 @@ pub unsafe fn main_0(
                 &ctx,
                 ::core::ptr::null_mut::<Floc>(),
                 INTSTR_LENGTH,
-                b"warning: -j%d forced in makefile: resetting jobserver mode\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"warning: -j%d forced in makefile: resetting jobserver mode\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[FmtArg::Int(
                     (options.arg_job_slots.get().unwrap_or(0)) as i32 as i64,
                 )],
@@ -2842,15 +2772,15 @@ pub unsafe fn main_0(
         ::core::ptr::null_mut::<output>()
     });
     disable_builtins(&ctx, options)?;
-    options
-        .job_slots
-        .set(if options.jobserver_auth.borrow().is_some() {
+    options.job_slots.set(
+        if options.jobserver_auth.borrow().is_some() {
             0
         } else if options.arg_job_slots.get().is_none() {
             1
         } else {
             options.arg_job_slots.get().unwrap()
-        });
+        },
+    );
     if options.job_slots.get() > 1 {
         let style_c = options
             .jobserver_style
@@ -3141,8 +3071,8 @@ pub unsafe fn main_0(
                                 floc.as_ref()
                                     .map_or(::core::ptr::null(), |f| f as *const Floc),
                                 strlen(nm.as_ptr() as *const ::core::ffi::c_char) as size_t,
-                                b"failed to remake makefile '%s'\0" as *const u8
-                                    as *const ::core::ffi::c_char,
+                                b"failed to remake makefile '%s'\0"
+                                    as *const u8 as *const ::core::ffi::c_char,
                                 &[FmtArg::Str((nm.as_ptr()) as *const ::core::ffi::c_char)],
                             );
                             let mtime: uintmax_t = if last_mtime == UNKNOWN_MTIME as uintmax_t {
@@ -3151,8 +3081,7 @@ pub unsafe fn main_0(
                                 last_mtime
                             };
                             any_remade |= (mtime != NONEXISTENT_MTIME as uintmax_t
-                                && mtime != saved_mtime)
-                                as i32;
+                                && mtime != saved_mtime) as i32;
                             makefile_status = MAKE_FAILURE;
                             any_failed = 1;
                         }
@@ -3167,8 +3096,8 @@ pub unsafe fn main_0(
                                 floc.as_ref()
                                     .map_or(::core::ptr::null(), |f| f as *const Floc),
                                 strlen(dnm) as size_t,
-                                b"included makefile '%s' was not found\0" as *const u8
-                                    as *const ::core::ffi::c_char,
+                                b"included makefile '%s' was not found\0"
+                                    as *const u8 as *const ::core::ffi::c_char,
                                 &[FmtArg::Str((dnm) as *const ::core::ffi::c_char)],
                             );
                         } else {
@@ -3176,8 +3105,8 @@ pub unsafe fn main_0(
                                 &ctx,
                                 ::core::ptr::null_mut::<Floc>(),
                                 strlen(dnm) as size_t,
-                                b"makefile '%s' was not found\0" as *const u8
-                                    as *const ::core::ffi::c_char,
+                                b"makefile '%s' was not found\0"
+                                    as *const u8 as *const ::core::ffi::c_char,
                                 &[FmtArg::Str((dnm) as *const ::core::ffi::c_char)],
                             );
                             any_failed = 1;
@@ -3224,8 +3153,7 @@ pub unsafe fn main_0(
                         .borrow()
                         .get(mfidx as usize)
                         .map_or(::core::ptr::null(), |s| s.as_ptr());
-                    if strlen(a) > 0 {
-                    } else {
+                    if strlen(a) > 0 {} else {
                         panic!("assertion failed: strlen (a) > 0");
                     };
                     *nv = a;
@@ -3233,29 +3161,29 @@ pub unsafe fn main_0(
                         if *a.offset(1_i32 as isize) as i32 == '-' as i32 {
                             // Rewrite -f/--file long options so the restart
                             // reads the makefile we just remade.
-                            let substitute = if strcmp(
-                                a,
-                                b"--file\0" as *const u8 as *const ::core::ffi::c_char,
-                            ) == 0
-                                || strcmp(
-                                    a,
-                                    b"--makefile\0" as *const u8 as *const ::core::ffi::c_char,
-                                ) == 0
-                            {
-                                av = av.offset(1_i32 as isize);
-                                true
-                            } else {
-                                strncmp(
-                                    a,
-                                    b"--file=\0" as *const u8 as *const ::core::ffi::c_char,
-                                    7,
-                                ) == 0
-                                    || strncmp(
+                            let substitute =
+                                if strcmp(a, b"--file\0" as *const u8 as *const ::core::ffi::c_char)
+                                    == 0
+                                    || strcmp(
                                         a,
-                                        b"--makefile=\0" as *const u8 as *const ::core::ffi::c_char,
-                                        11,
+                                        b"--makefile\0" as *const u8 as *const ::core::ffi::c_char,
                                     ) == 0
-                            };
+                                {
+                                    av = av.offset(1_i32 as isize);
+                                    true
+                                } else {
+                                    strncmp(
+                                        a,
+                                        b"--file=\0" as *const u8 as *const ::core::ffi::c_char,
+                                        7,
+                                    ) == 0
+                                        || strncmp(
+                                            a,
+                                            b"--makefile=\0"
+                                                as *const u8 as *const ::core::ffi::c_char,
+                                            11,
+                                        ) == 0
+                                };
                             if substitute {
                                 if mfidx == options.stdin_offset.get() {
                                     alloca_allocations.push(::std::vec::from_elem(
@@ -3265,13 +3193,14 @@ pub unsafe fn main_0(
                                             .wrapping_add(strlen(mf))
                                             .wrapping_add(1),
                                     ));
-                                    let na: *mut ::core::ffi::c_char =
-                                        alloca_allocations.last_mut().unwrap().as_mut_ptr()
-                                            as *mut ::core::ffi::c_char;
+                                    let na: *mut ::core::ffi::c_char = alloca_allocations
+                                        .last_mut()
+                                        .unwrap()
+                                        .as_mut_ptr() as *mut ::core::ffi::c_char;
                                     sprintf(
                                         na,
-                                        b"--temp-stdin=%s\0" as *const u8
-                                            as *const ::core::ffi::c_char,
+                                        b"--temp-stdin=%s\0"
+                                            as *const u8 as *const ::core::ffi::c_char,
                                         mf,
                                     );
                                     *nv = na;
@@ -3280,9 +3209,10 @@ pub unsafe fn main_0(
                                         0,
                                         strlen(mf).wrapping_add(3) as usize,
                                     ));
-                                    let na_0: *mut ::core::ffi::c_char =
-                                        alloca_allocations.last_mut().unwrap().as_mut_ptr()
-                                            as *mut ::core::ffi::c_char;
+                                    let na_0: *mut ::core::ffi::c_char = alloca_allocations
+                                        .last_mut()
+                                        .unwrap()
+                                        .as_mut_ptr() as *mut ::core::ffi::c_char;
                                     sprintf(
                                         na_0,
                                         b"-f%s\0" as *const u8 as *const ::core::ffi::c_char,
@@ -3303,10 +3233,9 @@ pub unsafe fn main_0(
                                         f_4.offset_from(a) as ::core::ffi::c_long as size_t;
                                     let mut na_1: *mut ::core::ffi::c_char;
                                     if al > 1 {
-                                        alloca_allocations.push(::std::vec::from_elem(
-                                            0,
-                                            al.wrapping_add(1) as usize,
-                                        ));
+                                        alloca_allocations.push(
+                                            ::std::vec::from_elem(0, al.wrapping_add(1) as usize),
+                                        );
                                         na_1 = alloca_allocations.last_mut().unwrap().as_mut_ptr()
                                             as *mut ::core::ffi::c_char;
                                         memcpy(
@@ -3330,8 +3259,8 @@ pub unsafe fn main_0(
                                         as *mut ::core::ffi::c_char;
                                     sprintf(
                                         na_1,
-                                        b"--temp-stdin=%s\0" as *const u8
-                                            as *const ::core::ffi::c_char,
+                                        b"--temp-stdin=%s\0"
+                                            as *const u8 as *const ::core::ffi::c_char,
                                         mf,
                                     );
                                     *nv = na_1;
@@ -3342,13 +3271,13 @@ pub unsafe fn main_0(
                                     let al_0: size_t =
                                         (f_4.offset_from(a) as ::core::ffi::c_long + 1) as size_t;
                                     let ml: size_t = (strlen(mf) as size_t).wrapping_add(1);
-                                    alloca_allocations.push(::std::vec::from_elem(
-                                        0,
-                                        al_0.wrapping_add(ml) as usize,
-                                    ));
-                                    let na_2: *mut ::core::ffi::c_char =
-                                        alloca_allocations.last_mut().unwrap().as_mut_ptr()
-                                            as *mut ::core::ffi::c_char;
+                                    alloca_allocations.push(
+                                        ::std::vec::from_elem(0, al_0.wrapping_add(ml) as usize),
+                                    );
+                                    let na_2: *mut ::core::ffi::c_char = alloca_allocations
+                                        .last_mut()
+                                        .unwrap()
+                                        .as_mut_ptr() as *mut ::core::ffi::c_char;
                                     memcpy(
                                         na_2 as *mut ::core::ffi::c_void,
                                         a as *const ::core::ffi::c_void,
@@ -3388,8 +3317,8 @@ pub unsafe fn main_0(
                         &ctx,
                         ::core::ptr::null_mut::<Floc>(),
                         0,
-                        b"couldn't change back to original directory\0" as *const u8
-                            as *const ::core::ffi::c_char,
+                        b"couldn't change back to original directory\0"
+                            as *const u8 as *const ::core::ffi::c_char,
                         &[],
                     ));
                 }
@@ -3418,10 +3347,9 @@ pub unsafe fn main_0(
                         .wrapping_add(1),
                 ) == 0
                 {
-                    alloca_allocations.push(::std::vec::from_elem(
-                        0,
-                        40_i32 as ::core::ffi::c_ulong as usize,
-                    ));
+                    alloca_allocations.push(
+                        ::std::vec::from_elem(0, 40_i32 as ::core::ffi::c_ulong as usize),
+                    );
                     *p_4 = alloca_allocations.last_mut().unwrap().as_mut_ptr()
                         as *mut ::core::ffi::c_char;
                     sprintf(
@@ -3436,10 +3364,9 @@ pub unsafe fn main_0(
                     (::core::mem::size_of::<[::core::ffi::c_char; 15]>() as size_t).wrapping_sub(1),
                 ) == 0
                 {
-                    alloca_allocations.push(::std::vec::from_elem(
-                        0,
-                        40_i32 as ::core::ffi::c_ulong as usize,
-                    ));
+                    alloca_allocations.push(
+                        ::std::vec::from_elem(0, 40_i32 as ::core::ffi::c_ulong as usize),
+                    );
                     *p_4 = alloca_allocations.last_mut().unwrap().as_mut_ptr()
                         as *mut ::core::ffi::c_char;
                     sprintf(
@@ -3457,10 +3384,9 @@ pub unsafe fn main_0(
                 p_4 = p_4.offset(1_i32 as isize);
             }
             if restarts != 0 {
-                alloca_allocations.push(::std::vec::from_elem(
-                    0,
-                    40_i32 as ::core::ffi::c_ulong as usize,
-                ));
+                alloca_allocations.push(
+                    ::std::vec::from_elem(0, 40_i32 as ::core::ffi::c_ulong as usize),
+                );
                 let b: *mut ::core::ffi::c_char =
                     alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
                 sprintf(
@@ -3550,8 +3476,8 @@ pub unsafe fn main_0(
                             &ctx,
                             ::core::ptr::null_mut::<Floc>(),
                             0,
-                            b".DEFAULT_GOAL contains more than one target\0" as *const u8
-                                as *const ::core::ffi::c_char,
+                            b".DEFAULT_GOAL contains more than one target\0"
+                                as *const u8 as *const ::core::ffi::c_char,
                             &[],
                         ));
                     }
@@ -3581,8 +3507,8 @@ pub unsafe fn main_0(
             &ctx,
             ::core::ptr::null_mut::<Floc>(),
             0,
-            b"No targets specified and no makefile found\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"No targets specified and no makefile found\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[],
         ));
     }
@@ -3621,8 +3547,8 @@ pub unsafe fn main_0(
             &ctx,
             ::core::ptr::null_mut::<Floc>(),
             0,
-            b"warning: clock skew detected: your build may be incomplete\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"warning: clock skew detected: your build may be incomplete\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[],
         );
     }
@@ -3650,8 +3576,8 @@ unsafe fn handle_non_switch_argument(
             cv = (*cv).next;
         }
         if cv.is_null() {
-            cv = xmalloc(::core::mem::size_of::<CommandVariable>() as size_t)
-                as *mut CommandVariable;
+            cv = xmalloc(::core::mem::size_of::<CommandVariable>()
+                as size_t) as *mut CommandVariable;
             (*cv).variable = v;
             (*cv).next = ctx.command_variables.0.get();
             ctx.command_variables.0.set(cv);
@@ -3697,8 +3623,9 @@ unsafe fn handle_non_switch_argument(
             );
             *vp.offset(oldlen as isize) = ' ' as i32 as ::core::ffi::c_char;
             memcpy(
-                vp.offset(oldlen.wrapping_add(1) as isize) as *mut ::core::ffi::c_char
-                    as *mut ::core::ffi::c_void,
+                vp.offset(
+                    oldlen.wrapping_add(1) as isize,
+                ) as *mut ::core::ffi::c_char as *mut ::core::ffi::c_void,
                 fname_ptr as *const ::core::ffi::c_void,
                 (newlen as size_t).wrapping_add(1),
             );
@@ -3898,7 +3825,7 @@ fn normalize_argv_for_clap(
 /// `build_getopt_tables`/`getopt_long` pair -- rebuilt fresh on every
 /// `decode_switches` call, same as the table it replaced.
 fn build_clap_command(switches: &[CommandSwitch]) -> clap::Command {
-    use clap::{builder::OsStringValueParser, Arg, ArgAction, Command};
+    use clap::{Arg, ArgAction, Command, builder::OsStringValueParser};
     let mut cmd = Command::new("make")
         .no_binary_name(true)
         .disable_help_flag(true)
@@ -3923,16 +3850,14 @@ fn build_clap_command(switches: &[CommandSwitch]) -> clap::Command {
         }
         arg = match cs.type_0 {
             t if t == flag || t == flag_off || t == ignore => arg.action(ArgAction::Count),
-            _ if cs.noarg_value.is_null() => {
-                arg.action(ArgAction::Append)
-                    .num_args(1)
-                    .value_parser(OsStringValueParser::new())
-            }
-            _ => {
-                arg.action(ArgAction::Append)
-                    .num_args(0..=1)
-                    .value_parser(OsStringValueParser::new())
-            }
+            _ if cs.noarg_value.is_null() => arg
+                .action(ArgAction::Append)
+                .num_args(1)
+                .value_parser(OsStringValueParser::new()),
+            _ => arg
+                .action(ArgAction::Append)
+                .num_args(0..=1)
+                .value_parser(OsStringValueParser::new()),
         };
         cmd = cmd.arg(arg);
     }
@@ -4009,8 +3934,8 @@ fn apply_value_switch(
                 ctx,
                 NILF,
                 strlen(op) as size_t,
-                b"the '%s%s' option requires a non-empty string argument\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"the '%s%s' option requires a non-empty string argument\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[
                     FmtArg::Str(if cs.c <= CHAR_MAX {
                         b"-\0" as *const u8 as *const ::core::ffi::c_char
@@ -4080,8 +4005,8 @@ fn apply_value_switch(
                             ctx,
                             NILF,
                             0,
-                            b"INTERNAL: multiple --temp-stdin options provided!\0" as *const u8
-                                as *const ::core::ffi::c_char,
+                            b"INTERNAL: multiple --temp-stdin options provided!\0"
+                                as *const u8 as *const ::core::ffi::c_char,
                             &[],
                         )
                     });
@@ -4206,9 +4131,10 @@ fn decode_switches(
             let doit = origin == o_command
                 || (cs.env() != 0 && (cs_origin.is_none() || origin >= cs_origin.unwrap().get()));
             if doit {
-                options.switches.borrow_mut()
-                    [switches_snapshot.iter().position(|s| s.c == cs.c).unwrap()]
-                .set_specified(1);
+                options
+                    .switches
+                    .borrow_mut()[switches_snapshot.iter().position(|s| s.c == cs.c).unwrap()]
+                    .set_specified(1);
             }
         }
         if let Some(c) = winner {
@@ -4241,9 +4167,10 @@ fn decode_switches(
         let doit = origin == o_command
             || (cs.env() != 0 && (cs_origin.is_none() || origin >= cs_origin.unwrap().get()));
         if doit {
-            options.switches.borrow_mut()
-                [switches_snapshot.iter().position(|s| s.c == cs.c).unwrap()]
-            .set_specified(1);
+            options
+                .switches
+                .borrow_mut()[switches_snapshot.iter().position(|s| s.c == cs.c).unwrap()]
+                .set_specified(1);
             if cs.type_0 != ignore {
                 let on = cs.type_0 == flag;
                 opt_set_flag(options, cs.c, on);
@@ -4269,9 +4196,10 @@ fn decode_switches(
             let doit = origin == o_command
                 || (cs.env() != 0 && (cs_origin.is_none() || origin >= cs_origin.unwrap().get()));
             if doit {
-                options.switches.borrow_mut()
-                    [switches_snapshot.iter().position(|s| s.c == cs.c).unwrap()]
-                .set_specified(1);
+                options
+                    .switches
+                    .borrow_mut()[switches_snapshot.iter().position(|s| s.c == cs.c).unwrap()]
+                    .set_specified(1);
             }
             apply_value_switch(
                 ctx, options, cs, raw_value, doit, cs_origin, origin, &mut bad,
@@ -4295,9 +4223,10 @@ fn decode_switches(
             let doit = origin == o_command
                 || (cs.env() != 0 && (cs_origin.is_none() || origin >= cs_origin.unwrap().get()));
             if doit {
-                options.switches.borrow_mut()
-                    [switches_snapshot.iter().position(|s| s.c == cs.c).unwrap()]
-                .set_specified(1);
+                options
+                    .switches
+                    .borrow_mut()[switches_snapshot.iter().position(|s| s.c == cs.c).unwrap()]
+                    .set_specified(1);
             }
             if !doit {
                 continue;
@@ -4327,8 +4256,7 @@ fn decode_switches(
                                 NILF,
                                 0,
                                 b"the '-%c' option requires a positive integer argument\0"
-                                    as *const u8
-                                    as *const ::core::ffi::c_char,
+                                    as *const u8 as *const ::core::ffi::c_char,
                                 &[FmtArg::Int(cs.c as i64)],
                             );
                         }
@@ -4650,10 +4578,10 @@ pub unsafe fn define_makeflags(
     let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
     let ref_0: [::core::ffi::c_char; 14] =
         ::core::mem::transmute::<[u8; 14], [::core::ffi::c_char; 14]>(*b"MAKEOVERRIDES\0");
-    let posixref: [::core::ffi::c_char; 24] = ::core::mem::transmute::<
-        [u8; 24],
-        [::core::ffi::c_char; 24],
-    >(*b"-*-command-variables-*-\0");
+    let posixref: [::core::ffi::c_char; 24] =
+        ::core::mem::transmute::<[u8; 24], [::core::ffi::c_char; 24]>(
+            *b"-*-command-variables-*-\0",
+        );
     let evalref: [::core::ffi::c_char; 21] =
         ::core::mem::transmute::<[u8; 21], [::core::ffi::c_char; 21]>(*b" $(-*-eval-flags-*-)\0");
     let switches = options.switches.borrow();
@@ -4703,8 +4631,7 @@ pub unsafe fn define_makeflags(
                     if !((*cs).c <= CHAR_MAX)
                         && ((opt_flag_int(options, (*cs).c) == 0) as i32
                             == ((*cs).type_0 as ::core::ffi::c_uint
-                                == flag_off as i32 as ::core::ffi::c_uint)
-                                as i32
+                                == flag_off as i32 as ::core::ffi::c_uint) as i32
                             && ((*cs).default_value.is_null()
                                 || (*cs).specified() as i32 != 0
                                 || opt_flag_int(options, (*cs).c)
@@ -4767,13 +4694,13 @@ pub unsafe fn define_makeflags(
                             || opt_uint(options, (*cs).c)
                                 != *((*cs).noarg_value as *mut ::core::ffi::c_uint)
                         {
-                            alloca_allocations.push(::std::vec::from_elem(
-                                0,
-                                30_i32 as ::core::ffi::c_ulong as usize,
-                            ));
-                            let buf: *mut ::core::ffi::c_char =
-                                alloca_allocations.last_mut().unwrap().as_mut_ptr()
-                                    as *mut ::core::ffi::c_char;
+                            alloca_allocations.push(
+                                ::std::vec::from_elem(0, 30_i32 as ::core::ffi::c_ulong as usize),
+                            );
+                            let buf: *mut ::core::ffi::c_char = alloca_allocations
+                                .last_mut()
+                                .unwrap()
+                                .as_mut_ptr() as *mut ::core::ffi::c_char;
                             let buflen: i32 = sprintf(
                                 buf,
                                 b"%u\0" as *const u8 as *const ::core::ffi::c_char,
@@ -4823,13 +4750,13 @@ pub unsafe fn define_makeflags(
                             || opt_double(options, (*cs).c)
                                 != *((*cs).noarg_value as *mut ::core::ffi::c_double)
                         {
-                            alloca_allocations.push(::std::vec::from_elem(
-                                0,
-                                100_i32 as ::core::ffi::c_ulong as usize,
-                            ));
-                            let buf_0: *mut ::core::ffi::c_char =
-                                alloca_allocations.last_mut().unwrap().as_mut_ptr()
-                                    as *mut ::core::ffi::c_char;
+                            alloca_allocations.push(
+                                ::std::vec::from_elem(0, 100_i32 as ::core::ffi::c_ulong as usize),
+                            );
+                            let buf_0: *mut ::core::ffi::c_char = alloca_allocations
+                                .last_mut()
+                                .unwrap()
+                                .as_mut_ptr() as *mut ::core::ffi::c_char;
                             let buflen_0: i32 = sprintf(
                                 buf_0,
                                 b"%g\0" as *const u8 as *const ::core::ffi::c_char,
@@ -5001,8 +4928,7 @@ pub unsafe fn define_makeflags(
     // `inspect_err` rather than a bare `?`: the tail restores the variable
     // buffer this frame swapped out, and that has to run on the rejection path
     // too or the caller's expansion buffer is left displaced (#561).
-    v = lookup_variable(ctx, r, l)
-        .inspect_err(|_| restore_variable_buffer(ctx, bufsave, lensave))?;
+    v = lookup_variable(ctx, r, l).inspect_err(|_| restore_variable_buffer(ctx, bufsave, lensave))?;
     if v.as_ref()
         .is_some_and(|vr| !vr.value.is_null() && *vr.value.offset(0) as i32 != 0)
     {
@@ -5040,8 +4966,7 @@ pub unsafe fn define_makeflags(
         1,
         (*ctx.variable_globals.current_variable_set_list.get()).set,
         NILF,
-    )
-    .inspect_err(|_| restore_variable_buffer(ctx, bufsave, lensave))?;
+    ).inspect_err(|_| restore_variable_buffer(ctx, bufsave, lensave))?;
     (*v).set_special(1 as ::core::ffi::c_uint as ::core::ffi::c_uint);
     restore_variable_buffer(ctx, bufsave, lensave);
     Ok(v)
@@ -5131,8 +5056,8 @@ pub unsafe fn clean_jobserver(ctx: &crate::execctx::ExecContext, status: i32) {
                 ctx,
                 ::core::ptr::null_mut::<Floc>(),
                 INTSTR_LENGTH,
-                b"INTERNAL: exiting with %u jobserver tokens (should be 0)!\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"INTERNAL: exiting with %u jobserver tokens (should be 0)!\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[FmtArg::Uint(jobserver_tokens(ctx) as u64)],
             );
         } else {
@@ -5231,7 +5156,6 @@ unsafe fn die_cleanup_body(ctx: &crate::execctx::ExecContext, status: i32) {
 }
 pub const __CHAR_BIT__: i32 = 8;
 pub const __SCHAR_MAX__: i32 = 127;
-
 
 /// The command-line switch table, freshly built with its real contents — the
 /// former `.init_array` `run_static_initializers` body that populated the
@@ -5770,8 +5694,8 @@ fn switches_template() -> [CommandSwitch; 42] {
                 c: 'O' as i32,
                 type_0: string,
                 value_ptr: ::core::ptr::null_mut::<::core::ffi::c_void>(),
-                noarg_value: b"target\0" as *const u8 as *const ::core::ffi::c_char
-                    as *const ::core::ffi::c_void,
+                noarg_value: b"target\0"
+                    as *const u8 as *const ::core::ffi::c_char as *const ::core::ffi::c_void,
                 default_value: ::core::ptr::null::<::core::ffi::c_void>(),
                 long_name: b"output-sync\0" as *const u8 as *const ::core::ffi::c_char,
                 origin: ::core::ptr::null_mut::<variable_origin>(),
@@ -5811,8 +5735,8 @@ fn switches_template() -> [CommandSwitch; 42] {
                 c: CHAR_MAX + 1,
                 type_0: strlist,
                 value_ptr: ::core::ptr::null_mut::<::core::ffi::c_void>(),
-                noarg_value: b"basic\0" as *const u8 as *const ::core::ffi::c_char
-                    as *const ::core::ffi::c_void,
+                noarg_value: b"basic\0"
+                    as *const u8 as *const ::core::ffi::c_char as *const ::core::ffi::c_void,
                 default_value: ::core::ptr::null::<::core::ffi::c_void>(),
                 long_name: b"debug\0" as *const u8 as *const ::core::ffi::c_char,
                 origin: ::core::ptr::null_mut::<variable_origin>(),
@@ -5993,8 +5917,8 @@ fn switches_template() -> [CommandSwitch; 42] {
                 c: CHAR_MAX + 11,
                 type_0: string,
                 value_ptr: ::core::ptr::null_mut::<::core::ffi::c_void>(),
-                noarg_value: b"random\0" as *const u8 as *const ::core::ffi::c_char
-                    as *const ::core::ffi::c_void,
+                noarg_value: b"random\0"
+                    as *const u8 as *const ::core::ffi::c_char as *const ::core::ffi::c_void,
                 default_value: ::core::ptr::null::<::core::ffi::c_void>(),
                 long_name: b"shuffle\0" as *const u8 as *const ::core::ffi::c_char,
                 origin: ::core::ptr::null_mut::<variable_origin>(),
@@ -6034,8 +5958,8 @@ fn switches_template() -> [CommandSwitch; 42] {
                 c: WARN_OPT,
                 type_0: strlist,
                 value_ptr: ::core::ptr::null_mut::<::core::ffi::c_void>(),
-                noarg_value: b"warn\0" as *const u8 as *const ::core::ffi::c_char
-                    as *const ::core::ffi::c_void,
+                noarg_value: b"warn\0"
+                    as *const u8 as *const ::core::ffi::c_char as *const ::core::ffi::c_void,
                 default_value: ::core::ptr::null::<::core::ffi::c_void>(),
                 long_name: b"warn\0" as *const u8 as *const ::core::ffi::c_char,
                 origin: ::core::ptr::null_mut::<variable_origin>(),
@@ -6105,7 +6029,7 @@ mod default_load_average_tests {
 
 #[cfg(test)]
 mod job_slots_tests {
-    use super::{install_default_exec_context_for_test, opt_job_slots, with_options, Options};
+    use super::{Options, install_default_exec_context_for_test, opt_job_slots, with_options};
 
     /// `Options::job_slots` (the resolved `-j` width, the former `job_slots`
     /// global) defaults to 0 ("driven by an inherited jobserver / unlimited")
@@ -6138,15 +6062,8 @@ mod job_slots_tests {
 #[cfg(test)]
 mod output_sync_tests {
     use super::{
-        classify_output_sync,
-        install_default_exec_context_for_test,
-        opt_output_sync,
-        with_options,
-        Options,
-        OUTPUT_SYNC_LINE,
-        OUTPUT_SYNC_NONE,
-        OUTPUT_SYNC_RECURSE,
-        OUTPUT_SYNC_TARGET,
+        OUTPUT_SYNC_LINE, OUTPUT_SYNC_NONE, OUTPUT_SYNC_RECURSE, OUTPUT_SYNC_TARGET, Options,
+        classify_output_sync, install_default_exec_context_for_test, opt_output_sync, with_options,
     };
 
     #[test]
@@ -6256,7 +6173,15 @@ mod program_basename_tests {
     #[test]
     fn matches_the_strrchr_oracle() {
         for argv0 in [
-            "make", "./make", "/usr/bin/make", "a//b", "dir/", "/", "x", "../up/gmake", "sp ace/m k",
+            "make",
+            "./make",
+            "/usr/bin/make",
+            "a//b",
+            "dir/",
+            "/",
+            "x",
+            "../up/gmake",
+            "sp ace/m k",
         ] {
             let c = CString::new(argv0).unwrap();
             assert_eq!(
@@ -6273,17 +6198,9 @@ mod program_basename_tests {
 #[cfg(test)]
 mod special_target_latches_tests {
     use super::{
-        install_default_exec_context_for_test,
-        not_parallel,
-        one_shell,
-        posix_pedantic,
-        second_expansion,
-        set_not_parallel,
-        set_one_shell,
-        set_posix_pedantic,
-        set_second_expansion,
+        Options, install_default_exec_context_for_test, not_parallel, one_shell, posix_pedantic,
+        second_expansion, set_not_parallel, set_one_shell, set_posix_pedantic, set_second_expansion,
         with_options,
-        Options,
     };
 
     /// The four special-target feature latches default to false on a fresh
@@ -6353,7 +6270,7 @@ mod verify_flag_tests {
 
 #[cfg(test)]
 mod run_silent_tests {
-    use super::{install_default_exec_context_for_test, opt_run_silent, with_options, Options};
+    use super::{Options, install_default_exec_context_for_test, opt_run_silent, with_options};
 
     /// `Options::run_silent` carries the former `run_silent` global: false by
     /// default, true once `-s`/`.SILENT` sets it. Distinct storage from
@@ -6392,10 +6309,7 @@ mod run_silent_tests {
 #[cfg(test)]
 mod export_all_variables_tests {
     use super::{
-        install_default_exec_context_for_test,
-        opt_export_all_variables,
-        with_options,
-        Options,
+        Options, install_default_exec_context_for_test, opt_export_all_variables, with_options,
     };
 
     /// `Options::export_all_variables` carries the former
@@ -6434,7 +6348,7 @@ mod export_all_variables_tests {
 
 #[cfg(test)]
 mod cmd_prefix_tests {
-    use super::{install_default_exec_context_for_test, opt_cmd_prefix, with_options, Options};
+    use super::{Options, install_default_exec_context_for_test, opt_cmd_prefix, with_options};
 
     /// `Options::cmd_prefix` defaults to a tab (the recipe prefix), *not* the
     /// `Cell`/`Default` `\0`, and is changed by `.RECIPEPREFIX`.
@@ -6466,7 +6380,7 @@ mod cmd_prefix_tests {
 #[cfg(test)]
 mod stdio_traced_tests {
     use {
-        super::{install_default_exec_context_for_test, with_options, Options},
+        super::{Options, install_default_exec_context_for_test, with_options},
         crate::output::{set_stdio_traced, stdio_traced},
     };
 
@@ -6498,7 +6412,7 @@ mod stdio_traced_tests {
 
 #[cfg(test)]
 mod default_job_slots_tests {
-    use super::{default_job_slots, INVALID_JOB_SLOTS};
+    use super::{INVALID_JOB_SLOTS, default_job_slots};
 
     /// `default_job_slots` is an immutable `static` holding the option's
     /// read-only default and is accessible from safe code.
@@ -6510,7 +6424,7 @@ mod default_job_slots_tests {
 
 #[cfg(test)]
 mod master_job_slots_tests {
-    use super::{install_default_exec_context_for_test, master_job_slots, with_options, Options};
+    use super::{Options, install_default_exec_context_for_test, master_job_slots, with_options};
 
     /// The master jobserver slot count defaults to 0 on a fresh `Options` (the
     /// former `MASTER_JOB_SLOTS` global).
@@ -6542,11 +6456,8 @@ mod master_job_slots_tests {
 #[cfg(test)]
 mod command_count_tests {
     use super::{
-        bump_command_count,
-        install_default_exec_context_for_test,
-        opt_command_count,
+        Options, bump_command_count, install_default_exec_context_for_test, opt_command_count,
         with_options,
-        Options,
     };
 
     /// `Options::command_count` carries the former `command_count` global: it
@@ -6605,7 +6516,11 @@ mod goal_floc_tests {
         let floc = goal_floc(&ctx, &goal).expect("a goal with a source file has a floc");
 
         let filenm = floc.filenm.expect("the floc carries the goal's file name");
-        assert_ne!(strcache_iscached(filenm.as_ptr()), 0, "the name is interned");
+        assert_ne!(
+            strcache_iscached(filenm.as_ptr()),
+            0,
+            "the name is interned"
+        );
         assert_eq!(filenm.to_bytes(), b"goal-floc-test/inc.mk");
         assert_eq!((floc.lineno, floc.offset), (7, 3));
     }
@@ -6620,11 +6535,8 @@ mod goal_floc_tests {
 #[cfg(test)]
 mod snapped_deps_tests {
     use super::{
-        install_default_exec_context_for_test,
-        mark_snapped_deps,
-        opt_snapped_deps,
+        Options, install_default_exec_context_for_test, mark_snapped_deps, opt_snapped_deps,
         with_options,
-        Options,
     };
 
     /// `Options::snapped_deps` carries the former `file::SNAPPED_DEPS` global: it
@@ -6658,10 +6570,7 @@ mod snapped_deps_tests {
 #[cfg(test)]
 mod rebuilding_makefiles_tests {
     use super::{
-        install_default_exec_context_for_test,
-        opt_rebuilding_makefiles,
-        with_options,
-        Options,
+        Options, install_default_exec_context_for_test, opt_rebuilding_makefiles, with_options,
     };
 
     /// `Options::rebuilding_makefiles` carries the former `REBUILDING_MAKEFILES`
@@ -6762,7 +6671,7 @@ mod disable_builtins_latch_tests {
 
 #[cfg(test)]
 mod option_helper_tests {
-    use super::{opt_flag_int, opt_set_flag, opt_set_str, should_print_dir, Options, CHAR_MAX};
+    use super::{CHAR_MAX, Options, opt_flag_int, opt_set_flag, opt_set_str, should_print_dir};
 
     /// Every `flag`-type switch round-trips through `opt_set_flag` ->
     /// `opt_flag_int`, covering both the letter and `CHAR_MAX`-offset codes.
@@ -6871,9 +6780,7 @@ mod should_print_dir_unsafe_oracle {
 #[cfg(test)]
 mod should_print_dir_diff_tests {
     use super::{
-        should_print_dir,
-        should_print_dir_unsafe_oracle::should_print_dir as oracle,
-        Options,
+        Options, should_print_dir, should_print_dir_unsafe_oracle::should_print_dir as oracle,
     };
 
     /// Build an `Options` from a tri-state `--print-directory`, the silent
@@ -6971,7 +6878,7 @@ mod clean_jobserver_tests {
 
 #[cfg(test)]
 mod jobserver_and_stdin_cleanup_tests {
-    use super::{reset_jobserver, temp_stdin_unlink, with_options, Options};
+    use super::{Options, reset_jobserver, temp_stdin_unlink, with_options};
 
     /// `reset_jobserver` clears the auth field and tears down the (absent)
     /// jobserver. With no jobserver configured, `jobserver_clear` is a no-op,
@@ -7029,12 +6936,8 @@ mod jobserver_and_stdin_cleanup_tests {
 mod decode_switches_clap_vs_getopt_tests {
     use {
         super::{
-            decode_switches,
-            getopt_oracle_test::decode_switches_oracle,
-            install_default_exec_context_for_test,
-            o_command,
-            o_env,
-            Options,
+            Options, decode_switches, getopt_oracle_test::decode_switches_oracle,
+            install_default_exec_context_for_test, o_command, o_env,
         },
         crate::{execctx::ExecContext, variable::init_hash_global_variable_set},
         std::ffi::CString,
@@ -7253,9 +7156,9 @@ mod decode_switches_clap_vs_getopt_tests {
         check(&["--jobs", "4"], o_command);
         check(&["-j", "target"], o_command); // non-numeric next: -j stays bare, "target" is a target
         check(&["-j4", "-j8"], o_command); // repeats: last wins
-                                           // o_env, not o_command: an explicit empty value is a real error
-                                           // (bad=1), and bad=1 with origin==o_command triggers print_usage(),
-                                           // which exits the whole test process.
+        // o_env, not o_command: an explicit empty value is a real error
+        // (bad=1), and bad=1 with origin==o_command triggers print_usage(),
+        // which exits the whole test process.
         check(&["--jobs="], o_env); // explicit empty value (distinct from bare --jobs): error
     }
 
@@ -7393,13 +7296,8 @@ mod decode_switches_clap_vs_getopt_tests {
 mod decode_switches_error_paths {
     use {
         super::{
-            decode_debug_flags,
-            decode_output_sync_flags,
-            decode_switches,
-            expand_command_line_file,
-            install_default_exec_context_for_test,
-            o_env,
-            Options,
+            Options, decode_debug_flags, decode_output_sync_flags, decode_switches,
+            expand_command_line_file, install_default_exec_context_for_test, o_env,
         },
         crate::{build_result::BuildError, execctx::ExecContext},
     };

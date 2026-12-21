@@ -9,7 +9,7 @@ pub use crate::ffi_types::{__ino_t, __off_t, __size_t, dev_t, ino_t, size_t, tim
 use crate::{
     entry::db_level,
     floc::Floc,
-    output::{fatal_err, FmtArg},
+    output::{FmtArg, fatal_err},
     strcache::strcache_add_len,
 };
 
@@ -935,7 +935,7 @@ mod split_dir_unsafe_oracle {
     //! and basename bytes (AGENTS rule 3).
     use {
         super::{split_dir, split_dir_parts},
-        ::core::ffi::{c_char, CStr},
+        ::core::ffi::{CStr, c_char},
     };
 
     /// Verbatim pre-conversion implementation: returns the owned dirname buffer,
@@ -1017,9 +1017,9 @@ mod open_directories_tests {
 /// tested against the `malloc`/`realloc`'d byte block it replaced.
 #[cfg(test)]
 mod read_dirstream_tests {
-    use super::{d_type_of, dirent, read_dirstream, DirStream};
+    use super::{DirStream, d_type_of, dirent, read_dirstream};
     use crate::fs::FileKind;
-    use ::core::ffi::{c_char, c_void, CStr};
+    use ::core::ffi::{CStr, c_char, c_void};
 
     /// The pre-conversion `read_dirstream` body, verbatim, with the
     /// context's `read_dirstream_buf`/`read_dirstream_bufsz` cells replaced by
@@ -1059,7 +1059,10 @@ mod read_dirstream_tests {
     /// `new_buffer_is_sound_and_correct_including_growth` for the Miri-checked
     /// side).
     #[test]
-    #[cfg_attr(miri, ignore = "the preserved oracle has the UB this conversion removes")]
+    #[cfg_attr(
+        miri,
+        ignore = "the preserved oracle has the UB this conversion removes",
+    )]
     fn matches_the_realloc_block_oracle_including_growth() {
         let ctx = crate::entry::install_default_exec_context_for_test();
         let long = |n: usize| vec![b'x'; n].into_boxed_slice();
@@ -1068,7 +1071,10 @@ mod read_dirstream_tests {
         // (the buffer must not shrink or corrupt).
         let entries: Vec<(Box<[u8]>, Option<FileKind>)> = vec![
             (b"a".to_vec().into_boxed_slice(), None),
-            (b"Makefile".to_vec().into_boxed_slice(), Some(FileKind::File)),
+            (
+                b"Makefile".to_vec().into_boxed_slice(),
+                Some(FileKind::File),
+            ),
             (long(255), Some(FileKind::Dir)),
             (long(256), Some(FileKind::Symlink)),
             (long(1000), Some(FileKind::Other)),

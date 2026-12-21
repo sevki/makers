@@ -153,8 +153,8 @@ pub unsafe fn readline(
                 ctx,
                 &raw mut (*ebuf).floc,
                 0,
-                b"warning: NUL character seen; rest of line ignored\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"warning: NUL character seen; rest of line ignored\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[],
             );
             *p.offset(0_i32 as isize) = '\n' as i32 as ::core::ffi::c_char;
