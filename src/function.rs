@@ -1,37 +1,15 @@
 #[cfg(target_family = "wasm")]
 use crate::compat::pipe;
 pub use crate::ffi_types::{
-    __blkcnt_t,
-    __blksize_t,
-    __dev_t,
-    __gid_t,
-    __ino_t,
-    __mode_t,
-    __nlink_t,
-    __off64_t,
-    __off_t,
-    __pid_t,
-    __syscall_slong_t,
-    __time_t,
-    __uid_t,
-    pid_t,
-    ptrdiff_t,
-    size_t,
-    ssize_t,
-    uintmax_t,
+    __blkcnt_t, __blksize_t, __dev_t, __gid_t, __ino_t, __mode_t, __nlink_t, __off_t, __off64_t,
+    __pid_t, __syscall_slong_t, __time_t, __uid_t, pid_t, ptrdiff_t, size_t, ssize_t, uintmax_t,
 };
+#[cfg(unix)]
+use libc::pipe;
 use {
     crate::{
         file::{File, VariableSet, VariableSetList},
-        misc::{
-            alpha_cmp,
-            end_of_token,
-            find_next_token,
-            make_lltoa,
-            next_token,
-            xmalloc,
-            xstrndup,
-        },
+        misc::{alpha_cmp, end_of_token, find_next_token, make_lltoa, next_token, xmalloc, xstrndup},
         output::FmtArg,
         stdio::FILE,
         strcache::strcache_add,
@@ -39,8 +17,6 @@ use {
     libc::{__errno_location, close, free, remove, sprintf, strerror, strstr},
     std::sync::atomic::Ordering,
 };
-#[cfg(unix)]
-use libc::pipe;
 extern "C" {
     fn read(__fd: i32, __buf: *mut ::core::ffi::c_void, __nbytes: size_t) -> ssize_t;
     static mut stderr: *mut FILE;
@@ -151,12 +127,8 @@ use {
     crate::{
         entry::{db_level, stopchar_map},
         expand::{
-            allocated_expand_string_for_file,
-            expand_argument,
-            expand_string_buf,
-            expand_variable_output,
-            install_variable_buffer,
-            restore_variable_buffer,
+            allocated_expand_string_for_file, expand_argument, expand_string_buf,
+            expand_variable_output, install_variable_buffer, restore_variable_buffer,
             variable_buffer_output,
         },
         hash::{hash_find_item, hash_init, hash_insert, hash_load, jhash},
@@ -165,12 +137,8 @@ use {
         posixos::fd_noinherit,
         read::{eval_buffer, find_percent, parse_file_seq},
         variable::{
-            define_variable_in_set,
-            lookup_variable,
-            pop_variable_scope,
-            push_new_variable_scope,
-            target_environment,
-            warn_undefined,
+            define_variable_in_set, lookup_variable, pop_variable_scope, push_new_variable_scope,
+            target_environment, warn_undefined,
         },
     },
     rustc_hash::FxHashMap,
@@ -280,8 +248,9 @@ unsafe fn function_table_entry_hash_1(keyv: *const ::core::ffi::c_void) -> u64 {
     let key: *const FunctionTableEntry = keyv as *const FunctionTableEntry;
     let mut _result_: u64 = 0;
     let _key_: *const ::core::ffi::c_uchar = (*key).name as *const ::core::ffi::c_uchar;
-    _result_ = _result_
-        .wrapping_add(jhash(::core::slice::from_raw_parts(_key_, (*key).len as usize)) as u64);
+    _result_ = _result_.wrapping_add(jhash(
+        ::core::slice::from_raw_parts(_key_, (*key).len as usize),
+    ) as u64);
     _result_
 }
 fn function_table_entry_hash_2(keyv: *const ::core::ffi::c_void) -> u64 {
@@ -444,7 +413,7 @@ fn patsubst_bytes(
 /// quoted it, as `find_percent` does in place: the unquoted bytes and the `%`
 /// offset within them. Borrows `s` unchanged unless it held an escaped `%`.
 fn unquote_percent(s: &[u8]) -> (::std::borrow::Cow<'_, [u8]>, Option<usize>) {
-    use crate::parser::{find_percent_cached, FindPercentCached};
+    use crate::parser::{FindPercentCached, find_percent_cached};
     match find_percent_cached(s) {
         FindPercentCached::AsIs(idx) => (::std::borrow::Cow::Borrowed(s), idx),
         FindPercentCached::Collapsed { mut buf, idx } => {
@@ -948,7 +917,6 @@ fn func_flavor(
 
 #[cfg(test)]
 mod func_origin_flavor_tests {
-
     // Since #442 the raw-ABI handlers return `Result`, while the verbatim-C
     // oracles they are compared against still return the bare output cursor
     // (AGENTS.md rule 3 keeps those byte-identical to the translated source).
@@ -973,19 +941,11 @@ mod func_origin_flavor_tests {
     }
     use {
         super::{
-            define_variable_in_set,
-            flavor_message,
-            lookup_variable,
-            o_override,
-            origin_message,
-            size_t,
-            strlen,
-            variable,
-            variable_buffer_output,
-            variable_origin,
+            define_variable_in_set, flavor_message, lookup_variable, o_override, origin_message,
+            size_t, strlen, variable, variable_buffer_output, variable_origin,
         },
-        crate::expand::{initialize_variable_output, VARIABLE_BUFFER_TEST_LOCK},
-        std::ffi::{c_char, CString},
+        crate::expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
+        std::ffi::{CString, c_char},
     };
     #[test]
     fn origin_message_matches_c_switch() {
@@ -1028,8 +988,7 @@ mod func_origin_flavor_tests {
             ctx,
             *argv.offset(0_i32 as isize),
             strlen(*argv.offset(0_i32 as isize)) as size_t,
-        )
-        .unwrap_or_else(|e| crate::output::exit_on_err(e));
+        ).unwrap_or_else(|e| crate::output::exit_on_err(e));
         if v.is_null() {
             o = variable_buffer_output(ctx, o, b"undefined\0" as *const u8 as *const c_char, 9);
         } else {
@@ -1105,8 +1064,7 @@ mod func_origin_flavor_tests {
             ctx,
             *argv.offset(0_i32 as isize),
             strlen(*argv.offset(0_i32 as isize)) as size_t,
-        )
-        .unwrap_or_else(|e| crate::output::exit_on_err(e));
+        ).unwrap_or_else(|e| crate::output::exit_on_err(e));
         if v.is_null() {
             o = variable_buffer_output(ctx, o, b"undefined\0" as *const u8 as *const c_char, 9);
         } else if (*v).recursive() != 0 {
@@ -1159,8 +1117,7 @@ mod func_origin_flavor_tests {
                 recursive as i32,
                 ::core::ptr::null_mut(),
                 ::core::ptr::null(),
-            )
-            .expect("test fixture defines a well-formed name");
+            ).expect("test fixture defines a well-formed name");
         }
         let mut argv: [*mut c_char; 2] = [cname.as_ptr() as *mut c_char, ::core::ptr::null_mut()];
         let fname = CString::new("f").unwrap();
@@ -1182,8 +1139,7 @@ mod func_origin_flavor_tests {
                 name.len() as size_t,
                 o_override,
                 ::core::ptr::null_mut(),
-            )
-            .expect("test fixture defines a well-formed name");
+            ).expect("test fixture defines a well-formed name");
         }
         out
     }
@@ -1425,12 +1381,12 @@ mod word_family_tests {
     //! For `func_words` this cross-checks `u32::to_string` against the original
     //! `sprintf("%u")`.
     use {
-        super::{func_firstword, func_lastword, func_words, size_t, tokens, SafeFunc},
+        super::{SafeFunc, func_firstword, func_lastword, func_words, size_t, tokens},
         crate::{
             entry::initialize_stopchar_map,
-            expand::{initialize_variable_output, VARIABLE_BUFFER_TEST_LOCK},
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
         },
-        std::ffi::{c_char, CString},
+        std::ffi::{CString, c_char},
     };
 
     type Handler = unsafe fn(
@@ -1579,22 +1535,14 @@ mod path_family_tests {
     //! output for both `notdir`/`suffix` and `basename`/`dir`.
     use {
         super::{
-            find_next_token,
-            func_basename_dir,
-            func_notdir_suffix,
-            size_t,
-            stop_set,
-            variable_buffer_output,
-            SafeFunc,
-            MAP_DIRSEP,
-            MAP_DOT,
-            MAP_NUL,
+            MAP_DIRSEP, MAP_DOT, MAP_NUL, SafeFunc, find_next_token, func_basename_dir,
+            func_notdir_suffix, size_t, stop_set, variable_buffer_output,
         },
         crate::{
             entry::initialize_stopchar_map,
-            expand::{initialize_variable_output, VARIABLE_BUFFER_TEST_LOCK},
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
         },
-        std::ffi::{c_char, CString},
+        std::ffi::{CString, c_char},
     };
 
     type Handler = unsafe fn(
@@ -1826,18 +1774,14 @@ mod affix_tests {
     //! safe handler, asserting byte-identical output for both addprefix/addsuffix.
     use {
         super::{
-            find_next_token,
-            func_addsuffix_addprefix,
-            size_t,
-            strlen,
+            SafeFunc, find_next_token, func_addsuffix_addprefix, size_t, strlen,
             variable_buffer_output,
-            SafeFunc,
         },
         crate::{
             entry::initialize_stopchar_map,
-            expand::{initialize_variable_output, VARIABLE_BUFFER_TEST_LOCK},
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
         },
-        std::ffi::{c_char, CString},
+        std::ffi::{CString, c_char},
     };
 
     type Handler = unsafe fn(
@@ -2102,15 +2046,13 @@ unsafe fn parse_numeric_err(
 ) -> Result<i64, crate::build_result::BuildError> {
     match classify_numeric(s.to_bytes()) {
         NumParse::Ok(n) => Ok(n),
-        NumParse::Empty => {
-            Err(fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                msg.to_bytes().len() as size_t,
-                c"%s: empty value".as_ptr(),
-                &[FmtArg::Str((msg.as_ptr()) as *const ::core::ffi::c_char)],
-            ))
-        }
+        NumParse::Empty => Err(fatal_err(
+            ctx,
+            ctx.expanding_var_floc(),
+            msg.to_bytes().len() as size_t,
+            c"%s: empty value".as_ptr(),
+            &[FmtArg::Str((msg.as_ptr()) as *const ::core::ffi::c_char)],
+        )),
         other => {
             let fmt = if other == NumParse::OutOfRange {
                 c"%s: '%s' out of range"
@@ -2197,10 +2139,9 @@ fn func_wordlist(
             return Err(fatal_err(
                 ctx,
                 ctx.expanding_var_floc(),
-                (badfirst.to_bytes().len() as size_t).wrapping_add(strlen(make_lltoa(
-                    start,
-                    &raw mut buf as *mut ::core::ffi::c_char,
-                )) as size_t),
+                (badfirst.to_bytes().len() as size_t).wrapping_add(strlen(
+                    make_lltoa(start, &raw mut buf as *mut ::core::ffi::c_char),
+                ) as size_t),
                 c"%s: '%s'".as_ptr(),
                 &[
                     FmtArg::Str((badfirst.as_ptr()) as *const ::core::ffi::c_char),
@@ -2224,10 +2165,9 @@ fn func_wordlist(
             return Err(fatal_err(
                 ctx,
                 ctx.expanding_var_floc(),
-                (badsecond.to_bytes().len() as size_t).wrapping_add(strlen(make_lltoa(
-                    stop,
-                    &raw mut buf as *mut ::core::ffi::c_char,
-                )) as size_t),
+                (badsecond.to_bytes().len() as size_t).wrapping_add(strlen(
+                    make_lltoa(stop, &raw mut buf as *mut ::core::ffi::c_char),
+                ) as size_t),
                 c"%s: '%s'".as_ptr(),
                 &[
                     FmtArg::Str((badsecond.as_ptr()) as *const ::core::ffi::c_char),
@@ -2295,22 +2235,15 @@ mod filter_filterout_tests {
     //! `filter-out`.
     use {
         super::{
-            find_next_token,
-            find_percent,
-            func_filter_filterout,
-            memcmp,
-            pattern_matches,
-            size_t,
-            strlen,
-            variable_buffer_output,
-            SafeFunc,
+            SafeFunc, find_next_token, find_percent, func_filter_filterout, memcmp, pattern_matches,
+            size_t, strlen, variable_buffer_output,
         },
         crate::{
             entry::initialize_stopchar_map,
-            expand::{initialize_variable_output, VARIABLE_BUFFER_TEST_LOCK},
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
         },
         rustc_hash::FxHashMap,
-        std::ffi::{c_char, c_void, CString},
+        std::ffi::{CString, c_char, c_void},
     };
 
     type Handler = unsafe fn(
@@ -2422,8 +2355,7 @@ mod filter_filterout_tests {
             wp = wp.offset(1_i32 as isize);
         }
         hashing = (literals > 1
-            && (literals as ::core::ffi::c_ulong).wrapping_mul(word_count) >= 10)
-            as i32;
+            && (literals as ::core::ffi::c_ulong).wrapping_mul(word_count) >= 10) as i32;
         if hashing != 0 {
             a_word_table.reserve(word_count as usize);
             wp = words;
@@ -2605,7 +2537,6 @@ mod filter_filterout_tests {
 }
 #[cfg(test)]
 mod selection_tests {
-
     //! AGENTS.md rule #3: the pre-conversion `unsafe` bodies of `func_findstring`,
     //! `func_word` and `func_wordlist` are preserved verbatim below as
     //! `*_unsafe_oracle` and driven through the real variable-output buffer
@@ -2615,25 +2546,15 @@ mod selection_tests {
     //! signature into blocks), so identical output confirms no behavioral drift.
     use {
         super::{
-            func_findstring,
-            func_word,
-            func_wordlist,
-            make_lltoa,
-            parse_numeric,
-            size_t,
-            strlen,
-            strstr,
-            tokens,
-            variable_buffer_output,
-            word_span,
-            FmtArg,
+            FmtArg, func_findstring, func_word, func_wordlist, make_lltoa, parse_numeric, size_t,
+            strlen, strstr, tokens, variable_buffer_output, word_span,
         },
         crate::{
             entry::initialize_stopchar_map,
-            expand::{initialize_variable_output, VARIABLE_BUFFER_TEST_LOCK},
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
             output::fatal,
         },
-        std::ffi::{c_char, CString},
+        std::ffi::{CString, c_char},
     };
 
     // Since #442 the raw-ABI handlers return `Result`, while the verbatim-C
@@ -2738,8 +2659,9 @@ mod selection_tests {
             fatal(
                 ctx,
                 ctx.expanding_var_floc(),
-                (badfirst.to_bytes().len() as size_t)
-                    .wrapping_add(strlen(make_lltoa(start, &raw mut buf as *mut c_char)) as size_t),
+                (badfirst.to_bytes().len() as size_t).wrapping_add(strlen(
+                    make_lltoa(start, &raw mut buf as *mut c_char),
+                ) as size_t),
                 c"%s: '%s'".as_ptr(),
                 &[
                     FmtArg::Str((badfirst.as_ptr()) as *const c_char),
@@ -2756,8 +2678,9 @@ mod selection_tests {
             fatal(
                 ctx,
                 ctx.expanding_var_floc(),
-                (badsecond.to_bytes().len() as size_t)
-                    .wrapping_add(strlen(make_lltoa(stop, &raw mut buf as *mut c_char)) as size_t),
+                (badsecond.to_bytes().len() as size_t).wrapping_add(strlen(
+                    make_lltoa(stop, &raw mut buf as *mut c_char),
+                ) as size_t),
                 c"%s: '%s'".as_ptr(),
                 &[
                     FmtArg::Str((badsecond.as_ptr()) as *const c_char),
@@ -2891,10 +2814,9 @@ unsafe fn func_foreach(
     let vp: *mut ::core::ffi::c_char = next_token(varname.as_ptr());
     // Bridge to the safe `end_of_token`: terminate the token by writing a NUL
     // at `vp + token_len` (the offset of the first whitespace/NUL).
-    let vp_eot = vp.add(end_of_token(::core::slice::from_raw_parts(
-        vp as *const u8,
-        strlen(vp),
-    )));
+    let vp_eot = vp.add(end_of_token(
+        ::core::slice::from_raw_parts(vp as *const u8, strlen(vp)),
+    ));
     *vp_eot = 0;
     push_new_variable_scope(ctx);
     // `inspect_err` rather than a bare `?`: the scope pushed above is popped at
@@ -2909,8 +2831,7 @@ unsafe fn func_foreach(
         0,
         (*ctx.variable_globals.current_variable_set_list.get()).set,
         NILF,
-    )
-    .inspect_err(|_| pop_variable_scope(ctx))?;
+    ).inspect_err(|_| pop_variable_scope(ctx))?;
     loop {
         p = find_next_token(&raw mut list_iterator, &raw mut len);
         if p.is_null() {
@@ -2982,8 +2903,7 @@ unsafe fn func_let(
             0,
             (*ctx.variable_globals.current_variable_set_list.get()).set,
             NILF,
-        )
-        .inspect_err(|_| pop_variable_scope(ctx))?;
+        ).inspect_err(|_| pop_variable_scope(ctx))?;
         vp = find_next_token(&raw mut vp_next, &raw mut vlen);
         while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
             .offset(*vp_next as ::core::ffi::c_uchar as isize) as i32
@@ -3003,8 +2923,7 @@ unsafe fn func_let(
             0,
             (*ctx.variable_globals.current_variable_set_list.get()).set,
             NILF,
-        )
-        .inspect_err(|_| pop_variable_scope(ctx))?;
+        ).inspect_err(|_| pop_variable_scope(ctx))?;
     }
     // Same contract as the definitions above: the scope comes back off before
     // a rejected body expansion escapes.
@@ -3257,7 +3176,6 @@ fn func_sort(
 }
 #[cfg(test)]
 mod strip_sort_tests {
-
     //! AGENTS.md rule #3: the pre-conversion `unsafe` bodies of `func_strip`
     //! and `func_sort` are preserved *verbatim* below as `*_unsafe_oracle` and
     //! driven through the real variable-output buffer alongside the converted
@@ -3265,13 +3183,13 @@ mod strip_sort_tests {
     //! per-word `variable_buffer_output` calls and the trailing `o -= 1` trim
     //! the safe versions replaced with an owned buffer + `pop()`.
     use {
-        super::{func_sort, func_strip, size_t, stop_set, tokens, MAP_BLANK, MAP_NEWLINE},
+        super::{MAP_BLANK, MAP_NEWLINE, func_sort, func_strip, size_t, stop_set, tokens},
         crate::{
             entry::initialize_stopchar_map,
-            expand::{initialize_variable_output, VARIABLE_BUFFER_TEST_LOCK},
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
             misc::alpha_cmp,
         },
-        std::ffi::{c_char, CString},
+        std::ffi::{CString, c_char},
     };
 
     // Since #442 the raw-ABI handlers return `Result`, while the verbatim-C
@@ -3524,27 +3442,23 @@ unsafe fn parse_textint(
     let p: *const ::core::ffi::c_char = next_token(number);
     let t = ::core::ffi::CStr::from_ptr(p).to_bytes();
     match classify_textint(t) {
-        TextInt::Empty => {
-            Err(fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                strlen(msg) as size_t,
-                b"%s: empty value\0" as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str((msg) as *const ::core::ffi::c_char)],
-            ))
-        }
-        TextInt::NotNumeric => {
-            Err(fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                (strlen(msg) as size_t).wrapping_add(strlen(number) as size_t),
-                b"%s: '%s'\0" as *const u8 as *const ::core::ffi::c_char,
-                &[
-                    FmtArg::Str((msg) as *const ::core::ffi::c_char),
-                    FmtArg::Str((number) as *const ::core::ffi::c_char),
-                ],
-            ))
-        }
+        TextInt::Empty => Err(fatal_err(
+            ctx,
+            ctx.expanding_var_floc(),
+            strlen(msg) as size_t,
+            b"%s: empty value\0" as *const u8 as *const ::core::ffi::c_char,
+            &[FmtArg::Str((msg) as *const ::core::ffi::c_char)],
+        )),
+        TextInt::NotNumeric => Err(fatal_err(
+            ctx,
+            ctx.expanding_var_floc(),
+            (strlen(msg) as size_t).wrapping_add(strlen(number) as size_t),
+            b"%s: '%s'\0" as *const u8 as *const ::core::ffi::c_char,
+            &[
+                FmtArg::Str((msg) as *const ::core::ffi::c_char),
+                FmtArg::Str((number) as *const ::core::ffi::c_char),
+            ],
+        )),
         TextInt::Parsed {
             sign: s,
             num_start,
@@ -3603,16 +3517,16 @@ unsafe fn func_intcmp(
     let llim: *const ::core::ffi::c_char = parse_textint(
         ctx,
         lhs_str.as_ptr(),
-        b"non-numeric first argument to 'intcmp' function\0" as *const u8
-            as *const ::core::ffi::c_char,
+        b"non-numeric first argument to 'intcmp' function\0"
+            as *const u8 as *const ::core::ffi::c_char,
         &raw mut lsign,
         &raw mut lnum,
     )?;
     let rlim: *const ::core::ffi::c_char = parse_textint(
         ctx,
         rhs_str.as_ptr(),
-        b"non-numeric second argument to 'intcmp' function\0" as *const u8
-            as *const ::core::ffi::c_char,
+        b"non-numeric second argument to 'intcmp' function\0"
+            as *const u8 as *const ::core::ffi::c_char,
         &raw mut rsign,
         &raw mut rnum,
     )?;
@@ -4013,8 +3927,7 @@ pub unsafe fn shell_completed(
         &raw mut buf as *mut ::core::ffi::c_char,
         o_override,
         0,
-    )
-    .map(|_| ())
+    ).map(|_| ())
 }
 /// Read everything from pipe `fd` into an owned, growing buffer (was the inline
 /// xmalloc/xrealloc read loop in `func_shell_base`). Retries on `EINTR`, grows
@@ -4514,7 +4427,7 @@ unsafe fn func_file(
                         b"open: %s: %s\0" as *const u8 as *const ::core::ffi::c_char,
                         &name_c,
                         &e,
-                    ))
+                    ));
                 }
             }
         };
@@ -4595,7 +4508,7 @@ unsafe fn func_file(
                         b"open: %s: %s\0" as *const u8 as *const ::core::ffi::c_char,
                         &name_c,
                         &e,
-                    ))
+                    ));
                 }
             }
         };
@@ -4619,7 +4532,7 @@ unsafe fn func_file(
                         b"read: %s: %s\0" as *const u8 as *const ::core::ffi::c_char,
                         &name_c,
                         &e,
-                    ))
+                    ));
                 }
             }
         }
@@ -4685,21 +4598,14 @@ mod func_abspath_tests {
     //! base.
     use {
         super::{
-            abspath_into,
-            abspath_result,
-            find_next_token,
-            func_abspath,
-            size_t,
-            starting_directory_bytes,
-            variable_buffer_output,
-            SafeFunc,
-            GET_PATH_MAX,
+            GET_PATH_MAX, SafeFunc, abspath_into, abspath_result, find_next_token, func_abspath,
+            size_t, starting_directory_bytes, variable_buffer_output,
         },
         crate::{
             entry::initialize_stopchar_map,
-            expand::{initialize_variable_output, VARIABLE_BUFFER_TEST_LOCK},
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
         },
-        std::ffi::{c_char, CString},
+        std::ffi::{CString, c_char},
     };
 
     type Handler = unsafe fn(
@@ -4949,8 +4855,8 @@ unsafe fn expand_builtin_function(
             ctx,
             ctx.expanding_var_floc(),
             strlen(entry.name) as size_t,
-            b"insufficient number of arguments (%u) to function '%s'\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"insufficient number of arguments (%u) to function '%s'\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[
                 FmtArg::Uint((argc) as u32 as u64),
                 FmtArg::Str((entry.name) as *const ::core::ffi::c_char),
@@ -4965,8 +4871,8 @@ unsafe fn expand_builtin_function(
             ctx,
             ctx.expanding_var_floc(),
             strlen(entry.name) as size_t,
-            b"unimplemented on this platform: function '%s'\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"unimplemented on this platform: function '%s'\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[FmtArg::Str((entry.name) as *const ::core::ffi::c_char)],
         ));
     }
@@ -5098,8 +5004,8 @@ pub unsafe fn handle_function(
             ctx,
             ctx.expanding_var_floc(),
             strlen(entry.name) as size_t,
-            b"unterminated call to function '%s': missing '%c'\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"unterminated call to function '%s': missing '%c'\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[
                 FmtArg::Str((entry.name) as *const ::core::ffi::c_char),
                 FmtArg::Int((closeparen as i32) as i64),
@@ -5148,10 +5054,9 @@ pub unsafe fn handle_function(
         // `alloca_allocations` ties its lifetime to the function, dropping it
         // (the former `free`) only after `expand_builtin_function` has consumed
         // the borrowed `argv` slices.
-        alloca_allocations.push(copy_args_buffer(::core::slice::from_raw_parts(
-            beg as *const u8,
-            len as usize,
-        )));
+        alloca_allocations.push(copy_args_buffer(
+            ::core::slice::from_raw_parts(beg as *const u8, len as usize),
+        ));
         let abeg: *mut ::core::ffi::c_char =
             alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
         aend = abeg.add(len as usize);
@@ -5208,10 +5113,9 @@ unsafe fn func_call(
     fname = next_token(*argv.offset(0_i32 as isize));
     // Bridge to the safe `end_of_token`: terminate the function name by writing
     // a NUL at `fname + token_len` (offset of the first whitespace/NUL).
-    let fname_eot = fname.add(end_of_token(::core::slice::from_raw_parts(
-        fname as *const u8,
-        strlen(fname),
-    )));
+    let fname_eot = fname.add(end_of_token(
+        ::core::slice::from_raw_parts(fname as *const u8, strlen(fname)),
+    ));
     *fname_eot = 0;
     if *fname as i32 == 0 {
         return Ok(o);
@@ -5352,8 +5256,8 @@ pub unsafe fn define_new_function(
             ctx,
             flocp,
             INTSTR_LENGTH.wrapping_add(strlen(name) as size_t),
-            b"invalid minimum argument count (%u) for function %s\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"invalid minimum argument count (%u) for function %s\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[
                 FmtArg::Uint((min) as u32 as u64),
                 FmtArg::Str((name) as *const ::core::ffi::c_char),
@@ -5365,8 +5269,8 @@ pub unsafe fn define_new_function(
             ctx,
             flocp,
             INTSTR_LENGTH.wrapping_add(strlen(name) as size_t),
-            b"invalid maximum argument count (%u) for function %s\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"invalid maximum argument count (%u) for function %s\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[
                 FmtArg::Uint((max) as u32 as u64),
                 FmtArg::Str((name) as *const ::core::ffi::c_char),
@@ -5439,7 +5343,7 @@ mod ft_init_tests {
 
 #[cfg(test)]
 mod parse_numeric_tests {
-    use super::{classify_numeric, NumParse};
+    use super::{NumParse, classify_numeric};
 
     #[test]
     fn classifies_valid_integers() {
@@ -5501,7 +5405,7 @@ mod parse_numeric_tests {
 
 #[cfg(test)]
 mod classify_textint_tests {
-    use super::{classify_textint, TextInt};
+    use super::{TextInt, classify_textint};
 
     /// Reduce a parse to `(sign, significant_digits)` for easy assertions, or
     /// a marker string for the error cases.
@@ -5583,7 +5487,7 @@ mod pattern_matches_tests {
         assert!(!matches("%.o", "foo.c")); // wrong suffix
         assert!(!matches("lib%.a", "foo.a")); // wrong prefix
         assert!(!matches("%.o", "o")); // suffix longer than string
-                                       // Overlapping literals must not match a too-short string.
+        // Overlapping literals must not match a too-short string.
         assert!(!matches("ab%bc", "abc"));
         assert!(matches("ab%bc", "abbc"));
     }
@@ -5960,11 +5864,9 @@ mod subst_and_strip_tests {
         super::{func_strip, subst_bytes},
         crate::{
             entry::initialize_stopchar_map,
-            expand::{
-                initialize_variable_output, variable_buffer_output, VARIABLE_BUFFER_TEST_LOCK,
-            },
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output, variable_buffer_output},
         },
-        std::ffi::{c_char, CStr, CString},
+        std::ffi::{CStr, CString, c_char},
     };
 
     /// Run `body` with a freshly initialized variable-output buffer, returning
@@ -6115,7 +6017,7 @@ mod handle_function_abeg_unsafe_oracle {
 #[cfg(test)]
 mod find_next_argument_tests {
     use {
-        super::{find_next_argument, stop_set, MAP_COMMA, MAP_VARSEP},
+        super::{MAP_COMMA, MAP_VARSEP, find_next_argument, stop_set},
         ::core::ffi::c_char,
     };
 
@@ -6239,8 +6141,7 @@ mod define_new_function_tests {
                 0,
                 None,
             )
-        }
-        .is_err()
+        }.is_err()
     }
 
     /// An empty name has no characters to scan, so the length check rejects it.
@@ -6286,18 +6187,14 @@ mod builtin_rejection_tests {
 
     use {
         super::{
-            expand_builtin_function,
-            func_intcmp,
-            func_word,
-            func_wordlist,
+            RawFunc, expand_builtin_function, func_intcmp, func_word, func_wordlist,
             function_table_init,
-            RawFunc,
         },
         crate::{
             entry::initialize_stopchar_map,
-            expand::{initialize_variable_output, VARIABLE_BUFFER_TEST_LOCK},
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
         },
-        std::ffi::{c_char, CString},
+        std::ffi::{CString, c_char},
     };
 
     /// Drive `handler` with `args` through a real variable-output buffer and
@@ -6414,10 +6311,10 @@ mod subst_family_tests {
         super::*,
         crate::{
             entry::initialize_stopchar_map,
-            expand::{initialize_variable_output, VARIABLE_BUFFER_TEST_LOCK},
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
             read::find_percent,
         },
-        std::ffi::{c_char, CString},
+        std::ffi::{CString, c_char},
     };
 
     /// # Safety

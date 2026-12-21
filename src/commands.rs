@@ -10,23 +10,14 @@ use crate::{
     dep::DepNode,
     entry::{die_cleanup, one_shell, stopchar_map, temp_stdin_unlink},
     file::{
-        file_timestamp_cons,
-        lookup_file,
-        remove_intermediates,
-        system_time_from_unix,
-        CommandState,
-        FileId,
-        FileNode,
-        UpdateStatus,
-        VarOrigin,
-        NONEXISTENT_MTIME,
-        ORDINARY_MTIME_MIN,
+        CommandState, FileId, FileNode, NONEXISTENT_MTIME, ORDINARY_MTIME_MIN, UpdateStatus,
+        VarOrigin, file_timestamp_cons, lookup_file, remove_intermediates, system_time_from_unix,
     },
     floc::Floc,
-    job::{job_slots_used, new_job, reap_children, Child},
+    job::{Child, job_slots_used, new_job, reap_children},
     load::unload_file,
     misc::make_pid,
-    output::{error, exit_on_err, perror_with_name, FmtArg},
+    output::{FmtArg, error, exit_on_err, perror_with_name},
     posixos::{jobserver_clear, osync_clear},
     recipe::{Recipe, RecipeLine, RecipeLineFlags},
     remake::notice_finished_file,
@@ -37,7 +28,7 @@ use crate::execctx::ExecContext;
 
 use {
     ::core::{
-        ffi::{c_char, CStr},
+        ffi::{CStr, c_char},
         ptr::null,
     },
     ::std::collections::hash_map::Entry,
@@ -47,12 +38,12 @@ use rustc_hash::FxHashMap;
 
 use std::sync::atomic::Ordering;
 
-use libc::{__errno_location, exit, ENOENT};
+use libc::{__errno_location, ENOENT, exit};
 
 #[cfg(target_family = "wasm")]
-use crate::compat::{kill, signal, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIG_DFL};
+use crate::compat::{SIG_DFL, SIGHUP, SIGINT, SIGQUIT, SIGTERM, kill, signal};
 #[cfg(unix)]
-use libc::{kill, signal, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIG_DFL};
+use libc::{SIG_DFL, SIGHUP, SIGINT, SIGQUIT, SIGTERM, kill, signal};
 
 pub const MAKE_TROUBLE: i32 = 1;
 
@@ -970,7 +961,7 @@ mod autovar_dep_name_unsafe_oracle {
     use {
         super::autovar_dep_name,
         crate::{ar::ar_name, execctx::ExecContext, ffi_types::size_t},
-        ::core::ffi::{c_char, CStr},
+        ::core::ffi::{CStr, c_char},
         libc::{strchr, strlen},
     };
 

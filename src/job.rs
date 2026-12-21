@@ -1,7 +1,7 @@
 #[cfg(target_family = "wasm")]
 use crate::compat::{getloadavg, stpcpy, strsignal};
 pub use crate::ffi_types::{
-    __blkcnt_t, __blksize_t, __dev_t, __gid_t, __ino_t, __mode_t, __nlink_t, __off64_t, __off_t,
+    __blkcnt_t, __blksize_t, __dev_t, __gid_t, __ino_t, __mode_t, __nlink_t, __off_t, __off64_t,
     __pid_t, __sig_atomic_t, __syscall_slong_t, __time_t, __uid_t, pid_t, sig_atomic_t, size_t,
     ssize_t, time_t, uintmax_t,
 };
@@ -10,16 +10,14 @@ use libc::{getloadavg, stpcpy, strsignal};
 use {
     crate::{
         file::{
-            cs_finished, cs_running, us_failed, us_question, us_success, CommandState, FileId,
-            FileNode, UpdateStatus, VariableSet, VariableSetList,
+            CommandState, FileId, FileNode, UpdateStatus, VariableSet, VariableSetList, cs_finished,
+            cs_running, us_failed, us_question, us_success,
         },
         misc::{xmalloc, xstrdup},
         recipe::RecipeLineFlags,
         stdio::FILE,
     },
-    libc::{
-        __errno_location, close, free, getenv, open, remove, sprintf, strchr, strcmp, strerror,
-    },
+    libc::{__errno_location, close, free, getenv, open, remove, sprintf, strchr, strcmp, strerror},
     std::{
         sync::atomic::Ordering,
         time::{SystemTime, UNIX_EPOCH},
@@ -80,10 +78,7 @@ unsafe fn lseek(_fd: i32, _offset: __off_t, _whence: i32) -> __off_t {
     -1
 }
 #[cfg(target_family = "wasm")]
-unsafe fn execvp(
-    _file: *const ::core::ffi::c_char,
-    _argv: *const *mut ::core::ffi::c_char,
-) -> i32 {
+unsafe fn execvp(_file: *const ::core::ffi::c_char, _argv: *const *mut ::core::ffi::c_char) -> i32 {
     *__errno_location() = libc::ENOSYS;
     -1
 }
@@ -301,8 +296,8 @@ use crate::{
     findprog::find_in_given_path,
     function::{shell_completed, shell_function_pid},
     output::{
-        error, fatal_err, message, perror_with_name, pfatal_with_name_err, set_output_context,
-        FmtArg,
+        FmtArg, error, fatal_err, message, perror_with_name, pfatal_with_name_err,
+        set_output_context,
     },
     posixos::{
         fd_noinherit, get_bad_stdin, jobserver_acquire, jobserver_enabled, jobserver_post_child,
@@ -535,16 +530,14 @@ fn recipe_floc(ctx: &crate::execctx::ExecContext, file: FileId, offset: u64) -> 
         None => (None, 0),
     };
     match defined_in {
-        Some(name) => {
-            Floc {
-                filenm: Some(crate::strcache::strcache_intern(ctx, &name)),
-                lineno,
-                // The error reports `lineno + offset`; the offset is the failing
-                // command's 0-based index in the recipe (C: `fileinfo.offset =
-                // child->command_line - 1`).
-                offset,
-            }
-        }
+        Some(name) => Floc {
+            filenm: Some(crate::strcache::strcache_intern(ctx, &name)),
+            lineno,
+            // The error reports `lineno + offset`; the offset is the failing
+            // command's 0-based index in the recipe (C: `fileinfo.offset =
+            // child->command_line - 1`).
+            offset,
+        },
         None => Floc {
             filenm: None,
             lineno: 0,
@@ -777,8 +770,8 @@ pub unsafe fn reap_children(
                     ctx,
                     ::core::ptr::null_mut::<Floc>(),
                     0,
-                    b"*** Waiting for unfinished jobs....\0" as *const u8
-                        as *const ::core::ffi::c_char,
+                    b"*** Waiting for unfinished jobs....\0"
+                        as *const u8 as *const ::core::ffi::c_char,
                     &[],
                 );
             }
@@ -869,12 +862,12 @@ pub unsafe fn reap_children(
                     ));
                 } else if pid > 0 {
                     exit_code = (status & 0xff00_i32) >> 8;
-                    exit_sig = if ((status & 0x7f_i32) + 1) as ::core::ffi::c_schar as i32 >> 1 > 0
-                    {
-                        status & 0x7f_i32
-                    } else {
-                        0
-                    };
+                    exit_sig =
+                        if ((status & 0x7f_i32) + 1) as ::core::ffi::c_schar as i32 >> 1 > 0 {
+                            status & 0x7f_i32
+                        } else {
+                            0
+                        };
                     coredump = status & __WCOREFLAG;
                 } else {
                     reap_more = 0;
@@ -1077,7 +1070,7 @@ pub unsafe fn reap_children(
                         crate::output::output_dump(ctx, &raw mut (*c).output);
                     }
                     (*c).set_remote(
-                        ctx.remote_backend.0.can_start_job(false) as ::core::ffi::c_uint
+                        ctx.remote_backend.0.can_start_job(false) as ::core::ffi::c_uint,
                     );
                     // The signal mask this loop blocked has to come back before
                     // a rejection leaves the reaper.
@@ -1217,8 +1210,8 @@ unsafe fn release_jobserver_token(
             ctx,
             ::core::ptr::null_mut::<Floc>(),
             INTSTR_LENGTH.wrapping_add(strlen(name) as size_t),
-            b"INTERNAL: freeing child %p (%s) but no tokens left\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"INTERNAL: freeing child %p (%s) but no tokens left\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[
                 FmtArg::Ptr((child) as *const ::core::ffi::c_void),
                 FmtArg::Str((name) as *const ::core::ffi::c_char),
@@ -1254,15 +1247,15 @@ pub unsafe fn start_job_command(
     let mut argv: *mut *mut ::core::ffi::c_char;
     // Snapshot the file's command-line flags and recipe prefix once, dropping
     // the arena lock before any job spawn or `notice_finished_file`.
-    let (command_flags, prefix): (i32, ::core::ffi::c_char) = match ctx.filenodes.get((*child).file)
-    {
-        Some(node) => {
-            let g = node.lock().expect("file node poisoned");
-            let pfx = g.recipe.as_ref().map(|r| r.recipe_prefix).unwrap_or(b'\t');
-            (g.command_flags, pfx as ::core::ffi::c_char)
-        }
-        None => (0, b'\t' as ::core::ffi::c_char),
-    };
+    let (command_flags, prefix): (i32, ::core::ffi::c_char) =
+        match ctx.filenodes.get((*child).file) {
+            Some(node) => {
+                let g = node.lock().expect("file node poisoned");
+                let pfx = g.recipe.as_ref().map(|r| r.recipe_prefix).unwrap_or(b'\t');
+                (g.command_flags, pfx as ::core::ffi::c_char)
+            }
+            None => (0, b'\t' as ::core::ffi::c_char),
+        };
     // Index of the line currently loaded (`command_line` was advanced past it
     // by `job_next_command`).
     let line_idx = (*child).command_line.wrapping_sub(1);
@@ -1362,8 +1355,8 @@ pub unsafe fn start_job_command(
         if !argv.is_null() {
             let os = crate::entry::opt_output_sync(ctx);
             (*child).output.set_syncout(
-                (os != 0 && (os == OUTPUT_SYNC_RECURSE || !(flags & 1 != 0))) as i32
-                    as ::core::ffi::c_uint as ::core::ffi::c_uint,
+                (os != 0 && (os == OUTPUT_SYNC_RECURSE || !(flags & 1 != 0)))
+                    as i32 as ::core::ffi::c_uint as ::core::ffi::c_uint,
             );
             set_output_context(if (*child).output.syncout() as i32 != 0 {
                 &raw mut (*child).output
@@ -1391,8 +1384,7 @@ pub unsafe fn start_job_command(
                 && is_bourne_compatible_shell(path_from_cstr(*argv.offset(0_i32 as isize)))
                 && (!(*argv.offset(1_i32 as isize)).is_null()
                     && *(*argv.offset(1_i32 as isize)).offset(0_i32 as isize) as i32 == '-' as i32
-                    && (*(*argv.offset(1_i32 as isize)).offset(1_i32 as isize) as i32
-                        == 'c' as i32
+                    && (*(*argv.offset(1_i32 as isize)).offset(1_i32 as isize) as i32 == 'c' as i32
                         && *(*argv.offset(1_i32 as isize)).offset(2_i32 as isize) as i32 == 0
                         || *(*argv.offset(1_i32 as isize)).offset(1_i32 as isize) as i32
                             == 'e' as i32
@@ -1413,9 +1405,9 @@ pub unsafe fn start_job_command(
                 crate::output::output_start(ctx);
                 fflush(stdout);
                 fflush(stderr);
-                (*child)
-                    .set_good_stdin(!ctx.good_stdin_used.get() as i32 as ::core::ffi::c_uint
-                        as ::core::ffi::c_uint);
+                (*child).set_good_stdin(
+                    !ctx.good_stdin_used.get() as i32 as ::core::ffi::c_uint as ::core::ffi::c_uint,
+                );
                 if (*child).good_stdin() != 0 {
                     ctx.good_stdin_used.set(true);
                 }
@@ -1562,8 +1554,7 @@ pub unsafe fn start_waiting_job(
                     ]);
                 }
                 ctx.job_slots_used.0.fetch_add(1, Ordering::Relaxed);
-                if (*c).jobslot() as i32 == 0 {
-                } else {
+                if (*c).jobslot() as i32 == 0 {} else {
                     panic!("assertion failed: c->jobslot == 0");
                 };
                 (*c).set_jobslot(1 as ::core::ffi::c_uint as ::core::ffi::c_uint);
@@ -1579,8 +1570,7 @@ pub unsafe fn start_waiting_job(
             finish = true;
         }
         _ => {
-            if file_command_state_entry(ctx, f, e) as i32 == cs_finished as i32 {
-            } else {
+            if file_command_state_entry(ctx, f, e) as i32 == cs_finished as i32 {} else {
                 panic!("assertion failed: f->command_state == cs_finished");
             };
         }
@@ -1630,8 +1620,7 @@ unsafe fn fold_ref_continuation(
         }
         while out > outref
             && *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-                .offset(*out.offset(-1_i32 as isize) as ::core::ffi::c_uchar as isize)
-                as i32
+                .offset(*out.offset(-1_i32 as isize) as ::core::ffi::c_uchar as isize) as i32
                 & 0x2_i32
                 != 0
         {
@@ -1878,14 +1867,15 @@ pub unsafe fn new_job(
                     ctx,
                     ::core::ptr::null_mut::<Floc>(),
                     0,
-                    b"INTERNAL: no children as we go to sleep on read\0" as *const u8
-                        as *const ::core::ffi::c_char,
+                    b"INTERNAL: no children as we go to sleep on read\0"
+                        as *const u8 as *const ::core::ffi::c_char,
                     &[],
                 ));
             }
-            let got_token: i32 =
-                jobserver_acquire(ctx, (ctx.waiting_jobs.0.get() != NULL as *mut Child) as i32)?
-                    as i32;
+            let got_token: i32 = jobserver_acquire(
+                ctx,
+                (ctx.waiting_jobs.0.get() != NULL as *mut Child) as i32,
+            )? as i32;
             if !(got_token == 1) {
                 continue;
             }
@@ -1984,8 +1974,8 @@ pub unsafe fn new_job(
                     ctx,
                     0,
                     (strlen(nm) as size_t).wrapping_add(strlen(tp) as size_t),
-                    b"%s: update target '%s' due to: target is .PHONY\0" as *const u8
-                        as *const ::core::ffi::c_char,
+                    b"%s: update target '%s' due to: target is .PHONY\0"
+                        as *const u8 as *const ::core::ffi::c_char,
                     &[FmtArg::Str(nm), FmtArg::Str(tp)],
                 );
             } else if info.last_mtime == NONEXISTENT_MTIME as u64 {
@@ -1993,8 +1983,8 @@ pub unsafe fn new_job(
                     ctx,
                     0,
                     (strlen(nm) as size_t).wrapping_add(strlen(tp) as size_t),
-                    b"%s: update target '%s' due to: target does not exist\0" as *const u8
-                        as *const ::core::ffi::c_char,
+                    b"%s: update target '%s' due to: target does not exist\0"
+                        as *const u8 as *const ::core::ffi::c_char,
                     &[FmtArg::Str(nm), FmtArg::Str(tp)],
                 );
             } else {
@@ -2013,8 +2003,8 @@ pub unsafe fn new_job(
                         (strlen(nm) as size_t)
                             .wrapping_add(strlen(tp) as size_t)
                             .wrapping_add(strlen(np) as size_t),
-                        b"%s: update target '%s' due to: %s\0" as *const u8
-                            as *const ::core::ffi::c_char,
+                        b"%s: update target '%s' due to: %s\0"
+                            as *const u8 as *const ::core::ffi::c_char,
                         &[FmtArg::Str(nm), FmtArg::Str(tp), FmtArg::Str(np)],
                     );
                 } else if info.nonexistent_deps.is_empty() {
@@ -2022,8 +2012,8 @@ pub unsafe fn new_job(
                         ctx,
                         0,
                         (strlen(nm) as size_t).wrapping_add(strlen(tp) as size_t),
-                        b"%s: update target '%s' due to: unknown reasons\0" as *const u8
-                            as *const ::core::ffi::c_char,
+                        b"%s: update target '%s' due to: unknown reasons\0"
+                            as *const u8 as *const ::core::ffi::c_char,
                         &[FmtArg::Str(nm), FmtArg::Str(tp)],
                     );
                 } else {
@@ -2042,8 +2032,8 @@ pub unsafe fn new_job(
                         (strlen(nm) as size_t)
                             .wrapping_add(strlen(tp) as size_t)
                             .wrapping_add(strlen(np) as size_t),
-                        b"%s: update target '%s' due to: %s\0" as *const u8
-                            as *const ::core::ffi::c_char,
+                        b"%s: update target '%s' due to: %s\0"
+                            as *const u8 as *const ::core::ffi::c_char,
                         &[FmtArg::Str(nm), FmtArg::Str(tp), FmtArg::Str(np)],
                     );
                 }
@@ -2259,8 +2249,8 @@ pub unsafe fn load_too_high(ctx: &crate::execctx::ExecContext) -> i32 {
                     ctx,
                     ::core::ptr::null_mut::<Floc>(),
                     0,
-                    b"cannot enforce load limits on this operating system\0" as *const u8
-                        as *const ::core::ffi::c_char,
+                    b"cannot enforce load limits on this operating system\0"
+                        as *const u8 as *const ::core::ffi::c_char,
                     &[],
                 );
             } else {
@@ -2621,8 +2611,8 @@ pub unsafe fn exec_command(
             alloca_allocations.push(::std::vec::from_elem(
                 0,
                 ((1 + argc + 1) as usize)
-                    .wrapping_mul(::core::mem::size_of::<*mut ::core::ffi::c_char>() as usize)
-                    as usize,
+                    .wrapping_mul(::core::mem::size_of::<*mut ::core::ffi::c_char>()
+                        as usize) as usize,
             ));
             new_argv = alloca_allocations.last_mut().unwrap().as_mut_ptr()
                 as *mut *mut ::core::ffi::c_char;
@@ -2784,9 +2774,9 @@ unsafe fn construct_command_argv_internal(
             break 'fast;
         }
         i = strlen(line).wrapping_add(1) as size_t;
-        new_argv =
-            xmalloc(i.wrapping_mul(::core::mem::size_of::<*mut ::core::ffi::c_char>() as size_t))
-                as *mut *mut ::core::ffi::c_char;
+        new_argv = xmalloc(
+            i.wrapping_mul(::core::mem::size_of::<*mut ::core::ffi::c_char>() as size_t),
+        ) as *mut *mut ::core::ffi::c_char;
         argstr = xmalloc(i) as *mut ::core::ffi::c_char;
         let fresh16 = &mut (*new_argv.offset(0_i32 as isize));
         *fresh16 = argstr;
@@ -2802,8 +2792,7 @@ unsafe fn construct_command_argv_internal(
             if !(*p as i32 != 0) {
                 break;
             }
-            if ap <= end {
-            } else {
+            if ap <= end {} else {
                 panic!("assertion failed: ap <= end");
             };
             if instring != 0 {
@@ -2837,8 +2826,7 @@ unsafe fn construct_command_argv_internal(
                         && !strchr(
                             b"\\$`\0" as *const u8 as *const ::core::ffi::c_char,
                             *p as i32,
-                        )
-                        .is_null()
+                        ).is_null()
                         && ctx.shell_kind() == crate::execctx::ShellKind::Unixy
                     {
                         break 'fast;
@@ -2872,7 +2860,7 @@ unsafe fn construct_command_argv_internal(
                             if ap == *new_argv.offset(i as isize) {
                                 while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
                                     .offset(
-                                        *p.offset(1_i32 as isize) as ::core::ffi::c_uchar as isize
+                                        *p.offset(1_i32 as isize) as ::core::ffi::c_uchar as isize,
                                     ) as i32
                                     & 0x2_i32
                                     != 0
@@ -3056,10 +3044,9 @@ unsafe fn construct_command_argv_internal(
             *fresh33 = 0;
         } else {
             let argv: *mut *mut ::core::ffi::c_char;
-            alloca_allocations.push(::std::vec::from_elem(
-                0,
-                sflags_len.wrapping_add(1) as usize,
-            ));
+            alloca_allocations.push(
+                ::std::vec::from_elem(0, sflags_len.wrapping_add(1) as usize),
+            );
             let f_0: *mut ::core::ffi::c_char =
                 alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
             memcpy(
@@ -3166,8 +3153,7 @@ unsafe fn construct_command_argv_internal(
                         || *p as i32 == '\'' as i32
                         || *p as i32 == '"' as i32
                         || *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-                            .offset(*p as ::core::ffi::c_uchar as isize)
-                            as i32
+                            .offset(*p as ::core::ffi::c_uchar as isize) as i32
                             & (0x2_i32 | 0x4_i32)
                             != 0
                         || !strchr(sh_chars, *p as i32).is_null())
@@ -3216,8 +3202,8 @@ unsafe fn construct_command_argv_internal(
             (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t)
                 .wrapping_sub(1)
                 .wrapping_add(INTSTR_LENGTH),
-            b"%s (line %d) Bad shell context (!unixy && !batch_mode_shell)\n\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"%s (line %d) Bad shell context (!unixy && !batch_mode_shell)\n\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[
                 FmtArg::Str(
                     (b"src/job.c\0" as *const u8 as *const ::core::ffi::c_char)
@@ -3365,7 +3351,7 @@ mod loadavg_tests {
 
 #[cfg(test)]
 mod load_sample_fold_tests {
-    use super::{load_sample_fold, time_t, LOAD_WEIGHT_A, LOAD_WEIGHT_B};
+    use super::{LOAD_WEIGHT_A, LOAD_WEIGHT_B, load_sample_fold, time_t};
 
     /// Verbatim port of the original per-second fold from `load_too_high` as it
     /// stood before the cache was de-globalized — the `static mut last_now`
@@ -3404,13 +3390,7 @@ mod load_sample_fold_tests {
     /// stale `now` that does not advance the window, and a zero-job second.
     #[test]
     fn matches_original_static_mut_fold() {
-        let cases: &[(
-            time_t,
-            ::core::ffi::c_double,
-            u64,
-            time_t,
-            ::core::ffi::c_double,
-        )] = &[
+        let cases: &[(time_t, ::core::ffi::c_double, u64, time_t, ::core::ffi::c_double)] = &[
             // (sample_second, prev_weight, job_counter, now, load)
             (0, 0.0, 8, 1000, 0.5),       // first sample: gap from 0 -> reset
             (1000, 0.0, 4, 1001, 0.5),    // adjacent second -> carry weight B
@@ -3748,7 +3728,7 @@ mod collapse_dollar_refs_tests {
 #[cfg(test)]
 mod child_error_helper_tests {
     use {
-        super::{child_error_label, child_error_label_unsafe_oracle, smode_or_empty, Floc},
+        super::{Floc, child_error_label, child_error_label_unsafe_oracle, smode_or_empty},
         std::ffi::{CStr, CString},
     };
 
@@ -3846,7 +3826,11 @@ mod child_error_helper_tests {
             let (mut a, mut b): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
             let safe = unsafe { CStr::from_ptr(child_error_label(&fl, &mut a)) };
             let oracle = unsafe { CStr::from_ptr(child_error_label_unsafe_oracle(&fl, &mut b)) };
-            assert_eq!(safe.to_bytes(), oracle.to_bytes(), "{filenm:?} {lineno} {offset}");
+            assert_eq!(
+                safe.to_bytes(),
+                oracle.to_bytes(),
+                "{filenm:?} {lineno} {offset}"
+            );
         }
     }
 }
@@ -4044,7 +4028,7 @@ mod start_waiting_jobs_tests {
     //! load-limit path) and so stops the loop.
 
     use {
-        super::{start_waiting_jobs, Child},
+        super::{Child, start_waiting_jobs},
         crate::{
             execctx::{Config, ExecContext},
             file::{FileId, FileNode},
@@ -4172,8 +4156,7 @@ mod shell_settings_tests {
             1,
             ctx.variable_globals.global_variable_set.as_ptr(),
             ::core::ptr::null::<crate::floc::Floc>(),
-        )
-        .expect("test fixture defines a well-formed name");
+        ).expect("test fixture defines a well-formed name");
     }
 
     fn fresh_ctx() -> crate::execctx::ExecContext {
@@ -4201,10 +4184,9 @@ mod shell_settings_tests {
             define_recursive(&ctx, "SHELL", BAD);
             warning::set_action(&ctx, Type::UndefinedVar, Action::Error);
 
-            assert!(matches!(
-                expand_shell_settings(&ctx, None),
-                Err(BuildError::Failure)
-            ));
+            assert!(
+                matches!(expand_shell_settings(&ctx, None), Err(BuildError::Failure))
+            );
             assert_eq!(
                 warning::action(&ctx, Type::UndefinedVar),
                 Action::Error,

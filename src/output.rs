@@ -11,7 +11,7 @@ use {
     std::sync::atomic::Ordering,
 };
 
-use libc::{__errno_location, close, ftruncate, lseek, strerror, EINTR, SEEK_END, SEEK_SET};
+use libc::{__errno_location, EINTR, SEEK_END, SEEK_SET, close, ftruncate, lseek, strerror};
 
 use crate::{
     execctx::ExecContext,
@@ -19,12 +19,7 @@ use crate::{
     floc::Floc,
     misc::{open_anon_tmpfd, writebuf},
     posixos::{
-        check_io_state,
-        fd_noinherit,
-        fd_reset_append,
-        fd_set_append,
-        osync_acquire,
-        osync_clear,
+        check_io_state, fd_noinherit, fd_reset_append, fd_set_append, osync_acquire, osync_clear,
         osync_release,
     },
 };
@@ -373,12 +368,9 @@ pub unsafe fn pump_from_tmp(ctx: &ExecContext, from: i32, to_stderr: bool) {
     } else {
         // `dst` is the stdout sink here, so the stderr diagnostic locks
         // the separate `ctx.stderr` mutex freely.
-        pump_copy(
-            &mut *src,
-            &mut *ctx.stdout_lock(),
-            true,
-            |_dst, what, e| pump_perror(&mut *ctx.stderr_lock(), what, e),
-        );
+        pump_copy(&mut *src, &mut *ctx.stdout_lock(), true, |_dst, what, e| {
+            pump_perror(&mut *ctx.stderr_lock(), what, e)
+        });
     }
 }
 /// Create an anonymous temp fd in append mode for output sync.
@@ -517,8 +509,8 @@ pub unsafe fn output_init(ctx: &ExecContext, out: *mut output) {
         (*out).err = OUTPUT_NONE;
         (*out).out = (*out).err;
         (*out).set_syncout(
-            (crate::entry::opt_output_sync(ctx) != 0) as i32 as ::core::ffi::c_uint
-                as ::core::ffi::c_uint,
+            (crate::entry::opt_output_sync(ctx) != 0)
+                as i32 as ::core::ffi::c_uint as ::core::ffi::c_uint,
         );
         return;
     }
@@ -970,7 +962,7 @@ fn write_oom_message(out: &mut impl std::io::Write, prog: &str) {
 /// for legacy call sites; both produce identical output formats.
 pub mod msg {
     use {
-        super::{outputs, MAKE_FAILURE},
+        super::{MAKE_FAILURE, outputs},
         crate::{execctx::ExecContext, floc::Floc},
     };
 
@@ -1153,11 +1145,31 @@ mod log_working_directory_tests {
         let cases: [(u32, Option<&str>, i32, &str); 8] = [
             (0, None, 1, "make: Entering an unknown directory\n"),
             (0, None, 0, "make: Leaving an unknown directory\n"),
-            (0, Some("/tmp/build"), 1, "make: Entering directory '/tmp/build'\n"),
-            (0, Some("/tmp/build"), 0, "make: Leaving directory '/tmp/build'\n"),
+            (
+                0,
+                Some("/tmp/build"),
+                1,
+                "make: Entering directory '/tmp/build'\n",
+            ),
+            (
+                0,
+                Some("/tmp/build"),
+                0,
+                "make: Leaving directory '/tmp/build'\n",
+            ),
             (2, None, 1, "make[2]: Entering an unknown directory\n"),
-            (2, Some("/tmp/build"), 0, "make[2]: Leaving directory '/tmp/build'\n"),
-            (2, Some("/tmp/build"), 1, "make[2]: Entering directory '/tmp/build'\n"),
+            (
+                2,
+                Some("/tmp/build"),
+                0,
+                "make[2]: Leaving directory '/tmp/build'\n",
+            ),
+            (
+                2,
+                Some("/tmp/build"),
+                1,
+                "make[2]: Entering directory '/tmp/build'\n",
+            ),
             (0, Some(""), 1, "make: Entering directory ''\n"),
         ];
         for (makelevel, dir, entering, want) in cases {
@@ -1194,7 +1206,10 @@ mod log_working_directory_tests {
 
             let mut prefix = Vec::new();
             super::push_program_prefix(&ctx, &mut prefix, 1, true);
-            assert_eq!(String::from_utf8_lossy(&prefix), format!("{shown}[1]: *** "));
+            assert_eq!(
+                String::from_utf8_lossy(&prefix),
+                format!("{shown}[1]: *** ")
+            );
         }
     }
 }
@@ -1228,13 +1243,7 @@ mod output_context_tests {
 mod outputs_tests {
     use {
         super::{
-            _outputs,
-            output,
-            pump_copy,
-            pump_perror,
-            write_oom_message,
-            ExecContext,
-            OUTPUT_NONE,
+            _outputs, ExecContext, OUTPUT_NONE, output, pump_copy, pump_perror, write_oom_message,
         },
         std::ffi::CString,
     };

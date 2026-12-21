@@ -57,15 +57,8 @@ use crate::{
     output::fatal_err,
     read::find_percent,
     variable::{
-        env_recursion,
-        install_file_context,
-        lookup_variable,
-        lookup_variable_in_set,
-        o_command,
-        o_env_override,
-        o_override,
-        restore_file_context,
-        warn_undefined,
+        env_recursion, install_file_context, lookup_variable, lookup_variable_in_set, o_command,
+        o_env_override, o_override, restore_file_context, warn_undefined,
     },
 };
 
@@ -535,7 +528,7 @@ pub unsafe fn expand_string_buf(
                     let lindex_ptr = |b: *const ::core::ffi::c_char,
                                       e: *const ::core::ffi::c_char,
                                       c: u8|
-                     -> *const ::core::ffi::c_char {
+                                      -> *const ::core::ffi::c_char {
                         // SAFETY: when `b < e`, `[b, e)` is a single valid
                         // readable range (both point into the same buffer the
                         // surrounding code already walks); the cast to `*const
@@ -621,8 +614,7 @@ pub unsafe fn expand_string_buf(
                                             ctx,
                                             &raw mut *v,
                                             ::core::ptr::null_mut::<file>(),
-                                        )
-                                        .map(OwnedCStr)
+                                        ).map(OwnedCStr)
                                     })
                                     .transpose()?;
                                 let value: *mut ::core::ffi::c_char =
@@ -993,12 +985,7 @@ mod expander_rejection_tests {
     //! path stays pinned alongside it.
 
     use {
-        super::{
-            expand_string_buf,
-            initialize_variable_output,
-            SIZE_MAX,
-            VARIABLE_BUFFER_TEST_LOCK,
-        },
+        super::{SIZE_MAX, VARIABLE_BUFFER_TEST_LOCK, expand_string_buf, initialize_variable_output},
         crate::{build_result::BuildError, entry::initialize_stopchar_map},
         std::ffi::CString,
     };
@@ -1148,12 +1135,7 @@ mod recursive_expansion_tests {
     //! and only started propagating when that cone converted.
 
     use {
-        super::{
-            expand_string_buf,
-            initialize_variable_output,
-            SIZE_MAX,
-            VARIABLE_BUFFER_TEST_LOCK,
-        },
+        super::{SIZE_MAX, VARIABLE_BUFFER_TEST_LOCK, expand_string_buf, initialize_variable_output},
         crate::{
             build_result::BuildError,
             entry::initialize_stopchar_map,
@@ -1192,8 +1174,7 @@ mod recursive_expansion_tests {
             1,
             ctx.variable_globals.global_variable_set.as_ptr(),
             ::core::ptr::null::<crate::floc::Floc>(),
-        )
-        .expect("test fixture defines a well-formed name");
+        ).expect("test fixture defines a well-formed name");
         if appending {
             (*v).set_append(1);
         }
@@ -1294,12 +1275,8 @@ mod expander_cleanup_path_tests {
 
     use {
         super::{
-            allocated_expand_string_for_file,
-            expand_argument,
-            expand_string_for_file,
-            expand_string_for_file_c,
-            install_variable_buffer,
-            VARIABLE_BUFFER_TEST_LOCK,
+            VARIABLE_BUFFER_TEST_LOCK, allocated_expand_string_for_file, expand_argument,
+            expand_string_for_file, expand_string_for_file_c, install_variable_buffer,
         },
         crate::{build_result::BuildError, ffi_types::size_t, file::File},
         std::ffi::CString,
@@ -1357,8 +1334,7 @@ mod expander_cleanup_path_tests {
                 &ctx,
                 good.as_ptr(),
                 ::core::ptr::null_mut::<File>(),
-            )
-            .expect("well-formed");
+            ).expect("well-formed");
             assert_eq!(::std::ffi::CStr::from_ptr(p).to_bytes(), b"plain");
             libc::free(p as *mut ::core::ffi::c_void);
         }

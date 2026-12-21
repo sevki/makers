@@ -407,8 +407,10 @@ fn run_instance(
 
     if let Err(err) = outcome {
         eprintln!("make: {}: {err:#}", spec.name);
-        return Ok(matches!(info.failure_policy, FailurePolicy::Fatal)
-            && granted.contains(Caps::FAIL_BUILD));
+        return Ok(
+            matches!(info.failure_policy, FailurePolicy::Fatal)
+                && granted.contains(Caps::FAIL_BUILD),
+        );
     }
     if session.verbose {
         // The digest is reported because it is the one input to the
@@ -435,9 +437,11 @@ fn run_instance(
             },
         );
     }
-    Ok(errors > 0
-        && matches!(info.failure_policy, FailurePolicy::Fatal)
-        && granted.contains(Caps::FAIL_BUILD))
+    Ok(
+        errors > 0
+            && matches!(info.failure_policy, FailurePolicy::Fatal)
+            && granted.contains(Caps::FAIL_BUILD),
+    )
 }
 
 /// Instantiate in a zero-authority store purely to read the manifest.
@@ -1037,12 +1041,8 @@ pub(crate) fn global_variables(ctx: &ExecContext) -> Vec<GlobalVar> {
     // order, and "silently falls back to an unstable order" is the one
     // property a digest must not have.
     out.sort_by(|a, b| {
-        (&a.name, &a.value, a.origin as u8, a.recursive).cmp(&(
-            &b.name,
-            &b.value,
-            b.origin as u8,
-            b.recursive,
-        ))
+        (&a.name, &a.value, a.origin as u8, a.recursive)
+            .cmp(&(&b.name, &b.value, b.origin as u8, b.recursive))
     });
     out
 }
@@ -1117,8 +1117,7 @@ pub(crate) fn expand_global(ctx: &ExecContext, text: &str) -> Result<String, Str
             ctx,
             input.as_ptr(),
             std::ptr::null_mut::<crate::file::File>(),
-        )
-        .map_err(|_| "expansion failed".to_string())?;
+        ).map_err(|_| "expansion failed".to_string())?;
         if expanded.is_null() {
             return Ok(String::new());
         }
@@ -1458,12 +1457,12 @@ mod tests {
             input_digest(
                 &graph,
                 &settings,
-                &[global("CC", "gcc", VarOrigin::Command)]
+                &[global("CC", "gcc", VarOrigin::Command)],
             ),
             input_digest(
                 &graph,
                 &settings,
-                &[global("CC", "gcc", VarOrigin::Environment)]
+                &[global("CC", "gcc", VarOrigin::Environment)],
             ),
         );
         assert_ne!(
@@ -1471,7 +1470,7 @@ mod tests {
             input_digest(
                 &graph,
                 &settings,
-                &[global("CC", "gcc", VarOrigin::Override)]
+                &[global("CC", "gcc", VarOrigin::Override)],
             ),
         );
     }

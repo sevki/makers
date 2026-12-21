@@ -23,8 +23,7 @@ pub trait RemoteBackend {
         id_ptr: *mut pid_t,
         used_stdin: *mut i32,
     ) -> i32;
-    fn status(&self, exit_code: *mut i32, signal: *mut i32, coredump: *mut i32, block: bool)
-        -> i32;
+    fn status(&self, exit_code: *mut i32, signal: *mut i32, coredump: *mut i32, block: bool) -> i32;
     fn block_children(&self) {}
     fn unblock_children(&self) {}
     fn kill(&self, id: pid_t, sig: i32) -> i32;

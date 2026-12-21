@@ -3,8 +3,6 @@ use proc_macro2::TokenStream;
 use quote::format_ident;
 use quote::quote;
 use quote::quote_spanned;
-use syn::parse_quote;
-use syn::spanned::Spanned as _;
 use syn::Data;
 use syn::Field;
 use syn::Fields;
@@ -12,6 +10,8 @@ use syn::GenericParam;
 use syn::Generics;
 use syn::Index;
 use syn::Type;
+use syn::parse_quote;
+use syn::spanned::Spanned as _;
 
 pub fn add_trait_bounds(mut generics: Generics) -> Generics {
     for param in &mut generics.params {
@@ -104,8 +104,7 @@ pub fn generate_hash_impl(data: &Data) -> TokenStream {
             syn::Error::new_spanned(
                 data.union_token,
                 "ContentHash cannot be derived for unions.",
-            )
-            .to_compile_error()
+            ).to_compile_error()
         }
     }
 }

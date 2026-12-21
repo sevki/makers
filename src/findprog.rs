@@ -12,7 +12,7 @@
 //! and `optimize_for_exec` code paths are implemented for completeness so the
 //! function remains a faithful drop-in for the C ABI symbol.
 
-use ::core::ffi::{c_char, CStr};
+use ::core::ffi::{CStr, c_char};
 
 /// True if `path` is executable (`X_OK`) and is not a directory, matching the
 /// gnulib check that skips directories whose search bit happens to be set.
@@ -165,7 +165,7 @@ mod join_path_unsafe_oracle {
     //! oracle and asserts both produce identical NUL-terminated buffers
     //! (AGENTS rule 3).
     use super::join_path;
-    use ::core::ffi::{c_char, CStr};
+    use ::core::ffi::{CStr, c_char};
 
     /// Verbatim c2rust-era implementation: `malloc` plus offset-walked copies.
     unsafe fn oracle(

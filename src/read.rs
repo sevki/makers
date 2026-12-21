@@ -1,19 +1,6 @@
 pub use crate::ffi_types::{
-    __blkcnt_t,
-    __blksize_t,
-    __dev_t,
-    __gid_t,
-    __ino_t,
-    __mode_t,
-    __nlink_t,
-    __off64_t,
-    __off_t,
-    __size_t,
-    __syscall_slong_t,
-    __time_t,
-    __uid_t,
-    size_t,
-    uintmax_t,
+    __blkcnt_t, __blksize_t, __dev_t, __gid_t, __ino_t, __mode_t, __nlink_t, __off_t, __off64_t,
+    __size_t, __syscall_slong_t, __time_t, __uid_t, size_t, uintmax_t,
 };
 
 /// Include-search-path construction and `~` expansion (split out of this file).
@@ -30,25 +17,11 @@ pub use lines::{readline, readstring};
 use {
     crate::{
         file::{
-            dep,
-            file,
-            CommandState,
-            Commands,
-            Dep,
-            File,
-            FileId,
-            NameSeq,
-            UpdateStatus,
-            VariableSet,
-            VariableSetList,
+            CommandState, Commands, Dep, File, FileId, NameSeq, UpdateStatus, VariableSet,
+            VariableSetList, dep, file,
         },
         misc::{
-            collapse_continuations,
-            find_next_token,
-            next_token,
-            xmalloc,
-            xrealloc,
-            xstrdup,
+            collapse_continuations, find_next_token, next_token, xmalloc, xrealloc, xstrdup,
             xstrndup,
         },
         output::FmtArg,
@@ -154,20 +127,13 @@ pub struct passwd {
 pub use crate::file::nameseq;
 use {
     crate::{
-        ar::{ar_glob, ar_name_err, ParsedArName},
+        ar::{ParsedArName, ar_glob, ar_name_err},
         dir::{dir_setup_glob, file_exists_p},
         entry::{
-            db_level,
-            one_shell,
-            opt_snapped_deps,
-            posix_pedantic,
-            second_expansion,
-            stopchar_map,
+            db_level, one_shell, opt_snapped_deps, posix_pedantic, second_expansion, stopchar_map,
         },
         expand::{
-            allocated_expand_string_for_file,
-            allocated_expand_variable,
-            expand_string_buf,
+            allocated_expand_string_for_file, allocated_expand_variable, expand_string_buf,
             variable_buffer_output,
         },
         file::{enter_file, lookup_file},
@@ -178,15 +144,9 @@ use {
         posixos::fd_noinherit,
         rule::create_pattern_rule,
         variable::{
-            assign_variable_definition,
-            create_pattern_var,
-            define_variable_in_set,
-            do_variable_definition,
-            initialize_file_variables,
-            lookup_variable,
-            parse_variable_definition,
-            try_variable_definition,
-            undefine_variable_in_set,
+            assign_variable_definition, create_pattern_var, define_variable_in_set,
+            do_variable_definition, initialize_file_variables, lookup_variable,
+            parse_variable_definition, try_variable_definition, undefine_variable_in_set,
         },
         vpath::construct_vpath_list,
     },
@@ -583,9 +543,11 @@ unsafe fn eval_makefile(
     if ebuf.fp.is_null()
         && ctx.read_files.borrow()[deps_idx].error == ENOENT
         && flags as i32 & (1) << 1 != 0
-        && !(*(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-            .offset(*filename.as_ref().expect("eval_makefile: null filename")
-                as ::core::ffi::c_uchar as isize) as i32
+        && !(*(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort).offset(
+            *filename
+                .as_ref()
+                .expect("eval_makefile: null filename") as ::core::ffi::c_uchar as isize,
+        ) as i32
             & 0x8000_i32
             != 0)
     {
@@ -797,8 +759,8 @@ unsafe fn parse_var_assignment(
             ctx,
             flocp,
             0,
-            b"warning: directive lines cannot start with TAB\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"warning: directive lines cannot start with TAB\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[],
         );
     }
@@ -996,8 +958,9 @@ pub unsafe fn eval(
                     commands = cmd_buf.as_mut_ptr() as *mut ::core::ffi::c_char;
                 }
                 memcpy(
-                    commands.offset(commands_idx as isize) as *mut ::core::ffi::c_char
-                        as *mut ::core::ffi::c_void,
+                    commands.offset(
+                        commands_idx as isize,
+                    ) as *mut ::core::ffi::c_char as *mut ::core::ffi::c_void,
                     line.offset(1_i32 as isize) as *const ::core::ffi::c_void,
                     (linelen as size_t).wrapping_sub(1),
                 );
@@ -1113,8 +1076,8 @@ pub unsafe fn eval(
                             ctx,
                             fstart,
                             0,
-                            b"invalid syntax in conditional\0" as *const u8
-                                as *const ::core::ffi::c_char,
+                            b"invalid syntax in conditional\0"
+                                as *const u8 as *const ::core::ffi::c_char,
                             &[],
                         ));
                     }
@@ -1157,15 +1120,14 @@ pub unsafe fn eval(
                                 } else {
                                     b"unexport\0" as *const u8 as *const ::core::ffi::c_char
                                 }) as size_t,
-                                b"warning: %s lines cannot start with TAB\0" as *const u8
-                                    as *const ::core::ffi::c_char,
+                                b"warning: %s lines cannot start with TAB\0"
+                                    as *const u8 as *const ::core::ffi::c_char,
                                 &[FmtArg::Str(
                                     (if exporting != 0 {
                                         b"export\0" as *const u8 as *const ::core::ffi::c_char
                                     } else {
                                         b"unexport\0" as *const u8 as *const ::core::ffi::c_char
-                                    })
-                                        as *const ::core::ffi::c_char,
+                                    }) as *const ::core::ffi::c_char,
                                 )],
                             );
                         }
@@ -1222,8 +1184,7 @@ pub unsafe fn eval(
                                 &raw mut (*ebuf).floc,
                                 0,
                                 b"warning: vpath directive lines cannot start with TAB\0"
-                                    as *const u8
-                                    as *const ::core::ffi::c_char,
+                                    as *const u8 as *const ::core::ffi::c_char,
                                 &[],
                             );
                         }
@@ -1305,8 +1266,8 @@ pub unsafe fn eval(
                                 } else {
                                     b"sinclude\0" as *const u8 as *const ::core::ffi::c_char
                                 }) as size_t,
-                                b"warning: %s lines cannot start with TAB\0" as *const u8
-                                    as *const ::core::ffi::c_char,
+                                b"warning: %s lines cannot start with TAB\0"
+                                    as *const u8 as *const ::core::ffi::c_char,
                                 &[FmtArg::Str(if *p as i32 == 'i' as i32 {
                                     b"include\0" as *const u8 as *const ::core::ffi::c_char
                                 } else if *p as i32 == '-' as i32 {
@@ -1392,8 +1353,7 @@ pub unsafe fn eval(
                                         0
                                     } else {
                                         RM_NO_DEFAULT_GOAL
-                                    }))
-                                    as ::core::ffi::c_ushort;
+                                    })) as ::core::ffi::c_ushort;
                                 let mut nb = fentry.name.clone();
                                 nb.push(0);
                                 let d: usize = eval_makefile(
@@ -1433,15 +1393,14 @@ pub unsafe fn eval(
                                 } else {
                                     b"load\0" as *const u8 as *const ::core::ffi::c_char
                                 }) as size_t,
-                                b"warning: %s lines cannot start with TAB\0" as *const u8
-                                    as *const ::core::ffi::c_char,
+                                b"warning: %s lines cannot start with TAB\0"
+                                    as *const u8 as *const ::core::ffi::c_char,
                                 &[FmtArg::Str(
                                     (if noerror_0 != 0 {
                                         b"-load\0" as *const u8 as *const ::core::ffi::c_char
                                     } else {
                                         b"load\0" as *const u8 as *const ::core::ffi::c_char
-                                    })
-                                        as *const ::core::ffi::c_char,
+                                    }) as *const ::core::ffi::c_char,
                                 )],
                             );
                         }
@@ -1549,8 +1508,8 @@ pub unsafe fn eval(
                                         ctx,
                                         &raw mut (*ebuf).floc,
                                         strlen(name) as size_t,
-                                        b"%s: failed to load\0" as *const u8
-                                            as *const ::core::ffi::c_char,
+                                        b"%s: failed to load\0"
+                                            as *const u8 as *const ::core::ffi::c_char,
                                         &[FmtArg::Str((name) as *const ::core::ffi::c_char)],
                                     ));
                                 }
@@ -1588,8 +1547,8 @@ pub unsafe fn eval(
                                 ctx,
                                 fstart,
                                 0,
-                                b"recipe commences before first target\0" as *const u8
-                                    as *const ::core::ffi::c_char,
+                                b"recipe commences before first target\0"
+                                    as *const u8 as *const ::core::ffi::c_char,
                                 &[],
                             ));
                         }
@@ -1646,8 +1605,8 @@ pub unsafe fn eval(
                                         ctx,
                                         fstart,
                                         0,
-                                        b"missing rule before recipe\0" as *const u8
-                                            as *const ::core::ffi::c_char,
+                                        b"missing rule before recipe\0"
+                                            as *const u8 as *const ::core::ffi::c_char,
                                         &[],
                                     ));
                                 }
@@ -1669,12 +1628,10 @@ pub unsafe fn eval(
                                         if !cmdleft.is_null() {
                                             let p2_off: size_t = p2
                                                 .offset_from(ctx.variable_buffer.ptr())
-                                                as ::core::ffi::c_long
-                                                as size_t;
+                                                as ::core::ffi::c_long as size_t;
                                             let cmd_off: size_t = cmdleft
                                                 .offset_from(ctx.variable_buffer.ptr())
-                                                as ::core::ffi::c_long
-                                                as size_t;
+                                                as ::core::ffi::c_long as size_t;
                                             let pend: *mut ::core::ffi::c_char =
                                                 p2.offset(strlen(p2) as isize);
                                             crate::expand::set_variable_buffer_byte(
@@ -1696,8 +1653,7 @@ pub unsafe fn eval(
                                     if !colonp.is_null() {
                                         let colon_off: size_t = colonp
                                             .offset_from(ctx.variable_buffer.ptr())
-                                            as ::core::ffi::c_long
-                                            as size_t;
+                                            as ::core::ffi::c_long as size_t;
                                         if colonp > p2
                                             && crate::expand::variable_buffer_byte(
                                                 ctx,
@@ -1744,8 +1700,8 @@ pub unsafe fn eval(
                                             0,
                                             b"missing separator (did you mean TAB instead of 8 spaces?)\0"
                                                 as *const u8 as *const ::core::ffi::c_char,
-        &[],
-    ));
+                                            &[],
+                                        ));
                                     }
                                     p2 = next_token(line);
                                     // The more specific "ifeq/ifneq must be
@@ -1762,22 +1718,21 @@ pub unsafe fn eval(
                                             0,
                                             b"missing separator (ifeq/ifneq must be followed by whitespace)\0"
                                                 as *const u8 as *const ::core::ffi::c_char,
-        &[],
-    ));
+                                            &[],
+                                        ));
                                     }
                                     return Err(fatal_err(
                                         ctx,
                                         fstart,
                                         0,
-                                        b"missing separator\0" as *const u8
-                                            as *const ::core::ffi::c_char,
+                                        b"missing separator\0"
+                                            as *const u8 as *const ::core::ffi::c_char,
                                         &[],
                                     ));
                                 } else {
                                     let colon_off: size_t = colonp
                                         .offset_from(ctx.variable_buffer.ptr())
-                                        as ::core::ffi::c_long
-                                        as size_t;
+                                        as ::core::ffi::c_long as size_t;
                                     let save_0: ::core::ffi::c_char =
                                         crate::expand::variable_buffer_byte(ctx, colon_off);
                                     if save_0 as i32 == '&' as i32 {
@@ -1803,8 +1758,7 @@ pub unsafe fn eval(
                                     if filenames.is_none() {
                                         no_targets = 1;
                                     } else {
-                                        if *p2 as i32 != 0 {
-                                        } else {
+                                        if *p2 as i32 != 0 {} else {
                                             panic!("assertion failed: *p2 != '\'");
                                         };
                                         p2 = p2.offset(1_i32 as isize);
@@ -1815,8 +1769,7 @@ pub unsafe fn eval(
                                         if *lb_next as i32 != 0 {
                                             let l_1: size_t = p2
                                                 .offset_from(ctx.variable_buffer.ptr())
-                                                as ::core::ffi::c_long
-                                                as size_t;
+                                                as ::core::ffi::c_long as size_t;
                                             plen = strlen(p2) as size_t;
                                             variable_buffer_output(
                                                 ctx,
@@ -1837,8 +1790,7 @@ pub unsafe fn eval(
                                             if !semip.is_null() {
                                                 let l_2: size_t = p2
                                                     .offset_from(ctx.variable_buffer.ptr())
-                                                    as ::core::ffi::c_long
-                                                    as size_t;
+                                                    as ::core::ffi::c_long as size_t;
                                                 ::core::slice::from_raw_parts_mut(
                                                     semip as *mut u8,
                                                     1,
@@ -1860,8 +1812,7 @@ pub unsafe fn eval(
                                                     o_override as i32
                                                 } else {
                                                     o_file as i32
-                                                })
-                                                    as variable_origin,
+                                                }) as variable_origin,
                                                 &raw mut vmod,
                                                 fstart,
                                             )?;
@@ -1873,8 +1824,7 @@ pub unsafe fn eval(
                                             if *lb_next as i32 != 0 {
                                                 let l_3: size_t = p2
                                                     .offset_from(ctx.variable_buffer.ptr())
-                                                    as ::core::ffi::c_long
-                                                    as size_t;
+                                                    as ::core::ffi::c_long as size_t;
                                                 expand_string_buf(
                                                     ctx,
                                                     p2.offset(plen as isize),
@@ -1904,8 +1854,7 @@ pub unsafe fn eval(
                                                         } else {
                                                             cmdleft = ::core::ptr::null_mut::<
                                                                 ::core::ffi::c_char,
-                                                            >(
-                                                            );
+                                                            >();
                                                         }
                                                     }
                                                 }
@@ -1946,7 +1895,8 @@ pub unsafe fn eval(
                                                         ctx,
                                                         fstart,
                                                         0,
-                                                        b"missing target pattern\0" as *const u8
+                                                        b"missing target pattern\0"
+                                                            as *const u8
                                                             as *const ::core::ffi::c_char,
                                                         &[],
                                                     ));
@@ -1955,7 +1905,8 @@ pub unsafe fn eval(
                                                         ctx,
                                                         fstart,
                                                         0,
-                                                        b"multiple target patterns\0" as *const u8
+                                                        b"multiple target patterns\0"
+                                                            as *const u8
                                                             as *const ::core::ffi::c_char,
                                                         &[],
                                                     ));
@@ -1990,8 +1941,7 @@ pub unsafe fn eval(
                                                 depstr = xstrndup(
                                                     beg,
                                                     (end.offset_from(beg) as ::core::ffi::c_long
-                                                        + 1)
-                                                        as size_t,
+                                                        + 1) as size_t,
                                                 );
                                             } else {
                                                 depstr =
@@ -2096,7 +2046,7 @@ unsafe fn do_undefine(
                 0,
                 b"empty variable name\0" as *const u8 as *const ::core::ffi::c_char,
                 &[],
-            ))
+            ));
         }
     };
     name = var.add(span.start);
@@ -2162,8 +2112,8 @@ unsafe fn do_define(
                 ctx,
                 &raw mut defstart,
                 0,
-                b"extraneous text after 'define' directive\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"extraneous text after 'define' directive\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[],
             );
         }
@@ -2181,7 +2131,7 @@ unsafe fn do_define(
                 0,
                 b"empty variable name\0" as *const u8 as *const ::core::ffi::c_char,
                 &[],
-            ))
+            ));
         }
     };
     name = n.add(span.start);
@@ -2194,8 +2144,8 @@ unsafe fn do_define(
                 ctx,
                 &raw mut defstart,
                 0,
-                b"missing 'endef', unterminated 'define'\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"missing 'endef', unterminated 'define'\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[],
             ));
         }
@@ -2221,8 +2171,8 @@ unsafe fn do_define(
                             ctx,
                             &raw mut (*ebuf).floc,
                             0,
-                            b"extraneous text after 'endef' directive\0" as *const u8
-                                as *const ::core::ffi::c_char,
+                            b"extraneous text after 'endef' directive\0"
+                                as *const u8 as *const ::core::ffi::c_char,
                             &[],
                         );
                     }
@@ -2309,8 +2259,8 @@ unsafe fn conditional_line(
             ctx,
             flocp,
             0,
-            b"warning: conditional directive lines cannot start with TAB\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"warning: conditional directive lines cannot start with TAB\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[],
         );
     }
@@ -2328,8 +2278,8 @@ unsafe fn conditional_line(
                 ctx,
                 flocp,
                 strlen(cmdname) as size_t,
-                b"extraneous text after '%s' directive\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"extraneous text after '%s' directive\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[FmtArg::Str((cmdname) as *const ::core::ffi::c_char)],
             );
         }
@@ -2389,10 +2339,9 @@ unsafe fn conditional_line(
             // `else <directive>` is only valid when the trailing directive is a
             // fresh conditional (`else ifeq …`); a bare `else`/`endif` after
             // `else`, or any non-directive, is extraneous text.
-            let next = crate::parser::Directive::from_word(::core::slice::from_raw_parts(
-                line as *const u8,
-                len,
-            ));
+            let next = crate::parser::Directive::from_word(
+                ::core::slice::from_raw_parts(line as *const u8, len),
+            );
             // No `ctx.conditionals` borrow is held across this recursive call:
             // on the "open a new conditional" path it pushes its own frame
             // entry (at index `o + 1`), which the success arm below folds
@@ -2406,8 +2355,8 @@ unsafe fn conditional_line(
                     ctx,
                     flocp,
                     strlen(cmdname) as size_t,
-                    b"extraneous text after '%s' directive\0" as *const u8
-                        as *const ::core::ffi::c_char,
+                    b"extraneous text after '%s' directive\0"
+                        as *const u8 as *const ::core::ffi::c_char,
                     &[FmtArg::Str((cmdname) as *const ::core::ffi::c_char)],
                 );
             } else {
@@ -2454,10 +2403,10 @@ unsafe fn conditional_line(
                 };
             *var.add(l) = 0;
             v = lookup_variable(ctx, var, l)?;
-            ctx.conditionals.borrow_mut().ignoring[o] = ((!v.is_null() && *(*v).value as i32 != 0)
-                as i32
-                == (cmdtype as ::core::ffi::c_uint == c_ifndef as i32 as ::core::ffi::c_uint)
-                    as i32) as u8;
+            ctx.conditionals.borrow_mut().ignoring[o] =
+                ((!v.is_null() && *(*v).value as i32 != 0) as i32
+                    == (cmdtype as ::core::ffi::c_uint == c_ifndef as i32 as ::core::ffi::c_uint)
+                        as i32) as u8;
             free(var as *mut ::core::ffi::c_void);
         } else {
             // The `ifeq`/`ifneq` argument forms — `(a,b)`, `"a" "b"`, `'a' 'b'`
@@ -2468,8 +2417,9 @@ unsafe fn conditional_line(
             use crate::parser::ConditionalArgs;
             // Expand the argument occupying `range` (terminating it in place)
             // and return the expansion as an owned byte string.
-            let expand_arg = |range: ::core::ops::Range<usize>|
-             -> Result<Vec<u8>, crate::build_result::BuildError> {
+            let expand_arg = |range: ::core::ops::Range<
+                usize,
+            >| -> Result<Vec<u8>, crate::build_result::BuildError> {
                 *line.add(range.end) = 0;
                 let p = expand_string_buf(
                     ctx,
@@ -2498,8 +2448,8 @@ unsafe fn conditional_line(
                             ctx,
                             flocp,
                             strlen(cmdname) as size_t,
-                            b"extraneous text after '%s' directive\0" as *const u8
-                                as *const ::core::ffi::c_char,
+                            b"extraneous text after '%s' directive\0"
+                                as *const u8 as *const ::core::ffi::c_char,
                             &[FmtArg::Str((cmdname) as *const ::core::ffi::c_char)],
                         );
                     }
@@ -2509,8 +2459,7 @@ unsafe fn conditional_line(
                     let a2 = expand_arg(arg2)?;
                     ctx.conditionals.borrow_mut().ignoring[o] = ((a1 == a2)
                         == (cmdtype as ::core::ffi::c_uint
-                            == c_ifneq as i32 as ::core::ffi::c_uint))
-                        as u8;
+                            == c_ifneq as i32 as ::core::ffi::c_uint)) as u8;
                 }
             }
         }
@@ -2589,8 +2538,8 @@ unsafe fn record_target_var(
                     ctx,
                     flocp,
                     0,
-                    b"malformed target-specific variable definition\0" as *const u8
-                        as *const ::core::ffi::c_char,
+                    b"malformed target-specific variable definition\0"
+                        as *const u8 as *const ::core::ffi::c_char,
                     &[],
                 ));
             }
@@ -2749,19 +2698,16 @@ pub unsafe fn check_specials(
                 // `*mut File` global in the c2rust graph). No guard is held while
                 // we test names.
                 let suffix_deps: Vec<Vec<u8>> = match lookup_file(ctx, b".SUFFIXES") {
-                    Some(sid) => {
-                        match ctx.filenodes.get(sid) {
-                            Some(node) => {
-                                node.lock()
-                                    .expect("file node lock poisoned")
-                                    .deps
-                                    .iter()
-                                    .map(dep_name_bytes)
-                                    .collect()
-                            }
-                            None => Vec::new(),
-                        }
-                    }
+                    Some(sid) => match ctx.filenodes.get(sid) {
+                        Some(node) => node
+                            .lock()
+                            .expect("file node lock poisoned")
+                            .deps
+                            .iter()
+                            .map(dep_name_bytes)
+                            .collect(),
+                        None => Vec::new(),
+                    },
                     None => Vec::new(),
                 };
                 'outer: for dname in &suffix_deps {
@@ -3010,8 +2956,8 @@ unsafe fn record_files(
             ctx,
             flocp,
             0,
-            b"prerequisites cannot be defined in recipes\0" as *const u8
-                as *const ::core::ffi::c_char,
+            b"prerequisites cannot be defined in recipes\0"
+                as *const u8 as *const ::core::ffi::c_char,
             &[],
         ));
     }
@@ -3090,8 +3036,8 @@ unsafe fn record_files(
                 ctx,
                 flocp,
                 0,
-                b"mixed implicit and static pattern rules\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"mixed implicit and static pattern rules\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[],
             ));
         }
@@ -3147,8 +3093,8 @@ unsafe fn record_files(
                     ctx,
                     flocp,
                     strlen(name) as size_t,
-                    b"target '%s' doesn't match the target pattern\0" as *const u8
-                        as *const ::core::ffi::c_char,
+                    b"target '%s' doesn't match the target pattern\0"
+                        as *const u8 as *const ::core::ffi::c_char,
                     &[FmtArg::Str((name) as *const ::core::ffi::c_char)],
                 );
                 Vec::new()
@@ -3185,11 +3131,10 @@ unsafe fn record_files(
                         ctx,
                         flocp,
                         nm.len() as size_t,
-                        b"target file '%s' has both : and :: entries\0" as *const u8
-                            as *const ::core::ffi::c_char,
-                        &[FmtArg::Str(
-                            strcache_add_bytes(ctx, &nm) as *const ::core::ffi::c_char
-                        )],
+                        b"target file '%s' has both : and :: entries\0"
+                            as *const u8 as *const ::core::ffi::c_char,
+                        &[FmtArg::Str(strcache_add_bytes(ctx, &nm)
+                            as *const ::core::ffi::c_char)],
                     ));
                 }
                 if have_cmds && n.recipe.is_some() && n.is_target {
@@ -3201,16 +3146,16 @@ unsafe fn record_files(
                         ctx,
                         flocp,
                         l,
-                        b"warning: overriding recipe for target '%s'\0" as *const u8
-                            as *const ::core::ffi::c_char,
+                        b"warning: overriding recipe for target '%s'\0"
+                            as *const u8 as *const ::core::ffi::c_char,
                         &[FmtArg::Str(nptr)],
                     );
                     error(
                         ctx,
                         flocp,
                         l,
-                        b"warning: ignoring old recipe for target '%s'\0" as *const u8
-                            as *const ::core::ffi::c_char,
+                        b"warning: ignoring old recipe for target '%s'\0"
+                            as *const u8 as *const ::core::ffi::c_char,
                         &[FmtArg::Str(nptr)],
                     );
                     n = node.lock().expect("file node lock poisoned");
@@ -3242,11 +3187,10 @@ unsafe fn record_files(
                         ctx,
                         flocp,
                         nm.len() as size_t,
-                        b"target file '%s' has both : and :: entries\0" as *const u8
-                            as *const ::core::ffi::c_char,
-                        &[FmtArg::Str(
-                            strcache_add_bytes(ctx, &nm) as *const ::core::ffi::c_char
-                        )],
+                        b"target file '%s' has both : and :: entries\0"
+                            as *const u8 as *const ::core::ffi::c_char,
+                        &[FmtArg::Str(strcache_add_bytes(ctx, &nm)
+                            as *const ::core::ffi::c_char)],
                     ));
                 }
             }
@@ -3316,8 +3260,7 @@ unsafe fn record_files(
             let stem = ::core::slice::from_raw_parts(
                 ctx.variable_buffer.ptr() as *const u8,
                 o.offset_from(ctx.variable_buffer.ptr()) as usize,
-            )
-            .to_vec();
+            ).to_vec();
             {
                 let node = ctx.filenodes.get(f).expect("record_files: missing target");
                 let mut n = node.lock().expect("file node lock poisoned");
@@ -3377,8 +3320,8 @@ unsafe fn record_files(
                 ctx,
                 flocp,
                 0,
-                b"*** mixed implicit and normal rules: deprecated syntax\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"*** mixed implicit and normal rules: deprecated syntax\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[],
             );
         }
@@ -3393,10 +3336,9 @@ unsafe fn record_files(
             .map(|&o| {
                 let mut d = crate::dep::DepNode::default();
                 if let Some(node) = ctx.filenodes.get(o) {
-                    d.name = String::from_utf8_lossy(
-                        &node.lock().expect("file node lock poisoned").name,
-                    )
-                    .into_owned();
+                    d.name =
+                        String::from_utf8_lossy(&node.lock().expect("file node lock poisoned").name)
+                            .into_owned();
                 }
                 d.file = Some(o);
                 d
@@ -3414,11 +3356,10 @@ unsafe fn record_files(
                 ctx,
                 flocp,
                 nm.len() as size_t,
-                b"warning: overriding group membership for target '%s'\0" as *const u8
-                    as *const ::core::ffi::c_char,
-                &[FmtArg::Str(
-                    strcache_add_bytes(ctx, &nm) as *const ::core::ffi::c_char
-                )],
+                b"warning: overriding group membership for target '%s'\0"
+                    as *const u8 as *const ::core::ffi::c_char,
+                &[FmtArg::Str(strcache_add_bytes(ctx, &nm)
+                    as *const ::core::ffi::c_char)],
             );
             n = node.lock().expect("file node lock poisoned");
             n.also_make.clear();
@@ -3525,11 +3466,11 @@ pub unsafe fn find_percent_cached(
             let cached = strcache_add(ctx, buf.as_ptr() as *const ::core::ffi::c_char);
             *string = cached;
             match idx {
-                Some(i) => {
-                    ::core::slice::from_raw_parts(cached as *const u8, strlen(cached) as size_t)
-                        [i..]
-                        .as_ptr() as *const ::core::ffi::c_char
-                }
+                Some(i) => ::core::slice::from_raw_parts(
+                    cached as *const u8,
+                    strlen(cached) as size_t,
+                )[i..]
+                    .as_ptr() as *const ::core::ffi::c_char,
                 None => ::core::ptr::null::<::core::ffi::c_char>(),
             }
         }
@@ -3695,10 +3636,9 @@ pub unsafe fn parse_file_seq(
             p = s.offset(strlen(s) as isize);
         }
         if flags & 0x40_i32 != 0
-            && crate::parser::is_wait_token(::core::slice::from_raw_parts(
-                s as *const u8,
-                p.offset_from(s) as usize,
-            ))
+            && crate::parser::is_wait_token(
+                ::core::slice::from_raw_parts(s as *const u8, p.offset_from(s) as usize),
+            )
         {
             found_wait = 1;
         } else {
@@ -3751,9 +3691,10 @@ pub unsafe fn parse_file_seq(
                             break;
                         }
                         if cbyte(e.offset(-1_i32 as isize)) as i32 == ')' as i32 {
-                            nlen = nlen.wrapping_sub(n.offset(1_i32 as isize).offset_from(tp)
-                                as ::core::ffi::c_long
-                                as size_t);
+                            nlen = nlen.wrapping_sub(
+                                n.offset(1_i32 as isize)
+                                    .offset_from(tp) as ::core::ffi::c_long as size_t,
+                            );
                             tp = n.offset(1_i32 as isize);
                             break;
                         } else if !(cbyte(e) as i32 != 0) {
@@ -3910,7 +3851,7 @@ pub unsafe fn parse_file_seq(
 
 #[cfg(test)]
 mod name_seq_len_tests {
-    use super::{name_seq_len, NameSeq};
+    use super::{NameSeq, name_seq_len};
 
     /// Original c2rust implementation, preserved verbatim as a differential
     /// oracle: counted with a `c_ushort` accumulator that wraps at 65536.
@@ -4042,8 +3983,7 @@ mod file_seq_rejection_tests {
             1,
             ctx.variable_globals.global_variable_set.as_ptr(),
             ::core::ptr::null::<crate::floc::Floc>(),
-        )
-        .expect("test fixture defines a well-formed name");
+        ).expect("test fixture defines a well-formed name");
     }
 
     fn fresh_ctx() -> crate::execctx::ExecContext {

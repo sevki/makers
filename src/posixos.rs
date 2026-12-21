@@ -7,17 +7,16 @@
 //! points.
 
 use ::core::{
-    ffi::{c_char, c_longlong, c_uint, c_void, CStr},
+    ffi::{CStr, c_char, c_longlong, c_uint, c_void},
     ptr::{null, null_mut},
 };
 
 use std::sync::atomic::Ordering;
 
 use libc::{
-    __errno_location, close, fcntl, free, open, perror, read, sigset_t, sprintf, sscanf,
-    strcmp, strerror, strncmp, timespec, write, EAGAIN, EBADF, EINTR, FD_CLOEXEC, FD_SET,
-    FD_ZERO, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_APPEND, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR,
-    O_WRONLY, SEEK_SET,
+    __errno_location, EAGAIN, EBADF, EINTR, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, FD_SET,
+    FD_ZERO, O_APPEND, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, SEEK_SET, close, fcntl, free,
+    open, perror, read, sigset_t, sprintf, sscanf, strcmp, strerror, strncmp, timespec, write,
 };
 // `flock`/`mkfifo`/`pipe`/`pselect`/`sigemptyset` and the `F_SETLKW`/
 // `F_UNLCK`/`F_WRLCK`/`O_TMPFILE` constants are part of the jobserver/
@@ -26,10 +25,10 @@ use libc::{
 // job control does not work on wasm, it only needs to compile there).
 #[cfg(target_family = "wasm")]
 use crate::compat::{
-    flock, mkfifo, pipe, pselect, sigemptyset, F_SETLKW, F_UNLCK, F_WRLCK, O_TMPFILE,
+    F_SETLKW, F_UNLCK, F_WRLCK, O_TMPFILE, flock, mkfifo, pipe, pselect, sigemptyset,
 };
 #[cfg(unix)]
-use libc::{flock, mkfifo, pipe, pselect, sigemptyset, F_SETLKW, F_UNLCK, F_WRLCK, O_TMPFILE};
+use libc::{F_SETLKW, F_UNLCK, F_WRLCK, O_TMPFILE, flock, mkfifo, pipe, pselect, sigemptyset};
 
 use crate::{
     commands::handling_fatal_signal,
@@ -37,13 +36,8 @@ use crate::{
     floc::Floc,
     misc::{get_tmpdir, make_pid, open_named_tmpfd, xmalloc},
     output::{
-        error,
-        fatal_err,
-        perror_with_name,
-        pfatal_with_name,
+        FmtArg, INTSTR_LENGTH, error, fatal_err, perror_with_name, pfatal_with_name,
         pfatal_with_name_err,
-        FmtArg,
-        INTSTR_LENGTH,
     },
 };
 
@@ -84,7 +78,9 @@ pub unsafe fn check_io_state(ctx: &crate::execctx::ExecContext) -> c_uint {
         // `crate::fs::file_id`) `zip` yields `None` and they count as
         // distinct: the cost is output that is not merged, where guessing the
         // other way would merge unrelated streams.
-        let file_id = |fd| unsafe { crate::fs::metadata_of_fd(fd) }.ok().and_then(|m| m.id());
+        let file_id = |fd| unsafe { crate::fs::metadata_of_fd(fd) }
+            .ok()
+            .and_then(|m| m.id());
         if file_id(libc::STDOUT_FILENO)
             .zip(file_id(libc::STDERR_FILENO))
             .is_some_and(|(out, err)| out == err)
@@ -1533,7 +1529,10 @@ mod tests {
     /// `fifo_path_in` against the `sprintf("%s/GmFIFO%03lld")` it replaced,
     /// across short and long pids (the zero padding) and odd directories.
     #[test]
-    #[cfg_attr(miri, ignore = "the oracle calls snprintf, a foreign function Miri cannot run")]
+    #[cfg_attr(
+        miri,
+        ignore = "the oracle calls snprintf, a foreign function Miri cannot run",
+    )]
     fn fifo_path_matches_the_sprintf_oracle() {
         for tmpdir in [c"/tmp", c"/var/tmp/", c"/a b/c"] {
             for pid in [0, 1, 7, 42, 999, 1000, 123_456, 4_194_304, i64::MAX] {
@@ -1640,7 +1639,10 @@ mod tests {
         ctx.handling_fatal_signal.0.store(true, Ordering::Relaxed);
         unsafe { osync_clear() };
         ctx.handling_fatal_signal.0.store(false, Ordering::Relaxed);
-        assert!(!path.exists(), "the signal path still unlinks the lock file");
+        assert!(
+            !path.exists(),
+            "the signal path still unlinks the lock file"
+        );
         assert_eq!(ctx.osync_tmpfile.get().as_deref(), Some(name.as_c_str()));
         ctx.osync_tmpfile.set(None);
         ctx.sync_root.0.store(false, Ordering::Relaxed);
@@ -1689,7 +1691,8 @@ mod tests {
         let ctx = crate::execctx::ExecContext::default();
         let path = std::env::temp_dir().join(format!("makers_osync_parse_{}", std::process::id()));
         std::fs::write(&path, b"").unwrap();
-        ctx.osync_tmpfile.set(Some(c"/some/earlier/path".to_owned()));
+        ctx.osync_tmpfile
+            .set(Some(c"/some/earlier/path".to_owned()));
 
         let mutex = std::ffi::CString::new(format!("fnm:{}", path.to_str().unwrap())).unwrap();
         let result = unsafe { osync_parse_mutex(&ctx, mutex.as_ptr()) };

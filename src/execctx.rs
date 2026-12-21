@@ -1079,7 +1079,7 @@ impl ::core::fmt::Debug for DirNameTable {
 /// `Box`, never the heap block it owns. `RefCell` gives the interior mutability
 /// the former `Cell<HashTable>` provided on the shared `&ExecContext`.
 pub struct DirContentsTable(
-    pub  ::core::cell::RefCell<
+    pub ::core::cell::RefCell<
         rustc_hash::FxHashMap<crate::dir::DirKey, Box<crate::dir::DirectoryContents>>,
     >,
 );
@@ -1116,7 +1116,7 @@ impl ::core::fmt::Debug for DirContentsTable {
 /// owned by the arena (reference-counted, shared safely) and referenced
 /// elsewhere by the `Copy` [`FileId`] handle, so there is no `*mut file`.
 pub struct FileArena(
-    pub  ::std::sync::Mutex<
+    pub ::std::sync::Mutex<
         rustc_hash::FxHashMap<
             crate::file::FileId,
             ::std::sync::Arc<::std::sync::Mutex<crate::file::FileNode>>,
@@ -1261,7 +1261,10 @@ impl Clone for SignalPathCell {
 impl SignalPathCell {
     /// Record `name` (or clear it with `None`).
     pub fn set(&self, name: Option<::std::ffi::CString>) {
-        *self.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) = name;
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner) = name;
     }
 
     /// A copy of the recorded name, if any.
@@ -1655,10 +1658,7 @@ impl VariableBuffer {
     /// address is undefined behavior, unlike `free(NULL)`.
     pub fn take_raw(
         &self,
-    ) -> (
-        Option<::core::ptr::NonNull<::core::ffi::c_char>>,
-        crate::ffi_types::size_t,
-    ) {
+    ) -> (Option<::core::ptr::NonNull<::core::ffi::c_char>>, crate::ffi_types::size_t) {
         let old = unsafe { ::core::mem::take(&mut *self.0.as_ptr()) };
         if old.is_empty() {
             return (None, 0);
@@ -1678,10 +1678,7 @@ impl VariableBuffer {
     /// allocation.
     pub fn take_raw_nonnull(
         &self,
-    ) -> (
-        ::core::ptr::NonNull<::core::ffi::c_char>,
-        crate::ffi_types::size_t,
-    ) {
+    ) -> (::core::ptr::NonNull<::core::ffi::c_char>, crate::ffi_types::size_t) {
         let (ptr, len) = self.take_raw();
         (
             ptr.expect(
@@ -2296,8 +2293,8 @@ mod tests {
         use ::std::io::Write;
         fn assert_send_sync<T: Send + Sync>(_: &T) {}
 
-        let ctx = ExecContext::new(Config::default())
-            .with_sinks(Vec::<u8>::new(), Vec::<u8>::new());
+        let ctx =
+            ExecContext::new(Config::default()).with_sinks(Vec::<u8>::new(), Vec::<u8>::new());
         assert_send_sync(&ctx.stdout);
         assert_send_sync(&ctx.stderr);
 
@@ -2316,8 +2313,8 @@ mod tests {
     #[test]
     fn sink_lock_survives_a_poisoned_mutex() {
         use ::std::io::Write;
-        let ctx = ExecContext::new(Config::default())
-            .with_sinks(Vec::<u8>::new(), Vec::<u8>::new());
+        let ctx =
+            ExecContext::new(Config::default()).with_sinks(Vec::<u8>::new(), Vec::<u8>::new());
         let (out, err) = (
             ::std::sync::Arc::clone(&ctx.stdout),
             ::std::sync::Arc::clone(&ctx.stderr),
@@ -2326,8 +2323,7 @@ mod tests {
             let _o = out.lock().unwrap();
             let _e = err.lock().unwrap();
             panic!("poison both sinks");
-        })
-        .join();
+        }).join();
         ctx.stdout_lock().write_all(b"o").unwrap();
         ctx.stderr_lock().write_all(b"e").unwrap();
         assert_eq!(&**ctx.stdout_lock(), b"o");
@@ -2734,7 +2730,12 @@ mod tests {
         assert_eq!(rebuilt.makelevel(), 1);
 
         // Per-run: a fresh context does not inherit the buffer.
-        assert!(ExecContext::default().read_dirstream_buf.borrow().is_empty());
+        assert!(
+            ExecContext::default()
+                .read_dirstream_buf
+                .borrow()
+                .is_empty()
+        );
     }
 
     /// `temp_stdin_name` starts unset and the registered name survives the
@@ -2813,8 +2814,7 @@ mod tests {
         let _ = ::std::thread::spawn(move || {
             let _guard = poisoner.0.lock().unwrap();
             panic!("poison the fifo name lock");
-        })
-        .join();
+        }).join();
         assert!(cell.0.is_poisoned());
 
         assert_eq!(cell.try_with(|n| n.to_bytes().len()), Some(2));
@@ -3084,13 +3084,15 @@ mod tests {
         };
         assert_eq!(rebuilt.fatal_signal_set.0.get().__val[0], 1 << 1);
         // The source field reset to empty; a fresh context inherits nothing.
-        assert!(populated
-            .fatal_signal_set
-            .0
-            .get()
-            .__val
-            .iter()
-            .all(|&w| w == 0));
+        assert!(
+            populated
+                .fatal_signal_set
+                .0
+                .get()
+                .__val
+                .iter()
+                .all(|&w| w == 0)
+        );
     }
 
     /// The `.NOTINTERMEDIATE`/`.SECONDARY` latches start unset and are per-run

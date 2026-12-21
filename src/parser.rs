@@ -21,7 +21,7 @@
 use std::ops::Range;
 
 use crate::{
-    entry::{stopchar_map, MAP_BLANK, MAP_COMMENT, MAP_NEWLINE, MAP_NUL, MAP_VARSEP},
+    entry::{MAP_BLANK, MAP_COMMENT, MAP_NEWLINE, MAP_NUL, MAP_VARSEP, stopchar_map},
     variable::{f_append, f_expand, f_recursive, f_shell, f_simple, variable_flavor},
 };
 
@@ -2180,13 +2180,11 @@ mod tests {
                 arg1,
                 arg2,
                 trailing_text,
-            } => {
-                Some((
-                    String::from_utf8(b[arg1].to_vec()).unwrap(),
-                    String::from_utf8(b[arg2].to_vec()).unwrap(),
-                    trailing_text,
-                ))
-            }
+            } => Some((
+                String::from_utf8(b[arg1].to_vec()).unwrap(),
+                String::from_utf8(b[arg2].to_vec()).unwrap(),
+                trailing_text,
+            )),
             _ => None,
         }
     }

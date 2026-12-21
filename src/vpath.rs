@@ -6,7 +6,7 @@
 //! `implicit.rs` through `extern "C"` boundaries.
 
 use ::core::{
-    ffi::{c_char, c_uint, c_void, CStr},
+    ffi::{CStr, c_char, c_uint, c_void},
     ptr::{null, null_mut},
 };
 
@@ -150,8 +150,7 @@ unsafe fn vpath_from_variable(
         null_mut(),
         name.as_ptr() as *const c_char,
         (name.len() - 1) as size_t,
-    )
-    .and_then(|p| vpath_chain_from_expansion(ctx, p))
+    ).and_then(|p| vpath_chain_from_expansion(ctx, p))
 }
 
 /// Build a `%`-pattern vpath chain from an already-expanded search path.
@@ -772,8 +771,7 @@ mod vpath_variable_rejection_tests {
             1,
             ctx.variable_globals.global_variable_set.as_ptr(),
             ::core::ptr::null::<crate::floc::Floc>(),
-        )
-        .expect("test fixture defines a well-formed name");
+        ).expect("test fixture defines a well-formed name");
     }
 
     fn fresh_ctx() -> crate::execctx::ExecContext {

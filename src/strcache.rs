@@ -32,7 +32,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use core::ffi::{c_char, CStr};
+use core::ffi::{CStr, c_char};
 
 use crate::ffi_types::size_t;
 
@@ -213,12 +213,8 @@ pub unsafe fn strcache_print_stats(prefix: *const c_char) {
 mod tests {
     use super::*;
 
-    fn fresh() -> (
-        crate::makedb::MakeDb,
-        HashSet<usize>,
-        HashSet<&'static [u8]>,
-        HashSet<&'static [u8]>,
-    ) {
+    fn fresh()
+    -> (crate::makedb::MakeDb, HashSet<usize>, HashSet<&'static [u8]>, HashSet<&'static [u8]>) {
         (
             crate::makedb::MakeDb::default(),
             HashSet::new(),
@@ -255,7 +251,10 @@ mod tests {
             let ctx = crate::execctx::ExecContext::default();
             let first = strcache_intern(&ctx, b"strcache-intern-test/Makefile");
             let again = strcache_intern(&ctx, b"strcache-intern-test/Makefile");
-            assert!(::core::ptr::eq(first, again), "equal bytes share an address");
+            assert!(
+                ::core::ptr::eq(first, again),
+                "equal bytes share an address"
+            );
             assert_eq!(
                 first.as_ptr(),
                 strcache_add_bytes(&ctx, b"strcache-intern-test/Makefile"),

@@ -31,7 +31,9 @@ fn expands_a_recipe_in_the_targets_scope_with_automatics_set() {
     let report = run.artifact("expand.txt");
 
     assert!(
-        report.contains("expand\tout.o\t$(call mk,$(@F))\techo built out.o from in.c and in.c extra.h\n"),
+        report.contains(
+            "expand\tout.o\t$(call mk,$(@F))\techo built out.o from in.c and in.c extra.h\n",
+        ),
         "`$@`, `$<` and `$^` are for out.o:\n{report}"
     );
 }

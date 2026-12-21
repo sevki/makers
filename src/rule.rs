@@ -389,17 +389,15 @@ pub fn convert_to_pattern(ctx: &crate::execctx::ExecContext) {
             rulename.extend_from_slice(&d2.name);
             // Look up the combined suffix-rule file and read its recipe + deps.
             let (has_prereqs, recipe, finfo) = match lookup_file(ctx, &rulename) {
-                Some(id) => {
-                    match ctx.filenodes.get(id) {
-                        Some(node) => {
-                            let n = node.lock().expect("file node lock poisoned");
-                            let has = !n.deps.is_empty();
-                            let rec = n.recipe.clone();
-                            (has, rec, finfo_of(&n))
-                        }
-                        None => (false, None, null_floc()),
+                Some(id) => match ctx.filenodes.get(id) {
+                    Some(node) => {
+                        let n = node.lock().expect("file node lock poisoned");
+                        let has = !n.deps.is_empty();
+                        let rec = n.recipe.clone();
+                        (has, rec, finfo_of(&n))
                     }
-                }
+                    None => (false, None, null_floc()),
+                },
                 None => (false, None, null_floc()),
             };
             if let Some(rec) = recipe {
@@ -624,14 +622,16 @@ fn parse_dep_names(
     // NUL-terminated and lives for the call. MAP_NUL=1, PARSEFS_NONE=0.
     let parsed =
         unsafe { crate::read::parse_file_seq(ctx, &raw mut p, 0, 0x1, ::core::ptr::null(), 0) }?;
-    Ok(parsed
-        .into_iter()
-        .map(|pn| {
-            let mut d = dep_with_name(pn.name);
-            d.wait_here = pn.wait;
-            d
-        })
-        .collect())
+    Ok(
+        parsed
+            .into_iter()
+            .map(|pn| {
+                let mut d = dep_with_name(pn.name);
+                d.wait_here = pn.wait;
+                d
+            })
+            .collect(),
+    )
 }
 
 /// Create a new pattern rule with `n` targets and install it.
@@ -706,13 +706,10 @@ pub fn print_rule_data_base(ctx: &crate::execctx::ExecContext) {
         buf.extend_from_slice(b"\n# No implicit rules.\n");
     } else {
         let pct = terminal as f64 / rules_count as f64 * 100.0;
-        buf.extend_from_slice(
-            format!(
-                "\n# {} implicit rules, {} ({:.1}%) terminal.",
-                rules_count, terminal, pct
-            )
-            .as_bytes(),
-        );
+        buf.extend_from_slice(format!(
+            "\n# {} implicit rules, {} ({:.1}%) terminal.",
+            rules_count, terminal, pct
+        ).as_bytes());
     }
     // Flush explicitly: the count line above has no trailing newline (matching
     // the C oracle's printf), so Rust's line-buffered stdout would otherwise

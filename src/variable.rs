@@ -1,7 +1,7 @@
 pub use crate::ffi_types::{size_t, uintmax_t};
 use {
     crate::{
-        file::{file, Commands, Dep, FileId, TargetVariable, VarExport, VarFlavor, VarOrigin},
+        file::{Commands, Dep, FileId, TargetVariable, VarExport, VarFlavor, VarOrigin, file},
         misc::{next_token, xcalloc, xmalloc, xrealloc, xstrdup, xstrndup},
     },
     libc::{free, sprintf, strchr, strcmp, strcpy, strstr},
@@ -61,26 +61,14 @@ use crate::{
     entry::stopchar_map,
     execctx::ExecContext,
     expand::{
-        allocated_expand_string_for_file,
-        allocated_expand_variable,
-        install_variable_buffer,
-        recursively_expand_for_file,
-        swap_variable_buffer,
+        allocated_expand_string_for_file, allocated_expand_variable, install_variable_buffer,
+        recursively_expand_for_file, swap_variable_buffer,
     },
     floc::Floc,
     function::func_shell_base,
     hash::{
-        hash_delete_at,
-        hash_deleted_item,
-        hash_find_item,
-        hash_find_slot,
-        hash_free,
-        hash_init,
-        hash_insert_at,
-        hash_map,
-        hash_map_arg,
-        hash_print_stats,
-        jhash,
+        hash_delete_at, hash_deleted_item, hash_find_item, hash_find_slot, hash_free, hash_init,
+        hash_insert_at, hash_map, hash_map_arg, hash_print_stats, jhash,
     },
     job::default_shell,
     misc::{concat, cstr_bytes_or_empty},
@@ -344,10 +332,7 @@ unsafe fn target_variable_from_c(vr: &variable) -> TargetVariable {
 ///
 /// Returns `(variable, name_buf, value_buf)`. The bitfields are set
 /// through the c2rust setters so the rendered output matches the legacy path.
-fn c_variable_from_target(
-    ctx: &ExecContext,
-    tv: &TargetVariable,
-) -> (variable, Vec<u8>, Vec<u8>) {
+fn c_variable_from_target(ctx: &ExecContext, tv: &TargetVariable) -> (variable, Vec<u8>, Vec<u8>) {
     let mut name_buf = tv.name.clone();
     name_buf.push(0);
     let mut value_buf = tv.value.clone();
@@ -531,8 +516,9 @@ pub unsafe fn variable_hash_1(keyv: *const ::core::ffi::c_void) -> u64 {
     let key: *const variable = keyv as *const variable;
     let mut _result_: u64 = 0;
     let _key_: *const ::core::ffi::c_uchar = (*key).name as *const ::core::ffi::c_uchar;
-    _result_ = _result_
-        .wrapping_add(jhash(::core::slice::from_raw_parts(_key_, (*key).length as usize)) as u64);
+    _result_ = _result_.wrapping_add(jhash(
+        ::core::slice::from_raw_parts(_key_, (*key).length as usize),
+    ) as u64);
     _result_
 }
 /// Secondary hash for [`variable`] keys; always zero, kept for the callback
@@ -1324,8 +1310,7 @@ pub unsafe fn pop_variable_scope(ctx: &crate::execctx::ExecContext) {
     let set: *mut variable_set;
     let global_setlist_ptr = ctx.variable_globals.global_setlist.as_ptr();
     let cur = ctx.variable_globals.current_variable_set_list.get();
-    if !(*cur).next.is_null() {
-    } else {
+    if !(*cur).next.is_null() {} else {
         panic!("assertion failed: current_variable_set_list->next != NULL");
     };
     if cur != global_setlist_ptr {
@@ -1900,18 +1885,15 @@ pub unsafe fn define_automatic_variables(
     // recursive flag, names and bodies fixed at compile time. Driving them from
     // a table keeps this frame from carrying one decision point per definition
     // now that each can be refused (#442).
-    AUTOMATIC_PATTERN_VARS
-        .iter()
-        .try_for_each(|&(name, body)| {
-            define_named(
-                ctx,
-                name,
-                body.as_ptr() as *const ::core::ffi::c_char,
-                o_automatic,
-                1,
-            )
-            .map(|_| ())
-        })?;
+    AUTOMATIC_PATTERN_VARS.iter().try_for_each(|&(name, body)| {
+        define_named(
+            ctx,
+            name,
+            body.as_ptr() as *const ::core::ffi::c_char,
+            o_automatic,
+            1,
+        ).map(|_| ())
+    })?;
 
     Ok(())
 }
@@ -1978,7 +1960,9 @@ pub unsafe fn target_environment(
         // Plain `?`: the set-list swap below has not happened yet, so a
         // rejection here leaves nothing installed to unwind.
         owned_list = build_file_setlist(ctx, f)?;
-        ctx.variable_globals.current_variable_set_list.set(owned_list);
+        ctx.variable_globals
+            .current_variable_set_list
+            .set(owned_list);
     }
     let mut s: *mut variable_set_list;
     let mut table: HashTable = HashTable {
@@ -2181,16 +2165,15 @@ pub unsafe fn target_environment(
                         if !strstr(
                             value,
                             b" --jobserver-auth=\0" as *const u8 as *const ::core::ffi::c_char,
-                        )
-                        .is_null()
+                        ).is_null()
                         {
                             vars =
                                 strstr(value, b" -- \0" as *const u8 as *const ::core::ffi::c_char);
                             if vars.is_null() {
-                                mf = xstrdup(
-                                    concat(&[cstr_bytes_or_empty(value), cstr_bytes_or_empty(invalid)]).as_ptr()
-                                        as *const ::core::ffi::c_char,
-                                );
+                                mf = xstrdup(concat(&[
+                                    cstr_bytes_or_empty(value),
+                                    cstr_bytes_or_empty(invalid),
+                                ]).as_ptr() as *const ::core::ffi::c_char);
                             } else {
                                 let lf: size_t =
                                     vars.offset_from(value) as ::core::ffi::c_long as size_t;
@@ -2207,8 +2190,7 @@ pub unsafe fn target_environment(
                                         ),
                                         invalid as *const ::core::ffi::c_void,
                                         li as size_t,
-                                    )
-                                        as *mut ::core::ffi::c_char,
+                                    ) as *mut ::core::ffi::c_char,
                                     vars,
                                 );
                             }
@@ -2233,11 +2215,11 @@ pub unsafe fn target_environment(
                         if !strstr(
                             value,
                             b" --jobserver-auth=\0" as *const u8 as *const ::core::ffi::c_char,
-                        )
-                        .is_null()
+                        ).is_null()
                             && !((*v_0).origin() as i32 != o_env as i32)
                         {
-                            let mf_0 = concat(&[cstr_bytes_or_empty(value), cstr_bytes_or_empty(invalid)]);
+                            let mf_0 =
+                                concat(&[cstr_bytes_or_empty(value), cstr_bytes_or_empty(invalid)]);
                             free(cp as *mut ::core::ffi::c_void);
                             cp = xstrdup(mf_0.as_ptr() as *const ::core::ffi::c_char);
                             value = cp;
@@ -2249,10 +2231,11 @@ pub unsafe fn target_environment(
                 }
                 let fresh10 = result;
                 result = result.offset(1_i32 as isize);
-                *fresh10 = xstrdup(
-                    concat(&[cstr_bytes_or_empty((*v_0).name), b"=", cstr_bytes_or_empty(value)]).as_ptr()
-                        as *const ::core::ffi::c_char,
-                );
+                *fresh10 = xstrdup(concat(&[
+                    cstr_bytes_or_empty((*v_0).name),
+                    b"=",
+                    cstr_bytes_or_empty(value),
+                ]).as_ptr() as *const ::core::ffi::c_char);
                 free(cp as *mut ::core::ffi::c_void);
             }
         }
@@ -2262,14 +2245,11 @@ pub unsafe fn target_environment(
         let shell_var = ctx.shell_var.0.get();
         let fresh11 = result;
         result = result.offset(1_i32 as isize);
-        *fresh11 = xstrdup(
-            concat(&[
-                cstr_bytes_or_empty(shell_var.name),
-                b"=",
-                cstr_bytes_or_empty(shell_var.value),
-            ])
-            .as_ptr() as *const ::core::ffi::c_char,
-        );
+        *fresh11 = xstrdup(concat(&[
+            cstr_bytes_or_empty(shell_var.name),
+            b"=",
+            cstr_bytes_or_empty(shell_var.value),
+        ]).as_ptr() as *const ::core::ffi::c_char);
     }
     if found_makelevel == 0 {
         let mut val_0: [::core::ffi::c_char; 33] = [0; 33];
@@ -2571,8 +2551,7 @@ pub unsafe fn do_variable_definition(
             newval,
             origin,
             (flavor as ::core::ffi::c_uint == f_recursive as i32 as ::core::ffi::c_uint
-                || flavor as ::core::ffi::c_uint == f_expand as i32 as ::core::ffi::c_uint)
-                as i32,
+                || flavor as ::core::ffi::c_uint == f_expand as i32 as ::core::ffi::c_uint) as i32,
             if scope as ::core::ffi::c_uint == s_global as i32 as ::core::ffi::c_uint {
                 ::core::ptr::null_mut::<variable_set>()
             } else {
@@ -2890,8 +2869,7 @@ mod warn_undefined_unsafe_oracle {
                     warning::action(ctx, Type::UndefinedVar) == Action::Error,
                     "reference to undefined variable",
                     ::core::slice::from_raw_parts(name as *const u8, len),
-                )
-                .unwrap_or_else(|e| crate::output::exit_on_err(e));
+                ).unwrap_or_else(|e| crate::output::exit_on_err(e));
             }
         }
     }
@@ -3060,11 +3038,7 @@ unsafe fn print_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi
     } else {
         let mut p: *mut ::core::ffi::c_char;
         let assign: &[u8] = if (*v).recursive() as i32 != 0 {
-            if (*v).append() as i32 != 0 {
-                b"+"
-            } else {
-                b""
-            }
+            if (*v).append() as i32 != 0 { b"+" } else { b"" }
         } else {
             b":"
         };
@@ -3221,16 +3195,8 @@ pub fn print_target_variables(ctx: &ExecContext, file: FileId) {
 #[cfg(test)]
 mod should_export_tests {
     use super::{
-        o_automatic,
-        o_command,
-        o_default,
-        o_env,
-        o_env_override,
-        should_export_decision,
-        v_default,
-        v_export,
-        v_ifset,
-        v_noexport,
+        o_automatic, o_command, o_default, o_env, o_env_override, should_export_decision, v_default,
+        v_export, v_ifset, v_noexport,
     };
 
     #[test]
@@ -3263,12 +3229,9 @@ mod should_export_tests {
         // command / env / env_override always export when exportable.
         assert!(should_export_decision(v_default, o_command, true, false));
         assert!(should_export_decision(v_default, o_env, true, false));
-        assert!(should_export_decision(
-            v_default,
-            o_env_override,
-            true,
-            false
-        ));
+        assert!(
+            should_export_decision(v_default, o_env_override, true, false)
+        );
         // Other origins (e.g. file/makefile) only export when export_all is set.
         let o_file = 2; // some non-command/env origin
         assert!(!should_export_decision(v_default, o_file, true, false));
@@ -3282,23 +3245,9 @@ mod should_export_tests {
 mod should_export_unsafe_oracle {
     use {
         super::{
-            o_automatic,
-            o_command,
-            o_default,
-            o_env,
-            o_env_override,
-            o_file,
-            o_invalid,
-            o_override,
-            should_export,
-            should_export_decision,
-            v_default,
-            v_export,
-            v_ifset,
-            v_noexport,
-            variable,
-            variable_export,
-            variable_origin,
+            o_automatic, o_command, o_default, o_env, o_env_override, o_file, o_invalid, o_override,
+            should_export, should_export_decision, v_default, v_export, v_ifset, v_noexport,
+            variable, variable_export, variable_origin,
         },
         crate::entry::{install_default_exec_context_for_test, with_options},
     };
@@ -3834,15 +3783,13 @@ mod shell_assignment_tests {
                 1,
                 ctx.variable_globals.global_variable_set.as_ptr(),
                 ::core::ptr::null::<crate::floc::Floc>(),
-            )
-            .expect("test fixture defines a well-formed name");
+            ).expect("test fixture defines a well-formed name");
             let outer = ctx.variable_buffer.ptr();
 
             let cmd = CString::new("echo hi").unwrap();
-            assert!(matches!(
-                shell_result(&ctx, cmd.as_ptr()),
-                Err(BuildError::Failure)
-            ));
+            assert!(
+                matches!(shell_result(&ctx, cmd.as_ptr()), Err(BuildError::Failure))
+            );
             assert_eq!(
                 ctx.variable_buffer.ptr(),
                 outer,
@@ -3978,8 +3925,7 @@ mod var_name_rejection_tests {
                 ctx.variable_globals.global_variable_set.as_ptr(),
                 ::core::ptr::null::<crate::floc::Floc>(),
             )
-        }
-        .expect("well-formed name");
+        }.expect("well-formed name");
         assert!(!v.is_null());
     }
 
@@ -4070,16 +4016,8 @@ mod special_var_rejection_tests {
 #[cfg(test)]
 mod global_variables_tests {
     use super::{
-        global_variables,
-        o_command,
-        o_env,
-        o_file,
-        snapshot_set_to_targets,
-        target_variable_from_c,
-        variable,
-        variable_set,
-        TargetVariable,
-        VarOrigin,
+        TargetVariable, VarOrigin, global_variables, o_command, o_env, o_file,
+        snapshot_set_to_targets, target_variable_from_c, variable, variable_set,
     };
 
     /// The pointer-cursor walk [`snapshot_set_to_targets`] used before the
@@ -4237,8 +4175,15 @@ mod c_variable_from_target_tests {
             ..TargetVariable::default()
         };
         let (cv, _name, _value) = c_variable_from_target(&ctx, &defined);
-        let filenm = cv.fileinfo.filenm.expect("the variable carries its file name");
-        assert_ne!(strcache_iscached(filenm.as_ptr()), 0, "the name is interned");
+        let filenm = cv
+            .fileinfo
+            .filenm
+            .expect("the variable carries its file name");
+        assert_ne!(
+            strcache_iscached(filenm.as_ptr()),
+            0,
+            "the name is interned"
+        );
         assert_eq!(filenm.to_bytes(), b"c-variable-test/Makefile");
         assert_eq!(cv.fileinfo.lineno, 12);
 

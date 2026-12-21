@@ -17,7 +17,7 @@ use wasmtime::component::Resource;
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxView, WasiView};
 
 use crate::depgraph::{DepGraph, Edge, EdgeKind, NodeId};
-use crate::plugin::nodeset::{child_edges, SetId, Sets};
+use crate::plugin::nodeset::{SetId, Sets, child_edges};
 
 wasmtime::component::bindgen!({
     path: "wit/makers-plugin",
@@ -34,9 +34,7 @@ pub use self::makers::plugin::graph::{
     DepEdge, DepFlags, Host as GraphHost, HostNode, HostNodeSet, NodeKind, Recipe, RecipeLine,
     VarFlavor, VarOrigin, Variable,
 };
-pub use self::makers::plugin::types::{
-    Diagnostic, Error as WitError, Location, Provider, Severity,
-};
+pub use self::makers::plugin::types::{Diagnostic, Error as WitError, Location, Provider, Severity};
 
 pub use self::exports::makers::plugin::plugin::{
     Capability, FailurePolicy, OutputDecl, OutputKind as OutputKindWit, Phase, PluginInfo,
@@ -519,22 +517,25 @@ impl HostNode for PluginStore {
             return Ok(None);
         }
         let id = self.node_of(&this)?;
-        Ok(self
-            .file_node(id)
-            .and_then(|f| f.recipe.as_ref())
-            .map(|r| Recipe {
-                defined_at: location_of(r.defined_in.as_ref(), r.defined_lineno),
-                lines: r
-                    .lines
-                    .iter()
-                    .map(|line| RecipeLine {
-                        text: String::from_utf8_lossy(&line.text).into_owned(),
-                        silent: line.flags.contains(crate::recipe::RecipeLineFlags::SILENT),
-                        ignore_errors: line.flags.contains(crate::recipe::RecipeLineFlags::NOERROR),
-                        recursive: line.flags.contains(crate::recipe::RecipeLineFlags::RECURSE),
-                    })
-                    .collect(),
-            }))
+        Ok(
+            self.file_node(id)
+                .and_then(|f| f.recipe.as_ref())
+                .map(|r| Recipe {
+                    defined_at: location_of(r.defined_in.as_ref(), r.defined_lineno),
+                    lines: r
+                        .lines
+                        .iter()
+                        .map(|line| RecipeLine {
+                            text: String::from_utf8_lossy(&line.text).into_owned(),
+                            silent: line.flags.contains(crate::recipe::RecipeLineFlags::SILENT),
+                            ignore_errors: line
+                                .flags
+                                .contains(crate::recipe::RecipeLineFlags::NOERROR),
+                            recursive: line.flags.contains(crate::recipe::RecipeLineFlags::RECURSE),
+                        })
+                        .collect(),
+                }),
+        )
     }
 
     fn expand(
@@ -597,10 +598,11 @@ impl HostNode for PluginStore {
 
     fn defined_at(&mut self, this: Resource<NodeHandle>) -> wasmtime::Result<Option<Location>> {
         let id = self.node_of(&this)?;
-        Ok(self
-            .file_node(id)
-            .and_then(|f| f.recipe.as_ref())
-            .and_then(|r| location_of(r.defined_in.as_ref(), r.defined_lineno)))
+        Ok(
+            self.file_node(id)
+                .and_then(|f| f.recipe.as_ref())
+                .and_then(|r| location_of(r.defined_in.as_ref(), r.defined_lineno)),
+        )
     }
 
     fn mtime(&mut self, this: Resource<NodeHandle>) -> wasmtime::Result<Option<u64>> {
@@ -680,24 +682,25 @@ impl HostNode for PluginStore {
             return Ok(Vec::new());
         }
         let id = self.node_of(&this)?;
-        Ok(self
-            .file_node(id)
-            .map(|f| {
-                f.variables
-                    .iter()
-                    .map(target_variable)
-                    // Same rule as `variable`, applied to the listing. A
-                    // per-target definition is virtually never
-                    // environment-origin, but the gate is on the value's
-                    // provenance rather than on which call reached it — a
-                    // rule with an exception is a rule a plugin can route
-                    // around.
-                    .filter(|v| {
-                        !from_environment(v) || self.granted.contains(Caps::READ_ENVIRONMENT)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(
+            self.file_node(id)
+                .map(|f| {
+                    f.variables
+                        .iter()
+                        .map(target_variable)
+                        // Same rule as `variable`, applied to the listing. A
+                        // per-target definition is virtually never
+                        // environment-origin, but the gate is on the value's
+                        // provenance rather than on which call reached it — a
+                        // rule with an exception is a rule a plugin can route
+                        // around.
+                        .filter(|v| {
+                            !from_environment(v) || self.granted.contains(Caps::READ_ENVIRONMENT)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
     }
 
     fn providers(&mut self, this: Resource<NodeHandle>) -> wasmtime::Result<Vec<Provider>> {
@@ -711,10 +714,11 @@ impl HostNode for PluginStore {
         id: String,
     ) -> wasmtime::Result<Option<Provider>> {
         let node = self.node_of(&this)?;
-        Ok(self
-            .providers
-            .get(&node)
-            .and_then(|ps| ps.iter().find(|p| p.id == id).cloned()))
+        Ok(
+            self.providers
+                .get(&node)
+                .and_then(|ps| ps.iter().find(|p| p.id == id).cloned()),
+        )
     }
 
     fn drop(&mut self, this: Resource<NodeHandle>) -> wasmtime::Result<()> {
@@ -882,12 +886,10 @@ impl self::makers::plugin::vars::Host for PluginStore {
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
-        Ok(
-            crate::plugin::expand_global(ctx, &text).map_err(|message| WitError {
-                message,
-                location: None,
-            }),
-        )
+        Ok(crate::plugin::expand_global(ctx, &text).map_err(|message| WitError {
+            message,
+            location: None,
+        }))
     }
 }
 
@@ -903,11 +905,12 @@ impl self::makers::plugin::session::Host for PluginStore {
     }
 
     fn settings(&mut self) -> wasmtime::Result<Vec<(String, String)>> {
-        Ok(self
-            .settings
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect())
+        Ok(
+            self.settings
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
     }
 
     fn working_directory(&mut self) -> wasmtime::Result<String> {
@@ -992,7 +995,7 @@ impl self::makers::plugin::artifacts::Host for PluginStore {
             Err(why) => {
                 return Ok(Err(err(format!(
                     "entry `{relative_path}` in output `{logical_name}` {why}"
-                ))))
+                ))));
             }
         };
         let entries = self
@@ -1014,11 +1017,12 @@ impl self::makers::plugin::artifacts::Host for PluginStore {
     }
 
     fn path_of(&mut self, logical_name: String) -> wasmtime::Result<Option<String>> {
-        Ok(self
-            .outputs
-            .iter()
-            .find(|o| o.logical == logical_name)
-            .map(|o| o.path.display().to_string()))
+        Ok(
+            self.outputs
+                .iter()
+                .find(|o| o.logical == logical_name)
+                .map(|o| o.path.display().to_string()),
+        )
     }
 }
 

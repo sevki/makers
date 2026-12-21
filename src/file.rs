@@ -12,17 +12,8 @@ pub use crate::recipe::{Recipe, RecipeLine, RecipeLineFlags};
 pub use crate::target_var::{TargetVariable, VarExport, VarFlavor, VarOrigin};
 
 pub use crate::ffi_types::{
-    __clockid_t,
-    __off64_t,
-    __off_t,
-    __suseconds_t,
-    __syscall_slong_t,
-    __time_t,
-    clockid_t,
-    intmax_t,
-    size_t,
-    time_t,
-    uintmax_t,
+    __clockid_t, __off_t, __off64_t, __suseconds_t, __syscall_slong_t, __time_t, clockid_t,
+    intmax_t, size_t, time_t, uintmax_t,
 };
 #[cfg(test)]
 use std::ffi::CStr;
@@ -350,17 +341,14 @@ impl FileNode {
 pub use crate::recipe::Commands;
 use crate::{
     commands::{print_commands, set_file_variables},
-    entry::{db_level, second_expansion, stopchar_map, with_options, MAP_DIRSEP},
+    entry::{MAP_DIRSEP, db_level, second_expansion, stopchar_map, with_options},
     expand::{expand_string_buf, expand_string_for_file, variable_buffer_output},
     floc::Floc,
     function::patsubst_expand_pat,
-    output::{error, fatal_err, perror_with_name, FmtArg},
+    output::{FmtArg, error, fatal_err, perror_with_name},
     read::{find_percent, parse_file_seq},
     variable::{
-        initialize_file_variables,
-        lookup_variable,
-        print_file_variables,
-        print_target_variables,
+        initialize_file_variables, lookup_variable, print_file_variables, print_target_variables,
     },
 };
 
@@ -996,11 +984,7 @@ pub(crate) fn normalize_lookup_name_bytes(name: &[u8]) -> &[u8] {
             pos += 1;
         }
     }
-    if pos >= n {
-        b"./"
-    } else {
-        &name[pos..]
-    }
+    if pos >= n { b"./" } else { &name[pos..] }
 }
 
 /// Re-key the file `from_id` under the new hash-name `to_hname` in the file
@@ -1286,8 +1270,8 @@ pub unsafe fn remove_intermediates(ctx: &crate::execctx::ExecContext, sig: i32) 
                             ctx,
                             ::core::ptr::null_mut::<Floc>(),
                             name.len() as size_t,
-                            b"*** deleting intermediate file '%s'\0" as *const u8
-                                as *const ::core::ffi::c_char,
+                            b"*** deleting intermediate file '%s'\0"
+                                as *const u8 as *const ::core::ffi::c_char,
                             &[FmtArg::Str(cname_ptr)],
                         );
                     } else {
@@ -1857,8 +1841,8 @@ pub fn snap_deps(ctx: &crate::execctx::ExecContext) -> Result<(), crate::build_r
                 ctx,
                 ::core::ptr::null_mut::<Floc>(),
                 0,
-                b".NOTINTERMEDIATE and .SECONDARY are mutually exclusive\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b".NOTINTERMEDIATE and .SECONDARY are mutually exclusive\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[],
             )
         });
@@ -2233,8 +2217,8 @@ pub unsafe fn file_timestamp_cons(
                 ctx,
                 ::core::ptr::null_mut::<Floc>(),
                 (strlen(f) as size_t).wrapping_add(strlen(buf) as size_t),
-                b"%s: timestamp out of range: substituting %s\0" as *const u8
-                    as *const ::core::ffi::c_char,
+                b"%s: timestamp out of range: substituting %s\0"
+                    as *const u8 as *const ::core::ffi::c_char,
                 &[FmtArg::Str(f), FmtArg::Str(buf)],
             );
             substitute
@@ -2473,21 +2457,18 @@ unsafe fn print_file_node(
         CommandState::DepsRunning => {
             crate::output::trace_out(b"#  Dependencies recipe running (THIS IS A BUG).\n");
         }
-        CommandState::NotStarted | CommandState::Finished => {
-            match f.update_status {
-                UpdateStatus::Success => {
-                    crate::output::trace_out(b"#  Successfully updated.\n");
-                }
-                UpdateStatus::Question => {
-                    if crate::entry::opt_question(ctx) {
-                    } else {
-                        panic!("assertion failed: question_flag");
-                    };
-                    crate::output::trace_out(b"#  Needs to be updated (-q is set).\n");
-                }
-                _ => {}
+        CommandState::NotStarted | CommandState::Finished => match f.update_status {
+            UpdateStatus::Success => {
+                crate::output::trace_out(b"#  Successfully updated.\n");
             }
-        }
+            UpdateStatus::Question => {
+                if crate::entry::opt_question(ctx) {} else {
+                    panic!("assertion failed: question_flag");
+                };
+                crate::output::trace_out(b"#  Needs to be updated (-q is set).\n");
+            }
+            _ => {}
+        },
     }
     if !f.variables.is_empty() {
         print_file_variables(ctx, fid);
@@ -2797,8 +2778,7 @@ mod tests {
     // c2rust-generated `struct tm` redefinition (issue #197).
     use crate::ffi_types::intmax_t;
     extern "C" {
-        fn sprintf(__s: *mut ::core::ffi::c_char, __format: *const ::core::ffi::c_char, ...)
-            -> i32;
+        fn sprintf(__s: *mut ::core::ffi::c_char, __format: *const ::core::ffi::c_char, ...) -> i32;
     }
 
     /// Verbatim copy of the pre-std `file_timestamp_sprintf`: `localtime` +
@@ -2807,8 +2787,7 @@ mod tests {
     /// `file_timestamp_string`.
     unsafe fn file_timestamp_sprintf_unsafe_oracle(mut p: *mut ::core::ffi::c_char, ts: uintmax_t) {
         let mut t: time_t = (ts.wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
-            >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 }))
-            as time_t;
+            >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })) as time_t;
         let tm: *mut libc::tm = libc::localtime(&raw mut t);
         if !tm.is_null() {
             let year: intmax_t = (*tm).tm_year as intmax_t;
@@ -3025,8 +3004,7 @@ mod tests {
                 0,
                 ::core::ptr::null_mut(),
                 ::core::ptr::null::<crate::floc::Floc>(),
-            )
-            .expect("test fixture defines a well-formed name");
+            ).expect("test fixture defines a well-formed name");
             let prereqs = expand_extra_prereqs(&ctx, v).expect("well-formed value");
             let names: Vec<Vec<u8>> = prereqs.iter().map(dep_name_bytes).collect();
             assert_eq!(names, vec![b"alpha".to_vec(), b"beta".to_vec()]);
@@ -3051,11 +3029,9 @@ mod tests {
             initialize_stopchar_map();
             let ctx = crate::execctx::ExecContext::default();
 
-            let deps = vec![dep_node_from_name(
-                b"enter_prereqs_probe_target".to_vec(),
-                false,
-                false,
-            )];
+            let deps = vec![
+                dep_node_from_name(b"enter_prereqs_probe_target".to_vec(), false, false),
+            ];
             let out = enter_prereqs(&ctx, deps, None);
             assert_eq!(out.len(), 1, "the chain length is unchanged");
             assert!(out[0].file.is_some(), "prereq resolved to a file");
@@ -3109,11 +3085,9 @@ mod tests {
             initialize_stopchar_map();
             let ctx = crate::execctx::ExecContext::default();
 
-            let deps = vec![dep_node_from_name(
-                b"enter_prereqs_static_probe".to_vec(),
-                false,
-                false,
-            )];
+            let deps = vec![
+                dep_node_from_name(b"enter_prereqs_static_probe".to_vec(), false, false),
+            ];
             let out = enter_prereqs(&ctx, deps, Some(b"thestem"));
             assert_eq!(out.len(), 1);
             // The dep was tagged with the stem (staticpattern path ran) and then
@@ -3293,10 +3267,10 @@ mod tests {
                 .wrapping_sub((2 + 1) as uintmax_t)
                 >> (if 1 != 0 { 30 } else { 0 })
                 << (if 1 != 0 { 30 } else { 0 }))
-            .wrapping_add((2 + 1) as uintmax_t)
-            .wrapping_add((if 1 != 0 { 1000000000_i32 } else { 1 }) as uintmax_t)
-            .wrapping_sub(1 as uintmax_t)
-            .wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
+                .wrapping_add((2 + 1) as uintmax_t)
+                .wrapping_add((if 1 != 0 { 1000000000_i32 } else { 1 }) as uintmax_t)
+                .wrapping_sub(1 as uintmax_t)
+                .wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
                 >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })
             && product <= ts
             && ts
@@ -3312,15 +3286,15 @@ mod tests {
                     .wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
                     >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })
                     << (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 }))
-                .wrapping_add(ORDINARY_MTIME_MIN as uintmax_t)
-                .wrapping_add(
-                    (if FILE_TIMESTAMP_HI_RES != 0 {
-                        1000000000_i32
-                    } else {
-                        1
-                    }) as uintmax_t,
-                )
-                .wrapping_sub(1 as uintmax_t))
+                    .wrapping_add(ORDINARY_MTIME_MIN as uintmax_t)
+                    .wrapping_add(
+                        (if FILE_TIMESTAMP_HI_RES != 0 {
+                            1000000000_i32
+                        } else {
+                            1
+                        }) as uintmax_t,
+                    )
+                    .wrapping_sub(1 as uintmax_t))
         {
             let substitute = if s <= OLD_MTIME as uintmax_t {
                 ORDINARY_MTIME_MIN as uintmax_t
@@ -3337,15 +3311,15 @@ mod tests {
                     .wrapping_sub(ORDINARY_MTIME_MIN as uintmax_t)
                     >> (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 })
                     << (if FILE_TIMESTAMP_HI_RES != 0 { 30 } else { 0 }))
-                .wrapping_add(ORDINARY_MTIME_MIN as uintmax_t)
-                .wrapping_add(
-                    (if FILE_TIMESTAMP_HI_RES != 0 {
-                        1000000000_i32
-                    } else {
-                        1
-                    }) as uintmax_t,
-                )
-                .wrapping_sub(1 as uintmax_t)
+                    .wrapping_add(ORDINARY_MTIME_MIN as uintmax_t)
+                    .wrapping_add(
+                        (if FILE_TIMESTAMP_HI_RES != 0 {
+                            1000000000_i32
+                        } else {
+                            1
+                        }) as uintmax_t,
+                    )
+                    .wrapping_sub(1 as uintmax_t)
             };
             Err(substitute)
         } else {
@@ -3508,25 +3482,9 @@ mod tests {
     #[test]
     fn target_variable_enums_match_c_constants() {
         use crate::variable::{
-            f_append,
-            f_append_value,
-            f_bogus,
-            f_expand,
-            f_recursive,
-            f_shell,
-            f_simple,
-            o_automatic,
-            o_command,
-            o_default,
-            o_env,
-            o_env_override,
-            o_file,
-            o_invalid,
-            o_override,
-            v_default,
-            v_export,
-            v_ifset,
-            v_noexport,
+            f_append, f_append_value, f_bogus, f_expand, f_recursive, f_shell, f_simple,
+            o_automatic, o_command, o_default, o_env, o_env_override, o_file, o_invalid, o_override,
+            v_default, v_export, v_ifset, v_noexport,
         };
 
         assert_eq!(VarFlavor::Bogus as u32, f_bogus);

@@ -10,8 +10,8 @@
 //! (instead of `OnceLock` statics) means two sessions in one process do not
 //! share interner state.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The unified session database. Counts query executions (salsa
 /// `WillExecute` events) so memoization is observable — a cache hit answers

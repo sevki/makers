@@ -9,7 +9,7 @@ extern "C" {
         __s: *mut ::core::ffi::c_char,
         __maxlen: size_t,
         __format: *const ::core::ffi::c_char,
-        ...
+        ...,
     ) -> i32;
     fn memset(__s: *mut ::core::ffi::c_void, __c: i32, __n: size_t) -> *mut ::core::ffi::c_void;
     fn memcmp(
@@ -198,8 +198,8 @@ pub unsafe fn ar_scan(
             }
             if nread_0 as usize != AR_HDR_SIZE
                 || memcmp(
-                    &raw mut member_header.ar_fmag as *mut ::core::ffi::c_char
-                        as *const ::core::ffi::c_void,
+                    &raw mut member_header.ar_fmag
+                        as *mut ::core::ffi::c_char as *const ::core::ffi::c_void,
                     ARFMAG.as_ptr() as *const ::core::ffi::c_void,
                     2,
                 ) != 0
@@ -244,9 +244,8 @@ pub unsafe fn ar_scan(
                 && *name.offset(1_i32 as isize) as i32 == '1' as i32
                 && *name.offset(2_i32 as isize) as i32 == '/' as i32
             {
-                let name_len_0 =
-                    make_toui(::core::ffi::CStr::from_ptr(name.offset(3_i32 as isize)))
-                        .unwrap_or(0);
+                let name_len_0 = make_toui(::core::ffi::CStr::from_ptr(name.offset(3_i32 as isize)))
+                    .unwrap_or(0);
                 if name_len_0 == 0
                     || name_len_0
                         >= (if 4096_i32 < 2147483647_i32 {
@@ -318,18 +317,18 @@ pub unsafe fn ar_scan(
             let eltgid = parse_field(gid_field, 10, i32::MAX as u64, "gid") as i32;
             fnval = Some(function.expect("non-null function pointer"))
                 .expect("non-null function pointer")(
-                desc,
-                name,
-                (long_name == 0) as i32,
-                member_offset,
-                (member_offset as usize).wrapping_add(AR_HDR_SIZE) as ::core::ffi::c_long,
-                eltsize,
-                eltdate,
-                eltuid,
-                eltgid,
-                eltmode,
-                arg,
-            );
+                    desc,
+                    name,
+                    (long_name == 0) as i32,
+                    member_offset,
+                    (member_offset as usize).wrapping_add(AR_HDR_SIZE) as ::core::ffi::c_long,
+                    eltsize,
+                    eltdate,
+                    eltuid,
+                    eltgid,
+                    eltmode,
+                    arg,
+                );
             if fnval != 0 {
                 close(desc);
                 return fnval;
@@ -340,10 +339,9 @@ pub unsafe fn ar_scan(
                 if eltsize > INT_MAX as ::core::ffi::c_long {
                     break;
                 }
-                alloca_allocations.push(::std::vec::from_elem(
-                    0,
-                    (eltsize + 1) as ::core::ffi::c_ulong as usize,
-                ));
+                alloca_allocations.push(
+                    ::std::vec::from_elem(0, (eltsize + 1) as ::core::ffi::c_ulong as usize),
+                );
                 namemap =
                     alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
                 nread_0 = readbuf(desc, namemap as *mut ::core::ffi::c_void, eltsize as size_t);
@@ -377,11 +375,7 @@ pub unsafe fn ar_scan(
 }
 /// Does archive member `name` refer to header member `mem`? Thin `&CStr`
 /// wrapper over [`ar_name_equal_bytes`] (which holds the actual comparison).
-pub fn ar_name_equal(
-    name: &::core::ffi::CStr,
-    mem: &::core::ffi::CStr,
-    truncated: bool,
-) -> bool {
+pub fn ar_name_equal(name: &::core::ffi::CStr, mem: &::core::ffi::CStr, truncated: bool) -> bool {
     ar_name_equal_bytes(name.to_bytes(), mem.to_bytes(), truncated)
 }
 
@@ -521,8 +515,7 @@ pub unsafe fn ar_member_touch(
                 {
                     memset(
                         (&raw mut ar_hdr.ar_date as *mut ::core::ffi::c_char)
-                            .offset(datelen as isize)
-                            as *mut ::core::ffi::c_void,
+                            .offset(datelen as isize) as *mut ::core::ffi::c_void,
                         ' ' as i32,
                         (::core::mem::size_of::<[::core::ffi::c_char; 12]>() as size_t)
                             .wrapping_sub(datelen as size_t),
@@ -579,27 +572,21 @@ mod ar_name_equal_tests {
     fn untruncated_requires_full_equality() {
         // 16-char basenames differ only past byte 15; without truncation they
         // are distinct.
-        assert!(!ar_name_equal_bytes(
-            b"abcdefghijklmno1",
-            b"abcdefghijklmno2",
-            false,
-        ));
+        assert!(
+            !ar_name_equal_bytes(b"abcdefghijklmno1", b"abcdefghijklmno2", false)
+        );
     }
 
     #[test]
     fn truncated_compares_only_first_15_bytes() {
         // Same first 15 bytes, differing 16th: equal under truncation.
-        assert!(ar_name_equal_bytes(
-            b"abcdefghijklmno1",
-            b"abcdefghijklmno2",
-            true,
-        ));
+        assert!(
+            ar_name_equal_bytes(b"abcdefghijklmno1", b"abcdefghijklmno2", true)
+        );
         // A difference within the first 15 bytes is still caught.
-        assert!(!ar_name_equal_bytes(
-            b"abcdefghijklmnX",
-            b"abcdefghijklmnY",
-            true
-        ));
+        assert!(
+            !ar_name_equal_bytes(b"abcdefghijklmnX", b"abcdefghijklmnY", true)
+        );
         // Shorter-but-equal names match under truncation too.
         assert!(ar_name_equal_bytes(b"short.o", b"short.o", true));
         assert!(!ar_name_equal_bytes(b"short.o", b"shorter.o", true));
@@ -613,7 +600,7 @@ mod ar_name_equal_unsafe_oracle {
     //! oracle and asserts the safe `&CStr`/`bool` version agrees (AGENTS
     //! rule 3).
     use super::{ar_name_equal, ar_name_equal_bytes};
-    use ::core::ffi::{c_char, CStr};
+    use ::core::ffi::{CStr, c_char};
 
     /// Verbatim pre-conversion implementation.
     unsafe fn oracle(name: *const c_char, mem: *const c_char, truncated: i32) -> i32 {

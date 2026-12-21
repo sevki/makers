@@ -17,9 +17,9 @@ use std::{fs, path::PathBuf, process::Command};
 
 use wasmtime::{Engine, Linker, Module, Store};
 use wasmtime_wasi::{
-    p1::{add_to_linker_sync, WasiP1Ctx},
-    p2::pipe::MemoryOutputPipe,
     FsPerms, WasiCtxBuilder,
+    p1::{WasiP1Ctx, add_to_linker_sync},
+    p2::pipe::MemoryOutputPipe,
 };
 
 /// Build (or reuse) the wasm32-wasip1 `make` binary. `None` when the target
@@ -93,8 +93,7 @@ fn make_reads_a_makefile_through_the_wasi_filesystem() {
     fs::write(
         dir.join("Makefile"),
         b"VAR := from-the-makefile\nall:\n\t@echo unused\n",
-    )
-    .unwrap();
+    ).unwrap();
     fs::write(dir.join("marker.c"), b"").unwrap();
 
     let out = run_in_wasi(&wasm, &dir, &["-p", "-n", "all"]);

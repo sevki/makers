@@ -32,8 +32,7 @@
 
 use std::{
     ffi::{CStr, OsStr},
-    fs,
-    io,
+    fs, io,
     mem::ManuallyDrop,
     os::fd::{FromRawFd, RawFd},
     path::Path,
@@ -125,10 +124,7 @@ impl Timestamp {
                 } else {
                     // Borrow a second so the nanosecond part stays positive,
                     // matching the `tv_sec`/`tv_nsec` convention.
-                    (
-                        -(d.as_secs() as i64) - 1,
-                        1_000_000_000 - d.subsec_nanos(),
-                    )
+                    (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
                 };
                 Timestamp { secs, nanos }
             }
@@ -332,11 +328,8 @@ mod tests {
 
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!(
-                "makers_fs_test_{}_{}",
-                tag,
-                std::process::id()
-            ));
+            let p =
+                std::env::temp_dir().join(format!("makers_fs_test_{}_{}", tag, std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             TempDir(p)
@@ -493,7 +486,7 @@ mod tests {
             Timestamp::from_system_time(t),
             Timestamp {
                 secs: 1_700_000_000,
-                nanos: 250
+                nanos: 250,
             }
         );
     }
@@ -503,10 +496,7 @@ mod tests {
         // Two whole seconds before the epoch: no borrow needed.
         assert_eq!(
             Timestamp::from_system_time(UNIX_EPOCH - Duration::new(2, 0)),
-            Timestamp {
-                secs: -2,
-                nanos: 0
-            }
+            Timestamp { secs: -2, nanos: 0 }
         );
         // 1.5s before the epoch is -2s + 0.5s, so the nanosecond part stays
         // positive and the second borrows, matching `tv_sec`/`tv_nsec`.
@@ -514,7 +504,7 @@ mod tests {
             Timestamp::from_system_time(UNIX_EPOCH - Duration::new(1, 500_000_000)),
             Timestamp {
                 secs: -2,
-                nanos: 500_000_000
+                nanos: 500_000_000,
             }
         );
     }
