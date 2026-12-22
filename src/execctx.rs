@@ -1642,6 +1642,17 @@ impl VariableBuffer {
         v[off] = b as u8;
     }
 
+    /// Copy `bytes` to `off` and write a NUL right after them
+    /// (bounds-checked via `Vec` indexing; panics if the buffer is too short).
+    pub fn write_nul_terminated_at(&self, off: crate::ffi_types::size_t, bytes: &[u8]) {
+        // SAFETY: see the module-level note on `Cell::as_ptr` vs. `RefCell`
+        // guards; this is a single, non-reentrant access.
+        let v: &mut Vec<u8> = unsafe { &mut *self.0.as_ptr() };
+        let end = off + bytes.len();
+        v[off..end].copy_from_slice(bytes);
+        v[end] = 0;
+    }
+
     /// Detach the current contents as a raw, `free`-compatible allocation
     /// (used to hand a finished expansion out to its caller), replacing this
     /// buffer with a fresh, empty one.

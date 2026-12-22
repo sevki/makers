@@ -11,7 +11,7 @@ use {
         misc::{lindex, xstrdup, xstrndup},
         output::FmtArg,
     },
-    libc::{free, memcpy, strchr, strlen, strncmp},
+    libc::{free, strchr, strlen, strncmp},
 };
 extern "C" {
     static mut environ: *mut *mut ::core::ffi::c_char;
@@ -81,47 +81,47 @@ fn stop_set(c: ::core::ffi::c_char, mask: i32) -> bool {
 // `ExecContext` as `ctx.expanding_var`/`ctx.reading_file` (see
 // `execctx::ExecContext::expanding_var_floc`); every use below reads/writes
 // through those owned fields instead of process-wide statics.
-pub const VARIABLE_BUFFER_ZONE: i32 = 5;
+/// Slack kept past the written bytes before `variable_buffer_output` grows
+/// the buffer.
+pub const VARIABLE_BUFFER_ZONE: usize = 5;
 /// Process-wide lock serializing tests that drive the `variable_buffer`
 /// global (the output buffer for `$(...)` expansion). Tests in different
 /// modules share this single lock so they never race on the buffer.
 #[cfg(test)]
 pub static VARIABLE_BUFFER_TEST_LOCK: ::std::sync::Mutex<()> = ::std::sync::Mutex::new(());
+/// Append `length` bytes from `string` at the cursor `ptr` in
+/// `ctx.variable_buffer`, growing the buffer if needed, NUL-terminate, and
+/// return the cursor just past the copied bytes (at the NUL).
+///
 /// # Safety
 ///
 /// `ptr` must be a cursor previously returned by this function (or
 /// [`initialize_variable_output`]) into `ctx.variable_buffer`'s current
-/// allocation.
+/// allocation, and `string` must be valid for reads of `length` bytes and
+/// must not point into `ctx.variable_buffer`.
 pub unsafe fn variable_buffer_output(
     ctx: &crate::execctx::ExecContext,
-    mut ptr: *mut ::core::ffi::c_char,
+    ptr: *mut ::core::ffi::c_char,
     string: *const ::core::ffi::c_char,
     length: size_t,
 ) -> *mut ::core::ffi::c_char {
-    let base = ctx.variable_buffer.ptr();
-    let cur_len = ctx.variable_buffer.length();
-    assert!(ptr >= base, "output cursor before the buffer");
-    assert!(
-        ptr < unsafe { base.add(cur_len) },
-        "output cursor past the buffer"
-    );
-    let offset = unsafe { ptr.offset_from(base) as size_t };
+    let buf = &ctx.variable_buffer;
+    let cur_len = buf.length();
+    let offset = ptr
+        .addr()
+        .checked_sub(buf.ptr().addr())
+        .expect("output cursor before the buffer");
+    assert!(offset < cur_len, "output cursor past the buffer");
     let newlen = length + offset;
 
-    if newlen + VARIABLE_BUFFER_ZONE as size_t + 1 > cur_len {
-        ctx.variable_buffer.ensure_len(newlen + 100);
-        ptr = unsafe { ctx.variable_buffer.ptr().add(offset) };
+    if newlen + VARIABLE_BUFFER_ZONE + 1 > cur_len {
+        buf.ensure_len(newlen + 100);
     }
-    unsafe {
-        memcpy(
-            ptr as *mut ::core::ffi::c_void,
-            string as *const ::core::ffi::c_void,
-            length,
-        );
-        ptr = ptr.add(length);
-        *ptr = 0;
-    }
-    ptr
+    // SAFETY: the caller guarantees `string` is valid for `length` bytes and
+    // does not alias the variable buffer, which the write below mutates.
+    let src = unsafe { ::core::slice::from_raw_parts(string.cast::<u8>(), length) };
+    buf.write_nul_terminated_at(offset, src);
+    buf.ptr().wrapping_add(newlen)
 }
 /// Ensure the buffer is allocated (200 bytes, the former initial `xmalloc`
 /// size) and NUL-terminate it at the start, returning the base pointer.
@@ -953,6 +953,94 @@ mod percent_prefixed_unsafe_oracle {
             let end = unsafe { beg.add(s.len()) };
             let oracle = unsafe { percent_prefixed(beg, end) };
             assert_eq!(safe, oracle, "mismatch for input {s:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod variable_buffer_output_unsafe_oracle {
+    use super::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output, size_t};
+    use libc::memcpy;
+
+    /// Original c2rust implementation, preserved verbatim (apart from the
+    /// zone constant's type) as a differential-test oracle for the safe
+    /// [`super::variable_buffer_output`].
+    unsafe fn variable_buffer_output_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut ptr: *mut ::core::ffi::c_char,
+        string: *const ::core::ffi::c_char,
+        length: size_t,
+    ) -> *mut ::core::ffi::c_char {
+        let base = ctx.variable_buffer.ptr();
+        let cur_len = ctx.variable_buffer.length();
+        assert!(ptr >= base, "output cursor before the buffer");
+        assert!(
+            ptr < unsafe { base.add(cur_len) },
+            "output cursor past the buffer"
+        );
+        let offset = unsafe { ptr.offset_from(base) as size_t };
+        let newlen = length + offset;
+
+        if newlen + super::VARIABLE_BUFFER_ZONE + 1 > cur_len {
+            ctx.variable_buffer.ensure_len(newlen + 100);
+            ptr = unsafe { ctx.variable_buffer.ptr().add(offset) };
+        }
+        unsafe {
+            memcpy(
+                ptr as *mut ::core::ffi::c_void,
+                string as *const ::core::ffi::c_void,
+                length,
+            );
+            ptr = ptr.add(length);
+            *ptr = 0;
+        }
+        ptr
+    }
+
+    type Appender = unsafe fn(
+        &crate::execctx::ExecContext,
+        *mut ::core::ffi::c_char,
+        *const ::core::ffi::c_char,
+        size_t,
+    ) -> *mut ::core::ffi::c_char;
+
+    /// Append every chunk in turn; return the final buffer bytes up to and
+    /// including the NUL at the cursor, plus each intermediate cursor offset.
+    fn drive(f: Appender, chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>, usize) {
+        let ctx = crate::execctx::ExecContext::default();
+        let mut o = initialize_variable_output(&ctx);
+        let mut offsets = Vec::new();
+        for c in chunks {
+            o = unsafe { f(&ctx, o, c.as_ptr().cast(), c.len()) };
+            offsets.push(o.addr() - ctx.variable_buffer.ptr().addr());
+        }
+        let end = *offsets.last().unwrap_or(&0);
+        let bytes = (0..=end)
+            .map(|i| ctx.variable_buffer.byte_at(i).to_ne_bytes()[0])
+            .collect();
+        (bytes, offsets, ctx.variable_buffer.length())
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let big = vec![b'x'; 500];
+        let exact = vec![b'y'; 194];
+        let cases: &[&[&[u8]]] = &[
+            &[b""],
+            &[b"hi"],
+            &[b"foo", b" ", b"bar", b""],
+            &[b"a\0b", b"\xff\x80"],
+            &[&big],
+            &[&exact, b"z"],
+            &[b"pre", &big, b"post", &big],
+        ];
+        for chunks in cases {
+            let safe = drive(super::variable_buffer_output, chunks);
+            let oracle = drive(variable_buffer_output_unsafe_oracle, chunks);
+            assert_eq!(safe, oracle, "mismatch for chunks {chunks:?}");
         }
     }
 }
