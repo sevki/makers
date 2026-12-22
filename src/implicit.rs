@@ -330,6 +330,12 @@ pub fn pattern_search(
     recursions: u32,
     allow_compat_rules: i32,
 ) -> Result<bool, crate::build_result::BuildError> {
+    let params = SearchParams {
+        file,
+        archive,
+        recursions,
+        allow_compat_rules,
+    };
     // The full target name, and the matching slice (inside the parens for an
     // archive member reference).
     let full_name = file_name(ctx, file);
@@ -452,16 +458,7 @@ pub fn pattern_search(
     }
 
     if tryrules.is_empty() {
-        return finish_no_rule(
-            ctx,
-            depth,
-            &full_name,
-            found_compat_rule,
-            file,
-            archive,
-            recursions,
-            allow_compat_rules,
-        );
+        return finish_no_rule(ctx, depth, &full_name, found_compat_rule, params);
     }
 
     // Shortest-stem (most specific) candidates first, stable by order.
@@ -775,16 +772,7 @@ pub fn pattern_search(
     }
 
     if !matched {
-        return finish_no_rule(
-            ctx,
-            depth,
-            &full_name,
-            found_compat_rule,
-            file,
-            archive,
-            recursions,
-            allow_compat_rules,
-        );
+        return finish_no_rule(ctx, depth, &full_name, found_compat_rule, params);
     }
 
     let found = found_rule_idx.expect("matched implies a found rule");
@@ -1010,17 +998,23 @@ fn rule_defn_of(ctx: &crate::execctx::ExecContext, idx: usize) -> Vec<u8> {
     with_pattern_rules_mut(ctx, |rules| rules[idx].rule_defn().to_vec())
 }
 
+/// The fixed inputs of one `pattern_search` call: everything needed to rerun
+/// the same search (with compatibility rules enabled) when no rule matched.
+#[derive(Clone, Copy)]
+struct SearchParams {
+    file: FileId,
+    archive: i32,
+    recursions: u32,
+    allow_compat_rules: i32,
+}
+
 /// Emit the "no rule found" trace, retrying once for a compatibility rule.
-#[allow(clippy::too_many_arguments)]
 fn finish_no_rule(
     ctx: &crate::execctx::ExecContext,
     depth: u32,
     full_name: &[u8],
     found_compat_rule: bool,
-    file: FileId,
-    archive: i32,
-    recursions: u32,
-    allow_compat_rules: i32,
+    params: SearchParams,
 ) -> Result<bool, crate::build_result::BuildError> {
     let depth = depth.wrapping_sub(1);
     if found_compat_rule {
@@ -1029,10 +1023,17 @@ fn finish_no_rule(
         msg.extend_from_slice(b"'.\n");
         dbs(ctx, depth, &msg);
         assert!(
-            allow_compat_rules == 0,
+            params.allow_compat_rules == 0,
             "compatibility-rule retry must not recurse"
         );
-        return pattern_search(ctx, file, archive, depth, recursions, 1);
+        return pattern_search(
+            ctx,
+            params.file,
+            params.archive,
+            depth,
+            params.recursions,
+            1,
+        );
     }
     let mut msg = b"No implicit rule found for '".to_vec();
     msg.extend_from_slice(full_name);
@@ -1256,5 +1257,30 @@ mod try_implicit_rule_tests {
             probe(b"tir_probe_lib.a((nested.o))"),
             Err(BuildError::Failure)
         ));
+    }
+
+    /// `finish_no_rule` with a compatibility rule pending reruns the search
+    /// with compatibility rules allowed; with no rules defined it still finds
+    /// nothing. Without one pending it reports no rule directly.
+    #[test]
+    fn finish_no_rule_retries_for_compat_rule() {
+        let _g = IMPLICIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; the global set is initialized once here.
+        unsafe { crate::variable::init_hash_global_variable_set(&ctx) };
+        let f = enter_file(&ctx, b"fnr_probe");
+        let params = super::SearchParams {
+            file: f,
+            archive: 0,
+            recursions: 0,
+            allow_compat_rules: 0,
+        };
+        for compat in [false, true] {
+            assert!(
+                !super::finish_no_rule(&ctx, 1, b"fnr_probe", compat, params)
+                    .expect("search rejected")
+            );
+        }
     }
 }
