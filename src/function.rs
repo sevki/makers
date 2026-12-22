@@ -9,7 +9,7 @@ use libc::pipe;
 use {
     crate::{
         file::{File, VariableSet, VariableSetList},
-        misc::{alpha_cmp, end_of_token, find_next_token, make_lltoa, next_token, xmalloc, xstrndup},
+        misc::{alpha_cmp, end_of_token, find_next_token, next_token, xmalloc, xstrndup},
         output::FmtArg,
         stdio::FILE,
         strcache::strcache_add,
@@ -2215,79 +2215,58 @@ fn func_wordlist(
     argv: *mut *mut ::core::ffi::c_char,
     _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut buf: [::core::ffi::c_char; 23] = [0; 23];
-    let badfirst = c"invalid first argument to 'wordlist' function";
-    let badsecond = c"invalid second argument to 'wordlist' function";
-    // SAFETY: `argv[0..=2]` are NUL-terminated C strings from the dispatcher;
-    // `parse_numeric`/`fatal`/`make_lltoa`/`strlen` are the c2rust FFI helpers.
-    let start = unsafe {
-        parse_numeric_err(
-            ctx,
-            ::core::ffi::CStr::from_ptr(*argv.offset(0_i32 as isize)),
-            badfirst,
+    use ::core::ffi::CStr;
+
+    // SAFETY: the dispatcher passes an `argv` of at least `maximum_args`
+    // NUL-terminated C strings (`wordlist` has min = max = 3), so
+    // `argv[0..3]` are valid for the duration of this call.
+    let (first, second, list) = unsafe {
+        let args = ::core::slice::from_raw_parts(argv.cast_const(), 3);
+        (
+            CStr::from_ptr(args[0]),
+            CStr::from_ptr(args[1]),
+            CStr::from_ptr(args[2]),
         )
-    }?;
-    if start < 1 {
-        unsafe {
-            return Err(fatal_err(
+    };
+    // Parse `arg` as an integer of at least `min`, reporting the same
+    // `MSG: 'N'` fatal error C make emits when it is below the bound.
+    let bounded = |arg: &CStr, min: i64, msg: &CStr| {
+        // SAFETY: `arg` and `msg` are valid `CStr`s; `parse_numeric_err` only
+        // reads them.
+        let n = unsafe { parse_numeric_err(ctx, arg, msg) }?;
+        if n >= min {
+            return Ok(n);
+        }
+        let text = format!("{}: '{n}'", msg.to_string_lossy());
+        let text = ::std::ffi::CString::new(text).expect("no interior NUL in message");
+        // SAFETY: `text` is a NUL-terminated string that outlives the call
+        // and the `%s` format consumes exactly that one string argument.
+        Err(unsafe {
+            fatal_err(
                 ctx,
                 ctx.expanding_var_floc(),
-                (badfirst.to_bytes().len() as size_t).wrapping_add(strlen(
-                    make_lltoa(start, &raw mut buf as *mut ::core::ffi::c_char),
-                ) as size_t),
-                c"%s: '%s'".as_ptr(),
-                &[
-                    FmtArg::Str((badfirst.as_ptr()) as *const ::core::ffi::c_char),
-                    FmtArg::Str(
-                        (make_lltoa(start, &raw mut buf as *mut ::core::ffi::c_char))
-                            as *const ::core::ffi::c_char,
-                    ),
-                ],
-            ));
-        }
-    }
-    let stop = unsafe {
-        parse_numeric_err(
-            ctx,
-            ::core::ffi::CStr::from_ptr(*argv.offset(1_i32 as isize)),
-            badsecond,
-        )
-    }?;
-    if stop < 0 {
-        unsafe {
-            return Err(fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                (badsecond.to_bytes().len() as size_t).wrapping_add(strlen(
-                    make_lltoa(stop, &raw mut buf as *mut ::core::ffi::c_char),
-                ) as size_t),
-                c"%s: '%s'".as_ptr(),
-                &[
-                    FmtArg::Str((badsecond.as_ptr()) as *const ::core::ffi::c_char),
-                    FmtArg::Str(
-                        (make_lltoa(stop, &raw mut buf as *mut ::core::ffi::c_char))
-                            as *const ::core::ffi::c_char,
-                    ),
-                ],
-            ));
-        }
-    }
-    let bytes = unsafe { ::core::ffi::CStr::from_ptr(*argv.offset(2_i32 as isize)).to_bytes() };
+                text.as_bytes().len(),
+                c"%s".as_ptr(),
+                &[FmtArg::Str(text.as_ptr())],
+            )
+        })
+    };
+    let start = bounded(first, 1, c"invalid first argument to 'wordlist' function")?;
+    let stop = bounded(second, 0, c"invalid second argument to 'wordlist' function")?;
     // `start >= 1` and `stop >= 0` here. An index beyond `usize` (only
     // reachable on 32-bit) falls off the end; `word_span` returns `None` when
     // `stop < start`, matching the original `count > 0` guard.
-    let span = usize::try_from(start)
-        .ok()
-        .and_then(|start| word_span(bytes, start, usize::try_from(stop).unwrap_or(usize::MAX)));
+    let span = usize::try_from(start).ok().and_then(|start| {
+        word_span(
+            list.to_bytes(),
+            start,
+            usize::try_from(stop).unwrap_or(usize::MAX),
+        )
+    });
     if let Some(span) = span {
-        o = unsafe {
-            variable_buffer_output(
-                ctx,
-                o,
-                span.as_ptr() as *const ::core::ffi::c_char,
-                span.len() as size_t,
-            )
-        };
+        // SAFETY: `o` is the caller's variable-buffer output cursor and
+        // `span` is a valid byte slice of the given length.
+        o = unsafe { variable_buffer_output(ctx, o, span.as_ptr().cast(), span.len()) };
     }
     Ok(o)
 }
@@ -2632,12 +2611,13 @@ mod selection_tests {
     //! the oracle writes into the buffer.
     use {
         super::{
-            FmtArg, func_findstring, func_word, func_wordlist, make_lltoa, parse_numeric, size_t,
-            strlen, tokens, variable_buffer_output, word_span,
+            FmtArg, func_findstring, func_word, func_wordlist, parse_numeric, size_t, strlen,
+            tokens, variable_buffer_output, word_span,
         },
         crate::{
             entry::initialize_stopchar_map,
             expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
+            misc::make_lltoa,
             output::fatal,
         },
         libc::strstr,
