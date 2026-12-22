@@ -438,6 +438,10 @@ fn split_dir(name: &::core::ffi::CStr) -> Option<(Vec<u8>, &::core::ffi::CStr)> 
 
 /// Does file `name` (with optional directory part) exist?
 ///
+/// An `archive(member)` reference exists when the member has a date; any
+/// other name is looked up in the directory cache of its directory part
+/// (`.` when it has none).
+///
 /// # Safety
 ///
 /// `name` must be NUL-terminated; the directory tables must be
@@ -446,43 +450,17 @@ pub unsafe fn file_exists_p(
     ctx: &crate::execctx::ExecContext,
     name: *const c_char,
 ) -> Result<i32, crate::build_result::BuildError> {
-    // `and_then` rather than `?`: the classification's verdict feeds straight
-    // into the arm choice, so the seam costs this frame no decision point.
-    crate::ar::ar_name_err(ctx, ::core::ffi::CStr::from_ptr(name)).and_then(|is_ar| {
-        if is_ar {
-            ar_member_exists_p(ctx, name)
-        } else {
-            dir_lookup_exists_p(ctx, name)
-        }
-    })
-}
-
-/// Does the plain (non-archive) path `name` exist, per the directory cache?
-/// Split out of [`file_exists_p`] so its two arms stay one decision each.
-///
-/// # Safety
-/// As [`file_exists_p`].
-unsafe fn dir_lookup_exists_p(
-    ctx: &crate::execctx::ExecContext,
-    name: *const c_char,
-) -> Result<i32, crate::build_result::BuildError> {
-    match split_dir(::core::ffi::CStr::from_ptr(name)) {
-        None => dir_file_exists_p(ctx, c".".as_ptr(), name),
-        Some((dirname, base)) => dir_file_exists_p(ctx, dirname.as_ptr().cast(), base.as_ptr()),
+    let name = ::core::ffi::CStr::from_ptr(name);
+    if crate::ar::ar_name_err(ctx, name)? {
+        return crate::ar::ar_member_date(ctx, name.as_ptr()).map(|date| i32::from(date != -1));
     }
-}
-
-/// Does the `archive(member)` reference `name` name an existing member?
-/// Split out of [`file_exists_p`] so the archive arm's `Result` seam does not
-/// add a decision point to the directory-lookup path.
-///
-/// # Safety
-/// As [`file_exists_p`].
-unsafe fn ar_member_exists_p(
-    ctx: &crate::execctx::ExecContext,
-    name: *const c_char,
-) -> Result<i32, crate::build_result::BuildError> {
-    crate::ar::ar_member_date(ctx, name).map(|d| (d != -1) as i32)
+    // `split` owns the dirname buffer, so it must outlive the pointers below.
+    let split = split_dir(name);
+    let (dirname, base) = match &split {
+        None => (c".".as_ptr(), name.as_ptr()),
+        Some((dirname, base)) => (dirname.as_ptr().cast(), base.as_ptr()),
+    };
+    dir_file_exists_p(ctx, dirname, base)
 }
 
 /// Record that `filename` is an impossible target: make tried to build it
@@ -984,6 +962,80 @@ mod split_dir_unsafe_oracle {
         check(c"dir/");
         check(c"/");
         check(c"a/b/");
+    }
+}
+
+#[cfg(test)]
+mod file_exists_p_unsafe_oracle {
+    //! `file_exists_p` used to dispatch through two helper `unsafe fn`s
+    //! (`dir_lookup_exists_p` / `ar_member_exists_p`); they were folded into
+    //! the one function. The verbatim pre-fold trio is kept here as a
+    //! differential oracle (AGENTS rule 3).
+    use {
+        super::{dir_file_exists_p, file_exists_p, split_dir},
+        crate::execctx::ExecContext,
+        ::core::ffi::{CStr, c_char},
+    };
+
+    unsafe fn file_exists_p_unsafe_oracle(
+        ctx: &ExecContext,
+        name: *const c_char,
+    ) -> Result<i32, crate::build_result::BuildError> {
+        crate::ar::ar_name_err(ctx, ::core::ffi::CStr::from_ptr(name)).and_then(|is_ar| {
+            if is_ar {
+                ar_member_exists_p(ctx, name)
+            } else {
+                dir_lookup_exists_p(ctx, name)
+            }
+        })
+    }
+
+    unsafe fn dir_lookup_exists_p(
+        ctx: &ExecContext,
+        name: *const c_char,
+    ) -> Result<i32, crate::build_result::BuildError> {
+        match split_dir(::core::ffi::CStr::from_ptr(name)) {
+            None => dir_file_exists_p(ctx, c".".as_ptr(), name),
+            Some((dirname, base)) => dir_file_exists_p(ctx, dirname.as_ptr().cast(), base.as_ptr()),
+        }
+    }
+
+    unsafe fn ar_member_exists_p(
+        ctx: &ExecContext,
+        name: *const c_char,
+    ) -> Result<i32, crate::build_result::BuildError> {
+        crate::ar::ar_member_date(ctx, name).map(|d| (d != -1) as i32)
+    }
+
+    /// Run `name` through the new and the preserved implementation, each on a
+    /// fresh context so neither sees the other's directory cache.
+    fn check(name: &CStr) -> i32 {
+        let (new_ctx, oracle_ctx) = (ExecContext::default(), ExecContext::default());
+        // SAFETY: `name` is a valid NUL-terminated C string.
+        let new = unsafe { file_exists_p(&new_ctx, name.as_ptr()) }.expect("file_exists_p");
+        // SAFETY: as above.
+        let oracle =
+            unsafe { file_exists_p_unsafe_oracle(&oracle_ctx, name.as_ptr()) }.expect("oracle");
+        assert_eq!(new, oracle, "file_exists_p disagreed on {name:?}");
+        new
+    }
+
+    #[test]
+    fn differential() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let existing = std::ffi::CString::new(format!("{manifest}/Cargo.toml")).unwrap();
+        let missing = std::ffi::CString::new(format!("{manifest}/no-such-file.xyz")).unwrap();
+        let in_dir = std::ffi::CString::new(format!("{manifest}/src/dir.rs")).unwrap();
+        assert_eq!(check(&existing), 1);
+        assert_eq!(check(&missing), 0);
+        assert_eq!(check(&in_dir), 1);
+        // Root-directory split (`/` dirname) and the no-slash `.` lookup.
+        check(c"/etc");
+        check(c"/no-such-entry-in-root.xyz");
+        assert_eq!(check(c"no-such-file-in-cwd.xyz"), 0);
+        check(c"Cargo.toml");
+        // Archive-member syntax whose archive is missing: member has no date.
+        assert_eq!(check(c"no-such-archive.a(member.o)"), 0);
     }
 }
 
