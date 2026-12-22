@@ -16,7 +16,7 @@ use {
         file::{NameSeq, UpdateStatus, VariableSet, VariableSetList, file, us_success},
         floc::Floc,
         load::unload_all,
-        misc::{get_tmpdir, get_tmpfile, make_toui, spin, xmalloc, xstrdup},
+        misc::{get_tmpdir, get_tmpfile, make_toui, spin, xstrdup},
         read::construct_include_path,
         strcache::{strcache_add, strcache_init, strcache_print_stats},
         variable::print_variable_data_base,
@@ -3617,85 +3617,79 @@ pub unsafe fn main_0(
     die_cleanup(&ctx, makefile_status);
     crate::build_result::result_from_status(makefile_status)
 }
+/// Handles one non-switch command-line token: a `VAR=value` assignment
+/// (recorded once in `ctx.command_variables`), a `.WAIT` marker, or a goal
+/// target (entered as a command-line goal and appended to `MAKECMDGOALS`).
+///
+/// Returns `true` iff `arg` is `.WAIT`, i.e. the next goal must wait for the
+/// ones before it. A lone `-` is ignored.
+///
+/// # Safety
+///
+/// `ctx`'s global variable set must be initialized, and every node reachable
+/// from `ctx.command_variables` must be a live `CommandVariable`.
 unsafe fn handle_non_switch_argument(
     ctx: &crate::execctx::ExecContext,
     options: &Options,
-    arg: *const ::core::ffi::c_char,
+    arg: &::std::ffi::CStr,
     origin: variable_origin,
-) -> Result<::core::ffi::c_uint, crate::build_result::BuildError> {
-    let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
-    if *arg.offset(0_i32 as isize) as i32 == '-' as i32 && *arg.offset(1_i32 as isize) as i32 == 0 {
-        return Ok(0);
+) -> Result<bool, crate::build_result::BuildError> {
+    let arg_bytes = arg.to_bytes();
+    if arg_bytes == b"-" {
+        return Ok(false);
     }
-    let v = try_variable_definition(ctx, ::core::ptr::null::<Floc>(), arg, origin, s_global)?;
+    let v = try_variable_definition(
+        ctx,
+        ::core::ptr::null::<Floc>(),
+        arg.as_ptr(),
+        origin,
+        s_global,
+    )?;
     if !v.is_null() {
-        let mut cv: *mut CommandVariable;
-        cv = ctx.command_variables.0.get();
-        while !cv.is_null() {
-            if (*cv).variable == v {
+        let head = ctx.command_variables.0.get();
+        let mut cv = head;
+        let mut already_recorded = false;
+        while let Some(node) = cv.as_ref() {
+            if node.variable == v {
+                already_recorded = true;
                 break;
             }
-            cv = (*cv).next;
+            cv = node.next;
         }
-        if cv.is_null() {
-            cv = xmalloc(::core::mem::size_of::<CommandVariable>()
-                as size_t) as *mut CommandVariable;
-            (*cv).variable = v;
-            (*cv).next = ctx.command_variables.0.get();
-            ctx.command_variables.0.set(cv);
+        if !already_recorded {
+            // Command variables live for the rest of the run and are never
+            // freed (as with the C `xmalloc`), so leaking the box is intended.
+            let node = Box::new(CommandVariable {
+                next: head,
+                variable: v,
+            });
+            ctx.command_variables.0.set(Box::into_raw(node));
         }
-    } else if *arg.offset(0_i32 as isize) as i32 != 0
-        && origin as ::core::ffi::c_uint == o_command as i32 as ::core::ffi::c_uint
-    {
-        if strcmp(arg, b".WAIT\0" as *const u8 as *const ::core::ffi::c_char) == 0 {
-            return Ok(1);
+    } else if !arg_bytes.is_empty() && origin == o_command {
+        if arg_bytes == b".WAIT" {
+            return Ok(true);
         }
-        let fname_bytes = expand_command_line_file(ctx, ::std::ffi::CStr::from_ptr(arg))?
-            .to_bytes()
-            .to_vec();
-        let f = enter_file(ctx, &fname_bytes);
+        let fname = expand_command_line_file(ctx, arg)?.to_bytes();
+        let f = enter_file(ctx, fname);
         if let Some(node) = ctx.filenodes.get(f) {
             node.lock().expect("file node poisoned").cmd_target = true;
         }
         options.goals.borrow_mut().push(goaldep_for_file(f));
-        // NUL-terminated target name for the MAKECMDGOALS accumulation below.
-        let mut fname_c = fname_bytes.clone();
-        fname_c.push(0);
-        let fname_ptr = fname_c.as_ptr() as *const ::core::ffi::c_char;
-        let gv: *mut variable;
-        let value: *const ::core::ffi::c_char;
-        gv = lookup_named(ctx, b"MAKECMDGOALS\0")?;
-        if gv.is_null() {
-            value = fname_ptr;
-        } else {
-            let oldlen: size_t;
-            let newlen: size_t;
-            let vp: *mut ::core::ffi::c_char;
-            oldlen = strlen((*gv).value) as size_t;
-            newlen = strlen(fname_ptr) as size_t;
-            alloca_allocations.push(::std::vec::from_elem(
-                0,
-                oldlen.wrapping_add(1).wrapping_add(newlen).wrapping_add(1) as usize,
-            ));
-            vp = alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
-            memcpy(
-                vp as *mut ::core::ffi::c_void,
-                (*gv).value as *const ::core::ffi::c_void,
-                oldlen as size_t,
-            );
-            *vp.offset(oldlen as isize) = ' ' as i32 as ::core::ffi::c_char;
-            memcpy(
-                vp.offset(
-                    oldlen.wrapping_add(1) as isize,
-                ) as *mut ::core::ffi::c_char as *mut ::core::ffi::c_void,
-                fname_ptr as *const ::core::ffi::c_void,
-                (newlen as size_t).wrapping_add(1),
-            );
-            value = vp;
-        }
-        crate::variable::define_named(ctx, b"MAKECMDGOALS\0", value, o_default, 0)?;
+        // New MAKECMDGOALS value: the old value (if any), a space, then this
+        // target, NUL-terminated for `define_named` (which copies it).
+        let mut value: Vec<u8> = match lookup_named(ctx, b"MAKECMDGOALS\0")?.as_ref() {
+            Some(gv) => {
+                let mut old = ::std::ffi::CStr::from_ptr(gv.value).to_bytes().to_vec();
+                old.push(b' ');
+                old
+            }
+            None => Vec::new(),
+        };
+        value.extend_from_slice(fname);
+        value.push(0);
+        crate::variable::define_named(ctx, b"MAKECMDGOALS\0", value.as_ptr().cast(), o_default, 0)?;
     }
-    Ok(0)
+    Ok(false)
 }
 /// # Safety
 ///
@@ -4341,15 +4335,15 @@ fn decode_switches(
         use std::os::unix::ffi::OsStrExt;
         #[cfg(target_os = "wasi")]
         use std::os::wasi::ffi::OsStrExt;
-        let mut found_wait: ::core::ffi::c_uint = 0;
+        let mut found_wait = false;
         for tok in rest {
             let ctok = ::std::ffi::CString::new(tok.as_bytes()).unwrap_or_default();
             let prior_found_wait = found_wait;
-            // SAFETY: `handle_non_switch_argument` requires a valid
-            // NUL-terminated C string; `ctok` is a live `CString`.
-            found_wait =
-                unsafe { handle_non_switch_argument(ctx, options, ctok.as_ptr(), origin)? };
-            if prior_found_wait != 0 {
+            // SAFETY: `ctx`'s global variable set is initialized before
+            // switches are decoded, and `ctx.command_variables` only ever
+            // holds nodes pushed by `handle_non_switch_argument` itself.
+            found_wait = unsafe { handle_non_switch_argument(ctx, options, &ctok, origin)? };
+            if prior_found_wait {
                 if let Some(last) = options.goals.borrow_mut().last_mut() {
                     last.dep.wait_here = true;
                 }
@@ -7811,5 +7805,192 @@ mod bsd_signal_tests {
             let err = bsd_signal(sig, HANDLER_A).expect_err("sigaction must refuse");
             assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "signal {sig}");
         }
+    }
+}
+
+#[cfg(test)]
+mod handle_non_switch_argument_oracle_tests {
+    use super::*;
+    use crate::misc::xmalloc;
+    use std::ffi::{CStr, CString};
+
+    /// The original c2rust `handle_non_switch_argument`, preserved verbatim
+    /// (bar the name) as a differential oracle for the safe rewrite.
+    unsafe fn handle_non_switch_argument_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        options: &Options,
+        arg: *const ::core::ffi::c_char,
+        origin: variable_origin,
+    ) -> Result<::core::ffi::c_uint, crate::build_result::BuildError> {
+        let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
+        if *arg.offset(0_i32 as isize) as i32 == '-' as i32
+            && *arg.offset(1_i32 as isize) as i32 == 0
+        {
+            return Ok(0);
+        }
+        let v = try_variable_definition(ctx, ::core::ptr::null::<Floc>(), arg, origin, s_global)?;
+        if !v.is_null() {
+            let mut cv: *mut CommandVariable;
+            cv = ctx.command_variables.0.get();
+            while !cv.is_null() {
+                if (*cv).variable == v {
+                    break;
+                }
+                cv = (*cv).next;
+            }
+            if cv.is_null() {
+                cv = xmalloc(::core::mem::size_of::<CommandVariable>()
+                    as size_t) as *mut CommandVariable;
+                (*cv).variable = v;
+                (*cv).next = ctx.command_variables.0.get();
+                ctx.command_variables.0.set(cv);
+            }
+        } else if *arg.offset(0_i32 as isize) as i32 != 0
+            && origin as ::core::ffi::c_uint == o_command as i32 as ::core::ffi::c_uint
+        {
+            if strcmp(arg, b".WAIT\0" as *const u8 as *const ::core::ffi::c_char) == 0 {
+                return Ok(1);
+            }
+            let fname_bytes = expand_command_line_file(ctx, ::std::ffi::CStr::from_ptr(arg))?
+                .to_bytes()
+                .to_vec();
+            let f = enter_file(ctx, &fname_bytes);
+            if let Some(node) = ctx.filenodes.get(f) {
+                node.lock().expect("file node poisoned").cmd_target = true;
+            }
+            options.goals.borrow_mut().push(goaldep_for_file(f));
+            let mut fname_c = fname_bytes.clone();
+            fname_c.push(0);
+            let fname_ptr = fname_c.as_ptr() as *const ::core::ffi::c_char;
+            let gv: *mut variable;
+            let value: *const ::core::ffi::c_char;
+            gv = lookup_named(ctx, b"MAKECMDGOALS\0")?;
+            if gv.is_null() {
+                value = fname_ptr;
+            } else {
+                let oldlen: size_t;
+                let newlen: size_t;
+                let vp: *mut ::core::ffi::c_char;
+                oldlen = strlen((*gv).value) as size_t;
+                newlen = strlen(fname_ptr) as size_t;
+                alloca_allocations.push(::std::vec::from_elem(
+                    0,
+                    oldlen.wrapping_add(1).wrapping_add(newlen).wrapping_add(1) as usize,
+                ));
+                vp =
+                    alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
+                memcpy(
+                    vp as *mut ::core::ffi::c_void,
+                    (*gv).value as *const ::core::ffi::c_void,
+                    oldlen as size_t,
+                );
+                *vp.offset(oldlen as isize) = ' ' as i32 as ::core::ffi::c_char;
+                memcpy(
+                    vp.offset(
+                        oldlen.wrapping_add(1) as isize,
+                    ) as *mut ::core::ffi::c_char as *mut ::core::ffi::c_void,
+                    fname_ptr as *const ::core::ffi::c_void,
+                    (newlen as size_t).wrapping_add(1),
+                );
+                value = vp;
+            }
+            crate::variable::define_named(ctx, b"MAKECMDGOALS\0", value, o_default, 0)?;
+        }
+        Ok(0)
+    }
+
+    /// Everything `handle_non_switch_argument` affects, gathered for
+    /// comparison after feeding it a sequence of tokens.
+    #[derive(Debug, PartialEq)]
+    struct Outcome {
+        waits: Vec<bool>,
+        makecmdgoals: Option<Vec<u8>>,
+        command_variables: Vec<(Vec<u8>, Vec<u8>)>,
+        goal_count: usize,
+    }
+
+    fn run(
+        tokens: &[&str],
+        origin: variable_origin,
+        handle: impl Fn(
+            &crate::execctx::ExecContext,
+            &Options,
+            &CStr,
+            variable_origin,
+        ) -> Result<bool, crate::build_result::BuildError>,
+    ) -> Outcome {
+        initialize_stopchar_map();
+        let _ctx = install_default_exec_context_for_test();
+        let ctx = crate::execctx::ExecContext::default();
+        unsafe { crate::variable::init_hash_global_variable_set(&ctx) };
+        let options = Options::new();
+        let waits = tokens
+            .iter()
+            .map(|t| handle(&ctx, &options, &CString::new(*t).unwrap(), origin).unwrap())
+            .collect();
+        let goal_count = options.goals.borrow().len();
+        unsafe {
+            let gv = lookup_named(&ctx, b"MAKECMDGOALS\0").unwrap();
+            let makecmdgoals = gv
+                .as_ref()
+                .map(|gv| CStr::from_ptr(gv.value).to_bytes().to_vec());
+            let mut command_variables = Vec::new();
+            let mut cv = ctx.command_variables.0.get();
+            while let Some(node) = cv.as_ref() {
+                let v = &*node.variable;
+                command_variables.push((
+                    CStr::from_ptr(v.name).to_bytes().to_vec(),
+                    CStr::from_ptr(v.value).to_bytes().to_vec(),
+                ));
+                cv = node.next;
+            }
+            Outcome {
+                waits,
+                makecmdgoals,
+                command_variables,
+                goal_count,
+            }
+        }
+    }
+
+    fn check(tokens: &[&str], origin: variable_origin) -> Outcome {
+        let new = run(tokens, origin, |ctx, options, arg, origin| unsafe {
+            handle_non_switch_argument(ctx, options, arg, origin)
+        });
+        let oracle = run(tokens, origin, |ctx, options, arg, origin| unsafe {
+            handle_non_switch_argument_unsafe_oracle(ctx, options, arg.as_ptr(), origin)
+                .map(|w| w != 0)
+        });
+        assert_eq!(new, oracle, "tokens {tokens:?}");
+        new
+    }
+
+    #[test]
+    fn command_line_goals_and_variables_match_oracle() {
+        let outcome = check(
+            &[
+                "-", "FOO=1", "all", "BAR:=2", ".WAIT", "install", "FOO=3", "", "sub/x",
+            ],
+            o_command,
+        );
+        assert_eq!(
+            outcome.makecmdgoals.as_deref(),
+            Some(&b"all install sub/x"[..])
+        );
+        assert_eq!(outcome.goal_count, 3);
+        assert_eq!(outcome.waits.iter().filter(|w| **w).count(), 1);
+        assert_eq!(outcome.command_variables.len(), 2);
+    }
+
+    #[test]
+    fn single_goal_matches_oracle() {
+        check(&["all"], o_command);
+        check(&[".WAIT"], o_command);
+        check(&["-"], o_command);
+    }
+
+    #[test]
+    fn non_command_origin_ignores_goals_like_oracle() {
+        check(&["all", "X=y", ".WAIT", "X=z"], o_env);
     }
 }
