@@ -435,13 +435,15 @@ pub unsafe fn allocated_expand_variable(
     name: *const ::core::ffi::c_char,
     length: size_t,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut olen: size_t = 0;
-    install_variable_buffer(ctx, &raw mut obuf, &raw mut olen);
+    // Park the caller's buffer and expand into a fresh one; the parked pair is
+    // handed straight back to `swap_variable_buffer` below.
+    let (outer, outer_len) = ctx.variable_buffer.take_raw();
+    let start = initialize_variable_output(ctx);
     // Held rather than `?`-ed on the spot so the swap runs on the error path
     // too; `claim_expansion` releases the orphaned partial expansion (#561).
-    let expanded = expand_variable_output(ctx, ctx.variable_buffer.ptr(), name, length);
-    claim_expansion(expanded.map(|_| ()), swap_variable_buffer(ctx, obuf, olen))
+    let expanded = expand_variable_output(ctx, start, name, length).map(drop);
+    let outer = outer.map_or(::core::ptr::null_mut(), ::core::ptr::NonNull::as_ptr);
+    claim_expansion(expanded, swap_variable_buffer(ctx, outer, outer_len))
 }
 /// # Safety
 ///
@@ -1485,5 +1487,125 @@ mod expander_cleanup_path_tests {
             expand_string_for_file(&ctx, b"plain\0", f).expect("well-formed"),
             b"plain\0".to_vec()
         );
+    }
+}
+
+#[cfg(test)]
+mod allocated_expand_variable_oracle {
+    //! The pre-cleanup `allocated_expand_variable`, kept verbatim as a
+    //! differential oracle for the version that parks the caller's buffer
+    //! through `take_raw` instead of `install_variable_buffer`'s out-params.
+
+    use {
+        super::{
+            VARIABLE_BUFFER_TEST_LOCK, allocated_expand_variable, claim_expansion,
+            expand_variable_output, install_variable_buffer, swap_variable_buffer,
+        },
+        crate::{
+            build_result::BuildError,
+            ffi_types::size_t,
+            variable::{define_variable_in_set, o_file},
+        },
+        std::ffi::{CStr, CString},
+    };
+
+    unsafe fn allocated_expand_variable_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: *const ::core::ffi::c_char,
+        length: size_t,
+    ) -> Result<*mut ::core::ffi::c_char, BuildError> {
+        let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
+        let mut olen: size_t = 0;
+        install_variable_buffer(ctx, &raw mut obuf, &raw mut olen);
+        let expanded = expand_variable_output(ctx, ctx.variable_buffer.ptr(), name, length);
+        claim_expansion(expanded.map(|_| ()), swap_variable_buffer(ctx, obuf, olen))
+    }
+
+    type Expander = unsafe fn(
+        &crate::execctx::ExecContext,
+        *const ::core::ffi::c_char,
+        size_t,
+    ) -> Result<*mut ::core::ffi::c_char, BuildError>;
+
+    /// Define `defs` in a fresh context, run `expander` on `lookup` (with or
+    /// without an outer expansion already in the buffer), and report the
+    /// expansion (`None` on error) plus the outer buffer's contents afterwards.
+    fn run(
+        expander: Expander,
+        defs: &[(&str, &str, bool)],
+        lookup: &str,
+        with_outer: bool,
+    ) -> (Option<Vec<u8>>, Vec<u8>) {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context, single-threaded under the buffer lock; every
+        // string handed across is a NUL-terminated `CString`, and the
+        // returned expansion is a `free`-compatible allocation owned here.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            for &(n, v, recursive) in defs {
+                let cn = CString::new(n).unwrap();
+                let cv = CString::new(v).unwrap();
+                define_variable_in_set(
+                    &ctx,
+                    cn.as_ptr(),
+                    n.len(),
+                    cv.as_ptr(),
+                    o_file,
+                    i32::from(recursive),
+                    ctx.variable_globals.global_variable_set.as_ptr(),
+                    ::core::ptr::null::<crate::floc::Floc>(),
+                ).expect("well-formed name");
+            }
+            if with_outer {
+                let base = super::initialize_variable_output(&ctx);
+                super::variable_buffer_output(&ctx, base, c"outer".as_ptr(), 6);
+            }
+            let cl = CString::new(lookup).unwrap();
+            let out = expander(&ctx, cl.as_ptr(), lookup.len()).ok().map(|p| {
+                let bytes = CStr::from_ptr(p).to_bytes().to_vec();
+                libc::free(p.cast());
+                bytes
+            });
+            let outer = if ctx.variable_buffer.length() == 0 {
+                Vec::new()
+            } else {
+                CStr::from_ptr(ctx.variable_buffer.ptr())
+                    .to_bytes()
+                    .to_vec()
+            };
+            (out, outer)
+        }
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let defs: &[(&str, &str, bool)] = &[
+            ("SIMPLE", "plain value", false),
+            ("REC", "x $(SIMPLE) y", true),
+            ("EMPTY", "", false),
+            ("SELF", "$(SELF)", true),
+        ];
+        for lookup in ["SIMPLE", "REC", "EMPTY", "UNDEFINED", "SELF"] {
+            for with_outer in [false, true] {
+                let new = run(allocated_expand_variable, defs, lookup, with_outer);
+                let old = run(
+                    allocated_expand_variable_unsafe_oracle,
+                    defs,
+                    lookup,
+                    with_outer,
+                );
+                assert_eq!(new, old, "lookup = {lookup}, with_outer = {with_outer}");
+            }
+        }
+        assert_eq!(
+            run(allocated_expand_variable, defs, "REC", true),
+            (Some(b"x plain value y".to_vec()), b"outer".to_vec())
+        );
+        assert_eq!(run(allocated_expand_variable, defs, "SELF", false).0, None);
     }
 }
