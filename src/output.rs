@@ -948,8 +948,7 @@ fn write_oom_message_from_ctx(ctx: &crate::execctx::ExecContext) {
     write_oom_message(&mut *out, &msg::program_name(ctx));
 }
 fn write_oom_message(out: &mut impl std::io::Write, prog: &str) {
-    #[allow(clippy::write_with_newline)]
-    let _ = write!(out, "{prog}: *** virtual memory exhausted\n");
+    let _ = writeln!(out, "{prog}: *** virtual memory exhausted");
     let _ = out.flush();
 }
 
