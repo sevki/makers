@@ -297,7 +297,7 @@ pub unsafe fn recursively_expand_for_file(
     // now runs after that context is installed, and its own reference check
     // can be rejected.
     let value = append_override_parent(ctx, v, nl).and_then(|parent| {
-        if let Some(pref) = parent.as_ref() {
+        if let Some(pref) = parent {
             if (*v).origin() == o_override {
                 allocated_variable_append(ctx, v)
             } else {
@@ -322,30 +322,34 @@ pub unsafe fn recursively_expand_for_file(
     value
 }
 /// Find the `override` definition of `v` that a pending `+=` should append to,
-/// walking the current variable set list outward. Returns null when `v` is not
-/// an append or no override is in scope.
+/// walking the current variable set list outward. Returns `None` when `v` is
+/// not an append or no override is in scope.
 ///
 /// # Safety
 ///
-/// `v` must point to a live `variable` whose name is `nl` bytes long.
+/// `v` must point to a live `variable` whose name is `nl` bytes long, and the
+/// variable set list reachable from `ctx` must be well formed; the returned
+/// variable stays owned by its set for as long as `ctx` is borrowed.
 unsafe fn append_override_parent(
     ctx: &crate::execctx::ExecContext,
     v: *mut variable,
     nl: size_t,
-) -> Result<*mut variable, crate::build_result::BuildError> {
-    let mut parent = ::core::ptr::null_mut::<variable>();
-    if (*v).append() == 0 {
-        return Ok(parent);
+) -> Result<Option<&variable>, crate::build_result::BuildError> {
+    let var = &*v;
+    if var.append() == 0 {
+        return Ok(None);
     }
     let mut sl = ctx.variable_globals.current_variable_set_list.get();
-    while !sl.is_null() && parent.is_null() {
-        let vp: *mut variable = lookup_variable_in_set(ctx, (*v).name, nl, (*sl).set)?;
-        if !vp.is_null() && vp != v && (*vp).origin() as i32 == o_override as i32 {
-            parent = vp;
+    while let Some(list) = sl.as_ref() {
+        let found = lookup_variable_in_set(ctx, var.name, nl, list.set)?.as_ref();
+        if let Some(parent) =
+            found.filter(|p| !::core::ptr::eq(*p, var) && p.origin() == o_override)
+        {
+            return Ok(Some(parent));
         }
-        sl = (*sl).next;
+        sl = list.next;
     }
-    Ok(parent)
+    Ok(None)
 }
 /// Resolve `name` the way variable output needs it: the variable if one is
 /// defined, null otherwise, having first announced an undefined reference
@@ -2134,6 +2138,112 @@ mod lookup_for_output_oracle {
             }
             assert!(!lookup_for_output(&ctx, b"DEFINED").unwrap().is_null());
             assert!(lookup_for_output(&ctx, b"UNDEFINED").unwrap().is_null());
+        }
+    }
+}
+
+#[cfg(test)]
+mod append_override_parent_oracle {
+    //! The pre-cleanup `append_override_parent`, kept verbatim as a
+    //! differential oracle for the `Option<&variable>`-returning version.
+
+    use {
+        super::append_override_parent,
+        crate::{
+            build_result::BuildError,
+            ffi_types::size_t,
+            variable::{
+                define_variable_in_set, lookup_variable_in_set, o_file, o_override,
+                push_new_variable_scope, variable,
+            },
+        },
+        std::ffi::CString,
+    };
+
+    unsafe fn append_override_parent_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        v: *mut variable,
+        nl: size_t,
+    ) -> Result<*mut variable, BuildError> {
+        let mut parent = ::core::ptr::null_mut::<variable>();
+        if (*v).append() == 0 {
+            return Ok(parent);
+        }
+        let mut sl = ctx.variable_globals.current_variable_set_list.get();
+        while !sl.is_null() && parent.is_null() {
+            let vp: *mut variable = lookup_variable_in_set(ctx, (*v).name, nl, (*sl).set)?;
+            if !vp.is_null() && vp != v && (*vp).origin() as i32 == o_override as i32 {
+                parent = vp;
+            }
+            sl = (*sl).next;
+        }
+        Ok(parent)
+    }
+
+    /// Define `outer` (origin, if any) as `NAME` in the global set, push a
+    /// scope, define `NAME` there with the `append` flag set to `append`, and
+    /// report what the new and the oracle search each found (as addresses).
+    fn run(outer: Option<u32>, append: bool) -> (Option<*const variable>, *const variable) {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let name = CString::new("NAME").unwrap();
+        let value = CString::new("v").unwrap();
+        // SAFETY: fresh context on this thread; every string handed across is
+        // a NUL-terminated `CString` that outlives the calls, and each set
+        // pointer comes from the context's own live set list.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            if let Some(origin) = outer {
+                define_variable_in_set(
+                    &ctx,
+                    name.as_ptr(),
+                    4,
+                    value.as_ptr(),
+                    origin,
+                    0,
+                    ctx.variable_globals.global_variable_set.as_ptr(),
+                    ::core::ptr::null::<crate::floc::Floc>(),
+                ).expect("well-formed name");
+            }
+            push_new_variable_scope(&ctx);
+            let inner_set = (*ctx.variable_globals.current_variable_set_list.get()).set;
+            let v = define_variable_in_set(
+                &ctx,
+                name.as_ptr(),
+                4,
+                value.as_ptr(),
+                o_file,
+                0,
+                inner_set,
+                ::core::ptr::null::<crate::floc::Floc>(),
+            ).expect("well-formed name");
+            (*v).set_append(u32::from(append));
+            let new = append_override_parent(&ctx, v, 4)
+                .expect("no rejection")
+                .map(::core::ptr::from_ref);
+            let old = append_override_parent_unsafe_oracle(&ctx, v, 4).expect("no rejection");
+            (new, old.cast_const())
+        }
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        for outer in [None, Some(o_file), Some(o_override)] {
+            for append in [false, true] {
+                let (new, old) = run(outer, append);
+                assert_eq!(
+                    new.unwrap_or(::core::ptr::null()),
+                    old,
+                    "outer = {outer:?}, append = {append}"
+                );
+                let expect_found = append && outer == Some(o_override);
+                assert_eq!(
+                    new.is_some(),
+                    expect_found,
+                    "outer = {outer:?}, append = {append}"
+                );
+            }
         }
     }
 }
