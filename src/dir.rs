@@ -451,16 +451,31 @@ pub unsafe fn file_exists_p(
     name: *const c_char,
 ) -> Result<i32, crate::build_result::BuildError> {
     let name = ::core::ffi::CStr::from_ptr(name);
-    if crate::ar::ar_name_err(ctx, name)? {
-        return crate::ar::ar_member_date(ctx, name.as_ptr()).map(|date| i32::from(date != -1));
-    }
+    // `and_then` rather than `?`: the classification's verdict feeds straight
+    // into the arm choice, so the seam costs this frame no decision point.
+    crate::ar::ar_name_err(ctx, name).and_then(|is_ar| {
+        if is_ar {
+            crate::ar::ar_member_date(ctx, name.as_ptr()).map(|date| i32::from(date != -1))
+        } else {
+            dir_lookup_exists_p(ctx, name)
+        }
+    })
+}
+
+/// Does the plain (non-archive) path `name` exist, per the directory cache?
+/// Split out of [`file_exists_p`] so its two arms stay one decision each.
+///
+/// # Safety
+/// As [`file_exists_p`]; `name` must be NUL-terminated.
+unsafe fn dir_lookup_exists_p(
+    ctx: &crate::execctx::ExecContext,
+    name: &::core::ffi::CStr,
+) -> Result<i32, crate::build_result::BuildError> {
     // `split` owns the dirname buffer, so it must outlive the pointers below.
-    let split = split_dir(name);
-    let (dirname, base) = match &split {
-        None => (c".".as_ptr(), name.as_ptr()),
-        Some((dirname, base)) => (dirname.as_ptr().cast(), base.as_ptr()),
-    };
-    dir_file_exists_p(ctx, dirname, base)
+    match split_dir(name) {
+        None => dir_file_exists_p(ctx, c".".as_ptr(), name.as_ptr()),
+        Some((dirname, base)) => dir_file_exists_p(ctx, dirname.as_ptr().cast(), base.as_ptr()),
+    }
 }
 
 /// Record that `filename` is an impossible target: make tried to build it
@@ -1194,6 +1209,7 @@ mod read_dirstream_tests {
                 let new = read_dirstream(stream);
                 assert!(!new.is_null());
                 let old = read_dirstream_unsafe_oracle(&mut buf, &mut bufsz, want_name, kind);
+                assert!(!old.is_null());
 
                 assert_eq!((*new).d_ino, (*old).d_ino);
                 assert_eq!((*new).d_type, (*old).d_type);
