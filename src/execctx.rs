@@ -644,7 +644,7 @@ pub struct ExecContext<Out: ::std::io::Write = StdoutSink, Err: ::std::io::Write
 
     /// `build_target_list`'s memoized target-list length, the former
     /// `file.rs` function-local `static mut last_targ_count`.
-    pub last_targ_count: ::core::cell::Cell<::core::ffi::c_ulong>,
+    pub last_targ_count: ::core::cell::Cell<usize>,
 
     /// One-shot `.WAIT`-as-a-prerequisite warning flags, the former
     /// `read.rs` function-local `static WPRE`/`static WCMD` atomics inside
