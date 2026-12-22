@@ -363,7 +363,16 @@ pub unsafe fn setup_tmpfile(ctx: &ExecContext, out: *mut output) {
         return;
     }
     ctx.output_in_setup.0.store(true, Ordering::Relaxed);
-    let io_state: ::core::ffi::c_uint = check_io_state(ctx);
+    let io_state = check_io_state(ctx);
+    // A fresh close-on-exec temp fd, or `None` when it could not be opened
+    // (`open_anon_tmpfd` has already reported why).
+    let open_tmpfd = || {
+        let fd = output_tmpfd(ctx);
+        (fd >= 0).then(|| {
+            fd_noinherit(fd);
+            fd
+        })
+    };
     // The block falls through to the error handler below on any failure;
     // reaching its end is the success path (the C code used `goto`).
     'setup: {
@@ -375,35 +384,36 @@ pub unsafe fn setup_tmpfile(ctx: &ExecContext, out: *mut output) {
             );
             break 'setup;
         }
-        if io_state & IO_STDOUT_OK != 0 {
-            let fd: i32 = output_tmpfd(ctx);
-            if fd < 0 {
+        // `out.out` as it stands once stdout is set up; `out` is written
+        // field by field (not borrowed) because diagnostics printed while
+        // opening a temp file re-enter `_outputs` through `output_context`.
+        let out_fd = if io_state & IO_STDOUT_OK != 0 {
+            let Some(fd) = open_tmpfd() else {
                 break 'setup;
-            }
-            fd_noinherit(fd);
+            };
             (*out).out = fd;
-        }
+            fd
+        } else {
+            (*out).out
+        };
         if io_state & IO_STDERR_OK != 0 {
-            if (*out).out != OUTPUT_NONE && io_state & IO_COMBINED_OUTERR != 0 {
-                (*out).err = (*out).out;
+            let err_fd = if out_fd != OUTPUT_NONE && io_state & IO_COMBINED_OUTERR != 0 {
+                out_fd
             } else {
-                let fd_0: i32 = output_tmpfd(ctx);
-                if fd_0 < 0 {
+                let Some(fd) = open_tmpfd() else {
                     break 'setup;
-                }
-                fd_noinherit(fd_0);
-                (*out).err = fd_0;
-            }
+                };
+                fd
+            };
+            (*out).err = err_fd;
         }
         ctx.output_in_setup.0.store(false, Ordering::Relaxed);
         return;
     }
-    error(
+    msg::error(
         ctx,
-        null::<Floc>(),
-        0,
-        c"cannot open output-sync lock file: suppressing output-sync".as_ptr(),
-        &[],
+        None,
+        "cannot open output-sync lock file: suppressing output-sync",
     );
     output_close(ctx, out);
     crate::entry::with_options(ctx, |o| o.output_sync.set(OUTPUT_SYNC_NONE));
@@ -528,10 +538,12 @@ pub unsafe fn output_close(ctx: &ExecContext, out: *mut output) {
 /// Must run single-threaded: touches output and trace globals.
 pub unsafe fn output_start(ctx: &ExecContext) {
     let osync = output_context();
-    if !osync.is_null()
-        && (*osync).syncout() as i32 != 0
-        && !((*osync).out >= 0 || (*osync).err >= 0)
-    {
+    // The shared borrow ends before `setup_tmpfile`, which writes through
+    // `osync` and re-enters the printers that read it.
+    let needs_setup = osync
+        .as_ref()
+        .is_some_and(|o| o.syncout() != 0 && o.out < 0 && o.err < 0);
+    if needs_setup {
         setup_tmpfile(ctx, osync);
     }
     if (crate::entry::opt_output_sync(ctx) == OUTPUT_SYNC_NONE
@@ -1293,6 +1305,94 @@ mod output_context_tests {
         // consult.
         super::set_output_context(::core::ptr::null_mut());
         assert!(super::output_context().is_null());
+    }
+}
+
+#[cfg(test)]
+mod setup_tmpfile_tests {
+    use {
+        super::{
+            ExecContext, IO_COMBINED_OUTERR, IO_STDERR_OK, IO_STDOUT_OK, OUTPUT_NONE, output,
+            setup_tmpfile,
+        },
+        std::sync::atomic::Ordering,
+    };
+
+    fn fresh() -> output {
+        output {
+            out: OUTPUT_NONE,
+            err: OUTPUT_NONE,
+            syncout: 1,
+        }
+    }
+
+    /// Run `setup_tmpfile` with a pinned `check_io_state` result.
+    fn run(io_state: u32) -> output {
+        let ctx = ExecContext::default();
+        ctx.io_state.0.store(io_state, Ordering::Relaxed);
+        let mut out = fresh();
+        unsafe { setup_tmpfile(&ctx, &raw mut out) };
+        assert!(!ctx.output_in_setup.0.load(Ordering::Relaxed));
+        out
+    }
+
+    fn is_cloexec(fd: i32) -> bool {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        flags >= 0 && flags & libc::FD_CLOEXEC != 0
+    }
+
+    fn close_all(out: output) {
+        unsafe {
+            libc::close(out.out);
+            if out.err != out.out {
+                libc::close(out.err);
+            }
+        }
+    }
+
+    #[test]
+    fn separate_streams_get_distinct_cloexec_fds() {
+        let out = run(IO_STDOUT_OK | IO_STDERR_OK);
+        assert!(out.out >= 0 && out.err >= 0);
+        assert_ne!(out.out, out.err);
+        assert!(is_cloexec(out.out) && is_cloexec(out.err));
+        close_all(out);
+    }
+
+    #[test]
+    fn combined_streams_share_one_fd() {
+        let out = run(IO_STDOUT_OK | IO_STDERR_OK | IO_COMBINED_OUTERR);
+        assert!(out.out >= 0);
+        assert_eq!(out.err, out.out);
+        assert!(is_cloexec(out.out));
+        close_all(out);
+    }
+
+    #[test]
+    fn stderr_only_leaves_stdout_unset_even_when_combined() {
+        let out = run(IO_STDERR_OK | IO_COMBINED_OUTERR);
+        assert_eq!(out.out, OUTPUT_NONE);
+        assert!(out.err >= 0 && is_cloexec(out.err));
+        unsafe { libc::close(out.err) };
+    }
+
+    #[test]
+    fn stdout_only_leaves_stderr_unset() {
+        let out = run(IO_STDOUT_OK);
+        assert!(out.out >= 0);
+        assert_eq!(out.err, OUTPUT_NONE);
+        unsafe { libc::close(out.out) };
+    }
+
+    #[test]
+    fn reentrant_call_is_a_noop() {
+        let ctx = ExecContext::default();
+        ctx.io_state.0.store(IO_STDOUT_OK, Ordering::Relaxed);
+        ctx.output_in_setup.0.store(true, Ordering::Relaxed);
+        let mut out = fresh();
+        unsafe { setup_tmpfile(&ctx, &raw mut out) };
+        assert_eq!((out.out, out.err), (OUTPUT_NONE, OUTPUT_NONE));
+        assert!(ctx.output_in_setup.0.load(Ordering::Relaxed));
     }
 }
 
