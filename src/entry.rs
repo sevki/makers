@@ -5186,21 +5186,24 @@ pub fn print_version(ctx: &crate::execctx::ExecContext) {
 /// C-style API operating on raw pointers inherited from the c2rust
 /// translation; all pointer arguments must be valid for the call.
 pub unsafe fn print_data_base(ctx: &crate::execctx::ExecContext) {
-    let stamp = ::std::ffi::CString::new(file_timestamp_string(file_timestamp_now(ctx).0))
-        .expect("formatted timestamp never contains an interior NUL");
+    let now = || file_timestamp_string(file_timestamp_now(ctx).0);
+    // The start stamp is taken before `print_version`, as in the C oracle.
+    let started = now();
     print_version(ctx);
-    crate::output::trace_parts(&[b"\n# Make data base, printed on ", stamp.to_bytes(), b"\n"]);
+    crate::output::trace_parts(&[
+        b"\n# Make data base, printed on ",
+        started.as_bytes(),
+        b"\n",
+    ]);
     print_variable_data_base(ctx);
     print_dir_data_base(ctx);
     print_rule_data_base(ctx);
     print_file_data_base(ctx);
     print_vpath_data_base(ctx);
-    strcache_print_stats(b"#\0" as *const u8 as *const ::core::ffi::c_char);
-    let stamp = ::std::ffi::CString::new(file_timestamp_string(file_timestamp_now(ctx).0))
-        .expect("formatted timestamp never contains an interior NUL");
+    strcache_print_stats("#");
     crate::output::trace_parts(&[
         b"\n# Finished Make data base on ",
-        stamp.to_bytes(),
+        now().as_bytes(),
         b"\n\n",
     ]);
 }
