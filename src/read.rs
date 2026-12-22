@@ -27,7 +27,7 @@ use {
         output::FmtArg,
         strcache::{strcache_add, strcache_add_bytes},
     },
-    libc::{__errno_location, free, getenv, strchr, strcpy, strerror, strpbrk},
+    libc::{__errno_location, free, strchr, strcpy, strerror, strpbrk},
 };
 extern "C" {
     fn memcpy(
