@@ -1847,11 +1847,12 @@ pub fn touch_file(
         if crate::entry::opt_just_print(ctx) {
             return Ok(us_success);
         }
-        if ar_name_err(ctx, ::core::ffi::CStr::from_ptr(name_ptr))? {
-            return Ok(if ar_touch(ctx, name_ptr)? != 0 {
-                us_failed
-            } else {
+        let name_c = ::core::ffi::CStr::from_ptr(name_ptr);
+        if ar_name_err(ctx, name_c)? {
+            return Ok(if ar_touch(ctx, name_c)? {
                 us_success
+            } else {
+                us_failed
             });
         }
         let mut fd: i32;
