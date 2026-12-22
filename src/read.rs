@@ -3442,18 +3442,26 @@ fn is_default_file(name: &[u8]) -> bool {
 unsafe fn cbyte(p: *const ::core::ffi::c_char) -> u8 {
     ::core::slice::from_raw_parts(p as *const u8, 1)[0]
 }
-unsafe extern "C" fn find_map_unquote(
+/// Find the first unquoted byte of the NUL-terminated string at `string` whose
+/// stopchar-map flags intersect `stopmap`, skipping `$(...)` references and
+/// collapsing escaping backslashes in place (see
+/// [`crate::parser::find_map_unquote_idx`]). Returns a pointer to it, or null.
+///
+/// # Safety
+///
+/// `string` must point to a valid, writable, NUL-terminated C string that is
+/// not aliased by any live reference for the duration of the call.
+unsafe fn find_map_unquote(
     string: *mut ::core::ffi::c_char,
     stopmap: i32,
 ) -> *mut ::core::ffi::c_char {
     // Bridge to the pure parser routine over a byte slice covering the C string
-    // plus its NUL, instead of the c2rust stopchar_map/memmove pointer walk.
-    let len = ::std::ffi::CStr::from_ptr(string).to_bytes().len();
-    let buf = ::core::slice::from_raw_parts_mut(string as *mut u8, len + 1);
-    match crate::parser::find_map_unquote_idx(buf, stopmap) {
-        Some(i) => buf[i..].as_mut_ptr() as *mut ::core::ffi::c_char,
-        None => ::core::ptr::null_mut::<::core::ffi::c_char>(),
-    }
+    // plus its NUL terminator; the result sub-pointer comes from
+    // `slice[i..].as_mut_ptr()`, so there is no raw pointer arithmetic.
+    let len = ::std::ffi::CStr::from_ptr(string).count_bytes();
+    let buf = ::core::slice::from_raw_parts_mut(string.cast::<u8>(), len + 1);
+    crate::parser::find_map_unquote_idx(buf, stopmap)
+        .map_or(::core::ptr::null_mut(), |i| buf[i..].as_mut_ptr().cast())
 }
 /// Find the first unquoted `stop` byte in the NUL-terminated string at
 /// `string`, collapsing escaping backslashes in place (see
@@ -3932,6 +3940,71 @@ mod find_char_unquote_tests {
         assert_eq!(run(b"a\\\\:b", b':'), (Some(2), b"a\\:b".to_vec()));
         // Only escaped stops: none found, but the escapes are collapsed.
         assert_eq!(run(b"x\\%y", b'%'), (None, b"x%y".to_vec()));
+    }
+}
+
+#[cfg(test)]
+mod find_map_unquote_tests {
+    use super::{MAP_COMMENT, MAP_SEMI, MAP_VARIABLE, find_map_unquote};
+
+    /// The previous `extern "C"` bridge, preserved verbatim as a differential
+    /// oracle for the cleaned-up `find_map_unquote`.
+    unsafe extern "C" fn find_map_unquote_unsafe_oracle(
+        string: *mut ::core::ffi::c_char,
+        stopmap: i32,
+    ) -> *mut ::core::ffi::c_char {
+        let len = ::std::ffi::CStr::from_ptr(string).to_bytes().len();
+        let buf = ::core::slice::from_raw_parts_mut(string as *mut u8, len + 1);
+        match crate::parser::find_map_unquote_idx(buf, stopmap) {
+            Some(i) => buf[i..].as_mut_ptr() as *mut ::core::ffi::c_char,
+            None => ::core::ptr::null_mut::<::core::ffi::c_char>(),
+        }
+    }
+
+    /// Run `f` over a NUL-terminated copy of `input`, returning the offset of
+    /// the found stop (if any) and the buffer contents up to its NUL afterwards.
+    fn run(
+        f: unsafe fn(*mut ::core::ffi::c_char, i32) -> *mut ::core::ffi::c_char,
+        input: &[u8],
+        stopmap: i32,
+    ) -> (Option<usize>, Vec<u8>) {
+        let mut buf = input.to_vec();
+        buf.push(0);
+        let base = buf.as_mut_ptr();
+        // SAFETY: `buf` is a live, writable, NUL-terminated buffer not
+        // otherwise borrowed during the call.
+        let found = unsafe { f(base.cast(), stopmap) };
+        let off = (!found.is_null()).then(|| found.cast::<u8>() as usize - base as usize);
+        let end = buf.iter().position(|&b| b == 0).unwrap();
+        (off, buf[..end].to_vec())
+    }
+
+    #[test]
+    fn matches_oracle() {
+        crate::entry::initialize_stopchar_map();
+        let oracle: unsafe fn(_, _) -> _ = |s, m| unsafe { find_map_unquote_unsafe_oracle(s, m) };
+        let cases: &[(&[u8], i32)] = &[
+            (b"abc;def", MAP_SEMI),
+            (b"abcdef", MAP_SEMI),
+            (b"", MAP_SEMI | MAP_COMMENT),
+            (b"a$(x;y)b;c", MAP_SEMI | MAP_VARIABLE),
+            (b"a${x#y}b#c", MAP_COMMENT | MAP_VARIABLE),
+            (b"a\\;b", MAP_SEMI),
+            (b"a\\\\;b", MAP_SEMI),
+            (b"x \\# y # z", MAP_COMMENT | MAP_VARIABLE),
+            (b"t: d ; cmd # c", MAP_SEMI | MAP_COMMENT | MAP_VARIABLE),
+        ];
+        for &(input, map) in cases {
+            assert_eq!(
+                run(find_map_unquote, input, map),
+                run(oracle, input, map),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            run(find_map_unquote, b"a\\\\;b", MAP_SEMI),
+            (Some(2), b"a\\;b".to_vec())
+        );
     }
 }
 
