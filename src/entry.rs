@@ -1469,40 +1469,120 @@ pub unsafe fn initialize_global_hash_tables(ctx: &crate::execctx::ExecContext) {
 /// Build the global `stopchar_map` character-classification table the parser
 /// consults to recognize separators, blanks, and special characters.
 pub fn initialize_stopchar_map() {
-    let mut map = [0 as ::core::ffi::c_ushort; 256];
-    map[0] = MAP_NUL as ::core::ffi::c_ushort;
-    map['#' as usize] = MAP_COMMENT as ::core::ffi::c_ushort;
-    map[';' as usize] = MAP_SEMI as ::core::ffi::c_ushort;
-    map['=' as usize] = MAP_EQUALS as ::core::ffi::c_ushort;
-    map[':' as usize] = MAP_COLON as ::core::ffi::c_ushort;
-    map['|' as usize] = MAP_PIPE as ::core::ffi::c_ushort;
-    map['.' as usize] = (MAP_DOT | MAP_USERFUNC) as ::core::ffi::c_ushort;
-    map[',' as usize] = MAP_COMMA as ::core::ffi::c_ushort;
-    map['(' as usize] = MAP_VARSEP as ::core::ffi::c_ushort;
-    map['{' as usize] = MAP_VARSEP as ::core::ffi::c_ushort;
-    map['}' as usize] = MAP_VARSEP as ::core::ffi::c_ushort;
-    map[')' as usize] = MAP_VARSEP as ::core::ffi::c_ushort;
-    map['$' as usize] = MAP_VARIABLE as ::core::ffi::c_ushort;
-    map['-' as usize] = MAP_USERFUNC as ::core::ffi::c_ushort;
-    map['_' as usize] = MAP_USERFUNC as ::core::ffi::c_ushort;
-    map[' ' as usize] = MAP_BLANK as ::core::ffi::c_ushort;
-    map['\t' as usize] = MAP_BLANK as ::core::ffi::c_ushort;
-    map['/' as usize] = MAP_DIRSEP as ::core::ffi::c_ushort;
-    // Locale-dependent classes from the C ctype table (the only unsafe access).
-    let ctype = unsafe { *__ctype_b_loc() };
-    let mut i: i32 = 1;
-    while i <= UCHAR_MAX {
-        let cls = unsafe { *ctype.offset(i as isize) } as i32;
-        if cls & _ISspace as i32 as ::core::ffi::c_ushort as i32 != 0
-            && map[i as usize] as i32 & 0x2_i32 == 0
-        {
-            map[i as usize] = (map[i as usize] as i32 | MAP_NEWLINE) as ::core::ffi::c_ushort;
-        } else if cls & _ISalnum as i32 as ::core::ffi::c_ushort as i32 != 0 {
-            map[i as usize] = (map[i as usize] as i32 | MAP_USERFUNC) as ::core::ffi::c_ushort;
-        }
-        i += 1;
+    let _ = STOPCHAR_MAP.set(build_stopchar_map());
+}
+
+/// Narrow a `MAP_*` flag set to the map's 16-bit cell type. Every `MAP_*`
+/// constant is at most `0x8000`, so this never fails.
+fn map_bits(flags: i32) -> u16 {
+    u16::try_from(flags).expect("MAP_* flags fit in 16 bits")
+}
+
+/// Compute the classification table: fixed punctuation classes, plus the
+/// locale-dependent space/alnum classes for every non-NUL byte.
+fn build_stopchar_map() -> [u16; 256] {
+    let mut map = [0u16; 256];
+    let fixed: [(u8, i32); 18] = [
+        (b'\0', MAP_NUL),
+        (b'#', MAP_COMMENT),
+        (b';', MAP_SEMI),
+        (b'=', MAP_EQUALS),
+        (b':', MAP_COLON),
+        (b'|', MAP_PIPE),
+        (b'.', MAP_DOT | MAP_USERFUNC),
+        (b',', MAP_COMMA),
+        (b'(', MAP_VARSEP),
+        (b'{', MAP_VARSEP),
+        (b'}', MAP_VARSEP),
+        (b')', MAP_VARSEP),
+        (b'$', MAP_VARIABLE),
+        (b'-', MAP_USERFUNC),
+        (b'_', MAP_USERFUNC),
+        (b' ', MAP_BLANK),
+        (b'\t', MAP_BLANK),
+        (b'/', MAP_DIRSEP),
+    ];
+    for (byte, flags) in fixed {
+        map[usize::from(byte)] = map_bits(flags);
     }
-    let _ = STOPCHAR_MAP.set(map);
+    // SAFETY: glibc's `__ctype_b_loc` returns a valid pointer to the calling
+    // thread's ctype table pointer, and that table is indexable for every
+    // value in `-128..=255`, so its first 256 entries (bytes 0..=255) are
+    // initialized, immutable `u16`s that outlive this function.
+    let ctype = unsafe { std::slice::from_raw_parts(*__ctype_b_loc(), 256) };
+    // Bytes 1..=UCHAR_MAX; NUL keeps only its fixed class.
+    for (cell, &cls) in map.iter_mut().zip(ctype).skip(1) {
+        let cls = u32::from(cls);
+        // Don't mark blank characters as newline characters.
+        if cls & _ISspace != 0 && *cell & map_bits(MAP_BLANK) == 0 {
+            *cell |= map_bits(MAP_NEWLINE);
+        } else if cls & _ISalnum != 0 {
+            *cell |= map_bits(MAP_USERFUNC);
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod stopchar_map_oracle {
+    use super::*;
+
+    /// The pre-cleanup c2rust body of `initialize_stopchar_map`, kept verbatim
+    /// (but returning the map instead of storing it) as a differential oracle.
+    fn initialize_stopchar_map_unsafe_oracle() -> [::core::ffi::c_ushort; 256] {
+        let mut map = [0 as ::core::ffi::c_ushort; 256];
+        map[0] = MAP_NUL as ::core::ffi::c_ushort;
+        map['#' as usize] = MAP_COMMENT as ::core::ffi::c_ushort;
+        map[';' as usize] = MAP_SEMI as ::core::ffi::c_ushort;
+        map['=' as usize] = MAP_EQUALS as ::core::ffi::c_ushort;
+        map[':' as usize] = MAP_COLON as ::core::ffi::c_ushort;
+        map['|' as usize] = MAP_PIPE as ::core::ffi::c_ushort;
+        map['.' as usize] = (MAP_DOT | MAP_USERFUNC) as ::core::ffi::c_ushort;
+        map[',' as usize] = MAP_COMMA as ::core::ffi::c_ushort;
+        map['(' as usize] = MAP_VARSEP as ::core::ffi::c_ushort;
+        map['{' as usize] = MAP_VARSEP as ::core::ffi::c_ushort;
+        map['}' as usize] = MAP_VARSEP as ::core::ffi::c_ushort;
+        map[')' as usize] = MAP_VARSEP as ::core::ffi::c_ushort;
+        map['$' as usize] = MAP_VARIABLE as ::core::ffi::c_ushort;
+        map['-' as usize] = MAP_USERFUNC as ::core::ffi::c_ushort;
+        map['_' as usize] = MAP_USERFUNC as ::core::ffi::c_ushort;
+        map[' ' as usize] = MAP_BLANK as ::core::ffi::c_ushort;
+        map['\t' as usize] = MAP_BLANK as ::core::ffi::c_ushort;
+        map['/' as usize] = MAP_DIRSEP as ::core::ffi::c_ushort;
+        let ctype = unsafe { *__ctype_b_loc() };
+        let mut i: i32 = 1;
+        while i <= UCHAR_MAX {
+            let cls = unsafe { *ctype.offset(i as isize) } as i32;
+            if cls & _ISspace as i32 as ::core::ffi::c_ushort as i32 != 0
+                && map[i as usize] as i32 & 0x2_i32 == 0
+            {
+                map[i as usize] = (map[i as usize] as i32 | MAP_NEWLINE) as ::core::ffi::c_ushort;
+            } else if cls & _ISalnum as i32 as ::core::ffi::c_ushort as i32 != 0 {
+                map[i as usize] = (map[i as usize] as i32 | MAP_USERFUNC) as ::core::ffi::c_ushort;
+            }
+            i += 1;
+        }
+        map
+    }
+
+    #[test]
+    fn build_stopchar_map_matches_unsafe_oracle() {
+        let safe = build_stopchar_map();
+        assert_eq!(safe, initialize_stopchar_map_unsafe_oracle());
+        // Spot-check the classes the parser relies on.
+        assert_eq!(safe[0], map_bits(MAP_NUL));
+        assert_eq!(safe[usize::from(b' ')], map_bits(MAP_BLANK));
+        assert_eq!(safe[usize::from(b'\n')], map_bits(MAP_NEWLINE));
+        assert_eq!(safe[usize::from(b'.')], map_bits(MAP_DOT | MAP_USERFUNC));
+        assert_eq!(safe[usize::from(b'a')], map_bits(MAP_USERFUNC));
+        assert_eq!(safe[usize::from(b'7')], map_bits(MAP_USERFUNC));
+    }
+
+    #[test]
+    fn initialize_stopchar_map_publishes_built_map() {
+        initialize_stopchar_map();
+        assert_eq!(*stopchar_map(), build_stopchar_map());
+    }
 }
 /// The diagnostic `close_stdout` prints, NUL-terminated, or `None` when
 /// stdout is healthy. An error first discovered by the final flush gets the
