@@ -119,28 +119,16 @@ pub unsafe fn hash_init(
     });
 }
 
-/// Load an array of `cardinality` items, each `size` bytes apart, into the
-/// table.
+/// Insert every element of `items` into the table, in order.
+///
+/// The table stores pointers to the elements, so they must outlive it; the
+/// `'static` bound enforces that.
 ///
 /// # Safety
-/// `item_table` must point to `cardinality * size` valid bytes whose rows
-/// are valid items for this table.
-pub unsafe fn hash_load(
-    ht: *mut HashTable,
-    item_table: *const c_void,
-    cardinality: u64,
-    size: u64,
-) {
-    if cardinality == 0 {
-        return;
-    }
-    let row_size = size as usize;
-    let total_size = (cardinality as usize)
-        .checked_mul(row_size)
-        .expect("hash_load item table size overflow");
-    let items = ::core::slice::from_raw_parts(item_table as *const u8, total_size);
-    for item in items.chunks_exact(row_size) {
-        hash_insert(ht, item.as_ptr() as *const c_void);
+/// `ht` must be initialized, and its callbacks must accept pointers to `T`.
+pub unsafe fn hash_load<T>(ht: *mut HashTable, items: &'static [T]) {
+    for item in items {
+        hash_insert(ht, ::core::ptr::from_ref(item).cast());
     }
 }
 
@@ -1129,6 +1117,64 @@ mod tests {
         assert!(a.ht_rehashes > 0, "test must exercise the rehash path");
         for ht in &mut tables {
             unsafe { hash_free(ht, 0) };
+        }
+    }
+
+    /// The pre-cleanup `hash_load`, kept verbatim as a differential oracle.
+    unsafe fn hash_load_unsafe_oracle(
+        ht: *mut HashTable,
+        item_table: *const c_void,
+        cardinality: u64,
+        size: u64,
+    ) {
+        if cardinality == 0 {
+            return;
+        }
+        let row_size = size as usize;
+        let total_size = (cardinality as usize)
+            .checked_mul(row_size)
+            .expect("hash_load item table size overflow");
+        let items = ::core::slice::from_raw_parts(item_table as *const u8, total_size);
+        for item in items.chunks_exact(row_size) {
+            hash_insert(ht, item.as_ptr() as *const c_void);
+        }
+    }
+
+    #[test]
+    fn hash_load_matches_unsafe_oracle() {
+        // Includes a duplicate key so the "replace existing" path is hit, and
+        // enough items to force rehashes from a small initial size.
+        let all: &'static [u64] = Box::leak(
+            (0..40u64)
+                .map(|i| i * 13 + 5)
+                .chain([5, 18])
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        for count in [0usize, 1, 7, 15, 40, all.len()] {
+            let items = &all[..count];
+            let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+            for ht in &mut tables {
+                unsafe { hash_init(ht, 8, Some(test_hash_1), Some(test_hash_2), Some(test_cmp)) };
+            }
+            let [a, b] = &mut tables;
+            unsafe {
+                hash_load(a, items);
+                hash_load_unsafe_oracle(
+                    b,
+                    items.as_ptr().cast(),
+                    count as u64,
+                    ::core::mem::size_of::<u64>() as u64,
+                );
+            }
+            assert_eq!(
+                table_snapshot(a, all),
+                table_snapshot(b, all),
+                "count={count}"
+            );
+            for ht in &mut tables {
+                unsafe { hash_free(ht, 0) };
+            }
         }
     }
 

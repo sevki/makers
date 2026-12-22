@@ -5698,13 +5698,7 @@ pub unsafe fn hash_init_function_table(ctx: &crate::execctx::ExecContext) {
         Some(function_table_entry_hash_2),
         Some(function_table_entry_hash_cmp),
     );
-    hash_load(
-        ctx.function_table.0.as_ptr(),
-        function_table_init.as_ptr() as *const ::core::ffi::c_void,
-        (::core::mem::size_of::<[FunctionTableEntry; 38]>() as u64)
-            .wrapping_div(::core::mem::size_of::<FunctionTableEntry>() as u64),
-        ::core::mem::size_of::<FunctionTableEntry>() as u64,
-    );
+    hash_load(ctx.function_table.0.as_ptr(), &function_table_init);
 }
 
 #[cfg(test)]
