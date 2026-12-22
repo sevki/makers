@@ -66,15 +66,11 @@ fn join_path(base: Option<&CStr>, dir: &[u8], progname: &CStr) -> *mut c_char {
     }
 
     // Hand the assembled bytes to the C caller in a `malloc`ed buffer it frees.
-    // SAFETY: `out`, when non-null, is `buf.len()` bytes; the copy stays in
-    // bounds of both buffers. NULL is returned on OOM, as the C code did.
-    unsafe {
-        let out = libc::malloc(buf.len()) as *mut c_char;
-        if !out.is_null() {
-            libc::memcpy(out.cast(), buf.as_ptr().cast(), buf.len());
-        }
-        out
-    }
+    // `strdup` is exactly `malloc` + copy-through-NUL and returns NULL on OOM,
+    // as the C code did. Every piece but the trailing NUL comes from a C string
+    // or a sub-slice of one, so the first NUL is the terminator we appended.
+    // SAFETY: `buf` is a live, NUL-terminated byte buffer for the whole call.
+    unsafe { libc::strdup(buf.as_ptr().cast()) }
 }
 
 /// Split a `:`-separated search `path` into its directory elements, mapping
