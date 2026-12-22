@@ -3882,14 +3882,14 @@ fn build_clap_command(switches: &[CommandSwitch]) -> clap::Command {
 /// switch, given its already-tokenized (possibly empty, meaning "no value
 /// given") argument. Extracted from the getopt-loop body virtually
 /// unchanged; only the argument's origin (an `ArgMatches` value instead of a
-/// `getopt_long` `coptarg` pointer) differs.
-#[allow(clippy::too_many_arguments)]
+/// `getopt_long` `coptarg` pointer) differs. Callers invoke it only for
+/// occurrences that should take effect (the `doit` check in
+/// [`decode_switches`]).
 fn apply_value_switch(
     ctx: &crate::execctx::ExecContext,
     options: &Options,
     cs: &CommandSwitch,
     raw_value: &::std::ffi::OsStr,
-    doit: bool,
     cs_origin: Option<&::core::cell::Cell<variable_origin>>,
     origin: variable_origin,
     bad: &mut i32,
@@ -3898,9 +3898,6 @@ fn apply_value_switch(
     use std::os::unix::ffi::OsStrExt;
     #[cfg(target_os = "wasi")]
     use std::os::wasi::ffi::OsStrExt;
-    if !doit {
-        return Ok(());
-    }
     // Resolve the option argument. A bare occurrence (no value given at
     // all -- flagged by `NOARG_SENTINEL`, see `normalize_argv_for_clap`)
     // falls back to the switch's `noarg_value`; a genuine *explicit* empty
@@ -3915,13 +3912,13 @@ fn apply_value_switch(
         // `optional_arg_switches`, which filters on `noarg_value` being
         // non-null; every table entry's `noarg_value`, when non-null, is a
         // valid NUL-terminated `&'static str` literal.
-        unsafe { ::core::ffi::CStr::from_ptr(cs.noarg_value as *const ::core::ffi::c_char) }
+        unsafe { ::core::ffi::CStr::from_ptr(cs.noarg_value.cast::<::core::ffi::c_char>()) }
             .to_owned()
     } else if raw_value.is_empty() {
         let mut opt: [::core::ffi::c_char; 2] = [0; 2];
         let op: *const ::core::ffi::c_char = if cs.c <= CHAR_MAX {
-            opt[0_i32 as usize] = cs.c as ::core::ffi::c_char;
-            &raw mut opt as *mut ::core::ffi::c_char
+            opt[0] = cs.c as ::core::ffi::c_char;
+            opt.as_ptr()
         } else {
             // SAFETY: every table entry with `c > CHAR_MAX` (long-only) has
             // a non-null `long_name`, since it has no single-char spelling.
@@ -3934,13 +3931,12 @@ fn apply_value_switch(
                 ctx,
                 NILF,
                 strlen(op) as size_t,
-                b"the '%s%s' option requires a non-empty string argument\0"
-                    as *const u8 as *const ::core::ffi::c_char,
+                c"the '%s%s' option requires a non-empty string argument".as_ptr(),
                 &[
                     FmtArg::Str(if cs.c <= CHAR_MAX {
-                        b"-\0" as *const u8 as *const ::core::ffi::c_char
+                        c"-".as_ptr()
                     } else {
-                        b"--\0" as *const u8 as *const ::core::ffi::c_char
+                        c"--".as_ptr()
                     }),
                     FmtArg::Str(op),
                 ],
@@ -4005,8 +4001,7 @@ fn apply_value_switch(
                             ctx,
                             NILF,
                             0,
-                            b"INTERNAL: multiple --temp-stdin options provided!\0"
-                                as *const u8 as *const ::core::ffi::c_char,
+                            c"INTERNAL: multiple --temp-stdin options provided!".as_ptr(),
                             &[],
                         )
                     });
@@ -4200,10 +4195,8 @@ fn decode_switches(
                     .switches
                     .borrow_mut()[switches_snapshot.iter().position(|s| s.c == cs.c).unwrap()]
                     .set_specified(1);
+                apply_value_switch(ctx, options, cs, raw_value, cs_origin, origin, &mut bad)?;
             }
-            apply_value_switch(
-                ctx, options, cs, raw_value, doit, cs_origin, origin, &mut bad,
-            )?;
         }
     }
 
