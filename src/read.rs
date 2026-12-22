@@ -1019,16 +1019,18 @@ pub unsafe fn eval(
                     fi.offset = 0;
                     record_files(
                         ctx,
-                        filenames.as_deref().unwrap_or(&[]),
-                        also_make_targets,
-                        pattern,
-                        pattern_percent,
-                        depstr,
-                        cmds_started,
-                        commands,
-                        commands_idx,
-                        two_colon,
-                        prefix,
+                        PendingRule {
+                            filenames: filenames.as_deref().unwrap_or(&[]),
+                            are_also_makes: also_make_targets,
+                            pattern,
+                            pattern_percent,
+                            depstr,
+                            cmds_started,
+                            commands,
+                            commands_idx,
+                            two_colon,
+                            prefix,
+                        },
                         &raw mut fi,
                     )?;
                     filenames = None;
@@ -1139,16 +1141,18 @@ pub unsafe fn eval(
                             fi.offset = 0;
                             record_files(
                                 ctx,
-                                filenames.as_deref().unwrap_or(&[]),
-                                also_make_targets,
-                                pattern,
-                                pattern_percent,
-                                depstr,
-                                cmds_started,
-                                commands,
-                                commands_idx,
-                                two_colon,
-                                prefix,
+                                PendingRule {
+                                    filenames: filenames.as_deref().unwrap_or(&[]),
+                                    are_also_makes: also_make_targets,
+                                    pattern,
+                                    pattern_percent,
+                                    depstr,
+                                    cmds_started,
+                                    commands,
+                                    commands_idx,
+                                    two_colon,
+                                    prefix,
+                                },
                                 &raw mut fi,
                             )?;
                             filenames = None;
@@ -1196,16 +1200,18 @@ pub unsafe fn eval(
                             fi.offset = 0;
                             record_files(
                                 ctx,
-                                filenames.as_deref().unwrap_or(&[]),
-                                also_make_targets,
-                                pattern,
-                                pattern_percent,
-                                depstr,
-                                cmds_started,
-                                commands,
-                                commands_idx,
-                                two_colon,
-                                prefix,
+                                PendingRule {
+                                    filenames: filenames.as_deref().unwrap_or(&[]),
+                                    are_also_makes: also_make_targets,
+                                    pattern,
+                                    pattern_percent,
+                                    depstr,
+                                    cmds_started,
+                                    commands,
+                                    commands_idx,
+                                    two_colon,
+                                    prefix,
+                                },
                                 &raw mut fi,
                             )?;
                             filenames = None;
@@ -1285,16 +1291,18 @@ pub unsafe fn eval(
                             fi.offset = 0;
                             record_files(
                                 ctx,
-                                filenames.as_deref().unwrap_or(&[]),
-                                also_make_targets,
-                                pattern,
-                                pattern_percent,
-                                depstr,
-                                cmds_started,
-                                commands,
-                                commands_idx,
-                                two_colon,
-                                prefix,
+                                PendingRule {
+                                    filenames: filenames.as_deref().unwrap_or(&[]),
+                                    are_also_makes: also_make_targets,
+                                    pattern,
+                                    pattern_percent,
+                                    depstr,
+                                    cmds_started,
+                                    commands,
+                                    commands_idx,
+                                    two_colon,
+                                    prefix,
+                                },
                                 &raw mut fi,
                             )?;
                             filenames = None;
@@ -1330,16 +1338,18 @@ pub unsafe fn eval(
                                 fi.offset = 0;
                                 record_files(
                                     ctx,
-                                    filenames.as_deref().unwrap_or(&[]),
-                                    also_make_targets,
-                                    pattern,
-                                    pattern_percent,
-                                    depstr,
-                                    cmds_started,
-                                    commands,
-                                    commands_idx,
-                                    two_colon,
-                                    prefix,
+                                    PendingRule {
+                                        filenames: filenames.as_deref().unwrap_or(&[]),
+                                        are_also_makes: also_make_targets,
+                                        pattern,
+                                        pattern_percent,
+                                        depstr,
+                                        cmds_started,
+                                        commands,
+                                        commands_idx,
+                                        two_colon,
+                                        prefix,
+                                    },
                                     &raw mut fi,
                                 )?;
                                 filenames = None;
@@ -1412,16 +1422,18 @@ pub unsafe fn eval(
                             fi.offset = 0;
                             record_files(
                                 ctx,
-                                filenames.as_deref().unwrap_or(&[]),
-                                also_make_targets,
-                                pattern,
-                                pattern_percent,
-                                depstr,
-                                cmds_started,
-                                commands,
-                                commands_idx,
-                                two_colon,
-                                prefix,
+                                PendingRule {
+                                    filenames: filenames.as_deref().unwrap_or(&[]),
+                                    are_also_makes: also_make_targets,
+                                    pattern,
+                                    pattern_percent,
+                                    depstr,
+                                    cmds_started,
+                                    commands,
+                                    commands_idx,
+                                    two_colon,
+                                    prefix,
+                                },
                                 &raw mut fi,
                             )?;
                             filenames = None;
@@ -1570,16 +1582,18 @@ pub unsafe fn eval(
                             fi.offset = 0;
                             record_files(
                                 ctx,
-                                filenames.as_deref().unwrap_or(&[]),
-                                also_make_targets,
-                                pattern,
-                                pattern_percent,
-                                depstr,
-                                cmds_started,
-                                commands,
-                                commands_idx,
-                                two_colon,
-                                prefix,
+                                PendingRule {
+                                    filenames: filenames.as_deref().unwrap_or(&[]),
+                                    are_also_makes: also_make_targets,
+                                    pattern,
+                                    pattern_percent,
+                                    depstr,
+                                    cmds_started,
+                                    commands,
+                                    commands_idx,
+                                    two_colon,
+                                    prefix,
+                                },
                                 &raw mut fi,
                             )?;
                             filenames = None;
@@ -2002,16 +2016,18 @@ pub unsafe fn eval(
         fi.offset = 0;
         record_files(
             ctx,
-            filenames.as_deref().unwrap_or(&[]),
-            also_make_targets,
-            pattern,
-            pattern_percent,
-            depstr,
-            cmds_started,
-            commands,
-            commands_idx,
-            two_colon,
-            prefix,
+            PendingRule {
+                filenames: filenames.as_deref().unwrap_or(&[]),
+                are_also_makes: also_make_targets,
+                pattern,
+                pattern_percent,
+                depstr,
+                cmds_started,
+                commands,
+                commands_idx,
+                two_colon,
+                prefix,
+            },
             &raw mut fi,
         )?;
     }
@@ -2941,21 +2957,49 @@ unsafe fn enter_prereqs_vec(
     deps
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The rule `eval` has parsed but not yet recorded (the C `record_waiting_files`
+/// state): its targets, prerequisite text, static pattern and recipe buffer.
+/// Field types mirror `eval`'s locals so building one needs no conversions.
+struct PendingRule<'a> {
+    /// The rule's targets (never empty).
+    filenames: &'a [ParsedName],
+    /// Non-zero for a grouped-target (`&:`) rule.
+    are_also_makes: i32,
+    /// Static-pattern target pattern, or null for an ordinary rule.
+    pattern: *const ::core::ffi::c_char,
+    /// The `%` within `pattern` (only read when `pattern` is non-null).
+    pattern_percent: *const ::core::ffi::c_char,
+    /// Heap-allocated prerequisite text (freed here), or null for none.
+    depstr: *mut ::core::ffi::c_char,
+    /// Line number where the recipe started.
+    cmds_started: ::core::ffi::c_uint,
+    /// Recipe buffer; its first `commands_idx` bytes are the recipe text.
+    commands: *mut ::core::ffi::c_char,
+    /// Length of the recipe text in `commands` (0 = no recipe).
+    commands_idx: size_t,
+    /// Non-zero for a `::` rule.
+    two_colon: i32,
+    /// The recipe prefix character in effect for this rule.
+    prefix: ::core::ffi::c_char,
+}
+
 unsafe fn record_files(
     ctx: &crate::execctx::ExecContext,
-    filenames: &[ParsedName],
-    are_also_makes: i32,
-    pattern: *const ::core::ffi::c_char,
-    pattern_percent: *const ::core::ffi::c_char,
-    mut depstr: *mut ::core::ffi::c_char,
-    cmds_started: ::core::ffi::c_uint,
-    commands: *mut ::core::ffi::c_char,
-    commands_idx: size_t,
-    two_colon: i32,
-    prefix: ::core::ffi::c_char,
+    rule: PendingRule<'_>,
     flocp: *const Floc,
 ) -> Result<(), crate::build_result::BuildError> {
+    let PendingRule {
+        filenames,
+        are_also_makes,
+        pattern,
+        pattern_percent,
+        mut depstr,
+        cmds_started,
+        commands,
+        commands_idx,
+        two_colon,
+        prefix,
+    } = rule;
     if opt_snapped_deps(ctx) {
         return Err(crate::output::fatal_err(
             ctx,
@@ -2978,15 +3022,14 @@ unsafe fn record_files(
 
     // Build the recipe (the former `*mut Commands`) as an idiomatic `Recipe`.
     let recipe: Option<crate::recipe::Recipe> = if commands_idx > 0 {
-        let text =
-            ::core::slice::from_raw_parts(commands as *const u8, commands_idx as usize).to_vec();
+        let text = ::core::slice::from_raw_parts(commands.cast::<u8>(), commands_idx).to_vec();
         let (defined_in, _ln, _off) = floc_owned(flocp);
         Some(crate::recipe::Recipe {
             defined_in,
-            defined_lineno: cmds_started as u64,
+            defined_lineno: u64::from(cmds_started),
             text,
             lines: Vec::new(),
-            recipe_prefix: prefix as u8,
+            recipe_prefix: prefix.cast_unsigned(),
             any_recurse: false,
         })
     } else if are_also_makes != 0 {
@@ -3259,8 +3302,8 @@ unsafe fn record_files(
                 name,
                 pattern,
                 percent,
-                pattern_percent.offset(1_i32 as isize),
-                percent.offset(1_i32 as isize),
+                pattern_percent.add(1),
+                percent.add(1),
             );
             let stem = ::core::slice::from_raw_parts(
                 ctx.variable_buffer.ptr() as *const u8,
