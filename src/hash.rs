@@ -11,9 +11,9 @@ use ::core::{
     ptr::null_mut,
 };
 
-use libc::{exit, free};
+use libc::free;
 
-use crate::{ffi_types::size_t, misc::xcalloc};
+use crate::misc::xcalloc;
 
 pub type __compar_fn_t = Option<unsafe extern "C" fn(*const c_void, *const c_void) -> i32>;
 pub type hash_func_t = Option<unsafe fn(*const c_void) -> u64>;
@@ -98,29 +98,25 @@ pub unsafe fn hash_init(
     hash_2: hash_func_t,
     hash_cmp: hash_cmp_func_t,
 ) {
-    (*ht).ht_size = round_up_2(size);
-    (*ht).ht_empty_slots = (*ht).ht_size;
-    (*ht).ht_vec = xcalloc(::core::mem::size_of::<*mut c_void>() * (*ht).ht_size as size_t)
-        as *mut *mut c_void;
-    if (*ht).ht_vec.is_null() {
-        use std::io::Write;
-        let _ = write!(
-            std::io::stderr(),
-            "can't allocate {} bytes for hash table: memory exhausted",
-            (*ht).ht_size * ::core::mem::size_of::<*mut c_void>() as u64,
-        );
-        exit(MAKE_TROUBLE);
-    }
-
-    (*ht).ht_capacity = (*ht).ht_size - (*ht).ht_size / 16;
-    (*ht).ht_fill = 0;
-    (*ht).ht_collisions = 0;
-    (*ht).ht_lookups = 0;
-    (*ht).ht_rehashes = 0;
-    (*ht).set_ht_in_map(0);
-    (*ht).ht_hash_1 = hash_1;
-    (*ht).ht_hash_2 = hash_2;
-    (*ht).ht_compare = hash_cmp;
+    let ht_size = round_up_2(size);
+    let slots = usize::try_from(ht_size).expect("hash table size exceeds the address space");
+    // `xcalloc` never returns null (it exits on exhaustion), and the zeroed
+    // block means every slot starts out empty.
+    let ht_vec = xcalloc(::core::mem::size_of::<*mut c_void>() * slots).cast::<*mut c_void>();
+    ht.write(HashTable {
+        ht_vec,
+        ht_hash_1: hash_1,
+        ht_hash_2: hash_2,
+        ht_compare: hash_cmp,
+        ht_size,
+        ht_capacity: ht_size - ht_size / 16,
+        ht_fill: 0,
+        ht_empty_slots: ht_size,
+        ht_collisions: 0,
+        ht_lookups: 0,
+        ht_rehashes: 0,
+        ht_in_map: 0,
+    });
 }
 
 /// Load an array of `cardinality` items, each `size` bytes apart, into the
@@ -614,7 +610,10 @@ pub fn jhash_string(bytes: &[u8]) -> c_uint {
 
 #[cfg(test)]
 mod tests {
+    use libc::exit;
+
     use super::*;
+    use crate::ffi_types::size_t;
 
     #[test]
     fn is_real_item_classifies_null_sentinel_and_real() {
@@ -659,6 +658,83 @@ mod tests {
             hash_init(&raw mut ht, 4, None, None, None);
             hash_print_stats(&raw mut ht);
             hash_free(&raw mut ht, 0);
+        }
+    }
+
+    /// The pre-cleanup `hash_init`, kept verbatim as a differential oracle.
+    unsafe fn hash_init_unsafe_oracle(
+        ht: *mut HashTable,
+        size: u64,
+        hash_1: hash_func_t,
+        hash_2: hash_func_t,
+        hash_cmp: hash_cmp_func_t,
+    ) {
+        (*ht).ht_size = round_up_2(size);
+        (*ht).ht_empty_slots = (*ht).ht_size;
+        (*ht).ht_vec = xcalloc(::core::mem::size_of::<*mut c_void>() * (*ht).ht_size as size_t)
+            as *mut *mut c_void;
+        if (*ht).ht_vec.is_null() {
+            use std::io::Write;
+            let _ = write!(
+                std::io::stderr(),
+                "can't allocate {} bytes for hash table: memory exhausted",
+                (*ht).ht_size * ::core::mem::size_of::<*mut c_void>() as u64,
+            );
+            exit(MAKE_TROUBLE);
+        }
+
+        (*ht).ht_capacity = (*ht).ht_size - (*ht).ht_size / 16;
+        (*ht).ht_fill = 0;
+        (*ht).ht_collisions = 0;
+        (*ht).ht_lookups = 0;
+        (*ht).ht_rehashes = 0;
+        (*ht).set_ht_in_map(0);
+        (*ht).ht_hash_1 = hash_1;
+        (*ht).ht_hash_2 = hash_2;
+        (*ht).ht_compare = hash_cmp;
+    }
+
+    #[test]
+    fn hash_init_matches_unsafe_oracle() {
+        for size in [0u64, 1, 4, 7, 8, 500, 1000, 8000] {
+            // Start from garbage counters so every field must be overwritten.
+            let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+            for ht in &mut tables {
+                ht.ht_fill = 99;
+                ht.ht_collisions = 7;
+                ht.ht_lookups = 11;
+                ht.ht_rehashes = 3;
+                ht.ht_in_map = 1;
+            }
+            let [a, b] = &mut tables;
+            unsafe {
+                hash_init(
+                    a,
+                    size,
+                    Some(test_hash_1),
+                    Some(test_hash_2),
+                    Some(test_cmp),
+                );
+                hash_init_unsafe_oracle(
+                    b,
+                    size,
+                    Some(test_hash_1),
+                    Some(test_hash_2),
+                    Some(test_cmp),
+                );
+            }
+            assert_eq!(
+                table_snapshot(a, &[]),
+                table_snapshot(b, &[]),
+                "size={size}"
+            );
+            assert_eq!(a.ht_in_map(), b.ht_in_map(), "size={size}");
+            assert_eq!(a.ht_hash_1, b.ht_hash_1);
+            assert_eq!(a.ht_hash_2, b.ht_hash_2);
+            assert_eq!(a.ht_compare, b.ht_compare);
+            for ht in &mut tables {
+                unsafe { hash_free(ht, 0) };
+            }
         }
     }
 
