@@ -79,40 +79,52 @@ impl MakefileReader {
     }
 }
 
+/// Split the next logical line out of an in-memory makefile string.
+///
+/// `buf` is the whole string (without its trailing NUL) and the line starts at
+/// `start`. The first newline that is not escaped by an odd run of
+/// backslashes is overwritten with NUL, and the offset just past it (where
+/// the next line starts) is returned. If the line runs to the end of the
+/// string, `buf.len() + 1` is returned so the next call reports end of input.
+fn split_string_line(buf: &mut [u8], start: usize) -> usize {
+    let mut bol = start;
+    while let Some(nl) = buf[bol..].iter().position(|&b| b == b'\n') {
+        let eol = bol + nl;
+        let backslashes = buf[bol..eol]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if backslashes % 2 == 0 {
+            buf[eol] = 0;
+            return eol + 1;
+        }
+        bol = eol + 1;
+    }
+    buf.len() + 1
+}
+
+/// Read the next logical line from an in-memory (`fp`-less) `EBuffer`.
+///
+/// On success `buffer` points at the NUL-terminated line, `bufnext` at the
+/// start of the following one, and 0 is returned; -1 means end of input.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `ebuf` must point to a valid `EBuffer` whose `bufstart` is valid for reads
+/// and writes of `size` bytes, and whose `bufnext` lies within
+/// `bufstart..=bufstart + size + 1`.
 pub unsafe fn readstring(ebuf: *mut EBuffer) -> ::core::ffi::c_long {
-    let mut eol: *mut ::core::ffi::c_char;
-    if (*ebuf).bufnext >= (*ebuf).bufstart.add((*ebuf).size) {
-        return -1_i32 as ::core::ffi::c_long;
+    let ebuf = &mut *ebuf;
+    let next = ebuf.bufnext.addr().wrapping_sub(ebuf.bufstart.addr());
+    if next >= ebuf.size {
+        return -1;
     }
-    (*ebuf).buffer = (*ebuf).bufnext;
-    eol = (*ebuf).buffer;
-    loop {
-        let mut backslash: i32 = 0;
-        let bol: *const ::core::ffi::c_char = eol;
-        let mut p: *const ::core::ffi::c_char;
-        eol = strchr(eol, '\n' as i32);
-        p = eol;
-        if eol.is_null() {
-            (*ebuf).bufnext = (*ebuf).bufstart.add((*ebuf).size).add(1);
-            return 0;
-        }
-        while p > bol && {
-            p = p.offset(-1_i32 as isize);
-            *p as i32 == '\\' as i32
-        } {
-            backslash = (backslash == 0) as i32;
-        }
-        if backslash == 0 {
-            break;
-        }
-        eol = eol.offset(1_i32 as isize);
-    }
-    *eol = 0;
-    (*ebuf).bufnext = eol.offset(1_i32 as isize);
+    ebuf.buffer = ebuf.bufnext;
+    // `bufstart` holds `size` initialized bytes (the caller's string minus its
+    // NUL), and nothing else references them while the line is split.
+    let buf = std::slice::from_raw_parts_mut(ebuf.bufstart.cast::<u8>(), ebuf.size);
+    ebuf.bufnext = ebuf.bufstart.wrapping_add(split_string_line(buf, next));
     0
 }
 /// Read one logical makefile line (backslash-newline continuations joined,
@@ -389,5 +401,113 @@ mod readline_unsafe_oracle {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The c2rust `readstring`, preserved verbatim as a differential oracle.
+    unsafe fn readstring_unsafe_oracle(ebuf: *mut EBuffer) -> ::core::ffi::c_long {
+        let mut eol: *mut ::core::ffi::c_char;
+        if (*ebuf).bufnext >= (*ebuf).bufstart.add((*ebuf).size) {
+            return -1_i32 as ::core::ffi::c_long;
+        }
+        (*ebuf).buffer = (*ebuf).bufnext;
+        eol = (*ebuf).buffer;
+        loop {
+            let mut backslash: i32 = 0;
+            let bol: *const ::core::ffi::c_char = eol;
+            let mut p: *const ::core::ffi::c_char;
+            eol = strchr(eol, '\n' as i32);
+            p = eol;
+            if eol.is_null() {
+                (*ebuf).bufnext = (*ebuf).bufstart.add((*ebuf).size).add(1);
+                return 0;
+            }
+            while p > bol && {
+                p = p.offset(-1_i32 as isize);
+                *p as i32 == '\\' as i32
+            } {
+                backslash = (backslash == 0) as i32;
+            }
+            if backslash == 0 {
+                break;
+            }
+            eol = eol.offset(1_i32 as isize);
+        }
+        *eol = 0;
+        (*ebuf).bufnext = eol.offset(1_i32 as isize);
+        0
+    }
+
+    /// Every (return value, line start, next start) the reader produces,
+    /// plus the buffer contents once input is exhausted.
+    fn drive(
+        input: &[u8],
+        read: unsafe fn(*mut EBuffer) -> ::core::ffi::c_long,
+    ) -> (Vec<(::core::ffi::c_long, usize, usize)>, Vec<u8>) {
+        let mut storage = input.to_vec();
+        storage.push(0);
+        let start = storage.as_mut_ptr().cast::<::core::ffi::c_char>();
+        let mut ebuf = EBuffer {
+            buffer: start,
+            bufnext: start,
+            bufstart: start,
+            size: input.len(),
+            fp: ::core::ptr::null_mut(),
+            floc: Floc {
+                filenm: None,
+                lineno: 0,
+                offset: 0,
+            },
+        };
+        let mut steps = Vec::new();
+        loop {
+            // SAFETY: `ebuf` describes `storage`, NUL-terminated at `size`.
+            let r = unsafe { read(&raw mut ebuf) };
+            steps.push((
+                r,
+                ebuf.buffer.addr() - start.addr(),
+                ebuf.bufnext.addr() - start.addr(),
+            ));
+            if r < 0 {
+                break;
+            }
+        }
+        (steps, storage)
+    }
+
+    #[test]
+    fn readstring_matches_unsafe_oracle() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"a",
+            b"a\n",
+            b"a\nb",
+            b"a\nb\n",
+            b"\n\n\n",
+            b"x = 1 \\\n  2\ny\n",
+            b"x \\\\\ny\n",
+            b"x \\\\\\\ny\nz",
+            b"\\\n\\\n",
+            b"tail \\",
+            b"all:\n\techo hi \\\n\t  there\n\nfoo: bar\n",
+        ];
+        for &case in cases {
+            let ours = drive(case, readstring);
+            let oracle = drive(case, readstring_unsafe_oracle);
+            assert_eq!(ours, oracle, "input {:?}", String::from_utf8_lossy(case));
+        }
+    }
+
+    #[test]
+    fn split_string_line_handles_continuations() {
+        let mut buf = b"a \\\nb\nc".to_vec();
+        assert_eq!(split_string_line(&mut buf, 0), 6);
+        assert_eq!(&buf, b"a \\\nb\0c");
+        assert_eq!(split_string_line(&mut buf, 6), 8);
     }
 }
