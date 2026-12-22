@@ -1928,7 +1928,7 @@ pub unsafe fn eval(
                                                 // `*const c_char` for the rest of `eval`.
                                                 pattern = strcache_add_bytes(ctx, &target[0].name);
                                                 pattern_percent =
-                                                    find_percent_cached(ctx, &raw mut pattern);
+                                                    find_percent_cached(ctx, &mut pattern);
                                                 if pattern_percent.is_null() {
                                                     return Err(fatal_err(
                                                         ctx,
@@ -2511,7 +2511,7 @@ unsafe fn record_target_var(
         name_buf.push(0);
         let mut name: *const ::core::ffi::c_char = name_buf.as_ptr() as *const ::core::ffi::c_char;
         let p: *mut PatternVar;
-        let percent: *const ::core::ffi::c_char = find_percent_cached(ctx, &raw mut name);
+        let percent: *const ::core::ffi::c_char = find_percent_cached(ctx, &mut name);
         if !percent.is_null() {
             // `create_pattern_var` stores the `target`/`suffix` pointers
             // verbatim (it does not copy), so they must point into persistent
@@ -2992,7 +2992,7 @@ unsafe fn record_files(
         v
     };
     let mut name: *const ::core::ffi::c_char = name_buf.as_ptr() as *const ::core::ffi::c_char;
-    let implicit_percent: *const ::core::ffi::c_char = find_percent_cached(ctx, &raw mut name);
+    let implicit_percent: *const ::core::ffi::c_char = find_percent_cached(ctx, &mut name);
 
     // Build the recipe (the former `*mut Commands`) as an idiomatic `Recipe`.
     let recipe: Option<crate::recipe::Recipe> = if commands_idx > 0 {
@@ -3075,7 +3075,7 @@ unsafe fn record_files(
             nb.push(0);
             let mut np: *const ::core::ffi::c_char =
                 strcache_add(ctx, nb.as_ptr() as *const ::core::ffi::c_char);
-            let ip = find_percent_cached(ctx, &raw mut np);
+            let ip = find_percent_cached(ctx, &mut np);
             if ip.is_null() {
                 return Err(crate::output::fatal_err(
                     ctx,
@@ -3337,7 +3337,7 @@ unsafe fn record_files(
             v
         };
         name = name_buf.as_ptr() as *const ::core::ffi::c_char;
-        if !find_percent_cached(ctx, &raw mut name).is_null() {
+        if !find_percent_cached(ctx, &mut name).is_null() {
             error(
                 ctx,
                 flocp,
@@ -3481,36 +3481,35 @@ unsafe fn unescape_char(string: *mut ::core::ffi::c_char, c: u8) {
 pub unsafe fn find_percent(pattern: *mut ::core::ffi::c_char) -> *mut ::core::ffi::c_char {
     find_char_unquote(pattern, b'%')
 }
+/// Find the first unquoted `%` in the interned string `*string`.
+///
+/// If the `%` is escaped, the backslashes are collapsed into a new interned
+/// string and `*string` is updated to point at it. Returns a pointer to the
+/// `%` inside `*string`, or null if there is none.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `*string` must point to a valid NUL-terminated string that outlives the
+/// returned pointer (in practice, a `strcache` entry, which is never freed).
 pub unsafe fn find_percent_cached(
     ctx: &crate::execctx::ExecContext,
-    string: *mut *const ::core::ffi::c_char,
+    string: &mut *const ::core::ffi::c_char,
 ) -> *const ::core::ffi::c_char {
     let s = ::std::ffi::CStr::from_ptr(*string).to_bytes();
     match crate::parser::find_percent_cached(s) {
-        // No rewrite: the `%` (if any) is returned as a pointer into the
-        // unchanged interned string.
-        crate::parser::FindPercentCached::AsIs(None) => ::core::ptr::null::<::core::ffi::c_char>(),
-        crate::parser::FindPercentCached::AsIs(Some(i)) => {
-            ::core::slice::from_raw_parts(*string as *const u8, s.len())[i..].as_ptr()
-                as *const ::core::ffi::c_char
+        // No rewrite: the `%` (if any) points into the unchanged string.
+        crate::parser::FindPercentCached::AsIs(idx) => {
+            idx.map_or(::core::ptr::null(), |i| s[i..].as_ptr().cast())
         }
-        // Escaped `%`: intern the collapsed copy, update the caller's pointer,
-        // and map the percent index back into the interned string.
+        // Escaped `%`: intern the collapsed copy (up to its NUL), update the
+        // caller's pointer, and point at the `%` inside the interned string.
         crate::parser::FindPercentCached::Collapsed { buf, idx } => {
-            let cached = strcache_add(ctx, buf.as_ptr() as *const ::core::ffi::c_char);
-            *string = cached;
-            match idx {
-                Some(i) => ::core::slice::from_raw_parts(
-                    cached as *const u8,
-                    strlen(cached) as size_t,
-                )[i..]
-                    .as_ptr() as *const ::core::ffi::c_char,
-                None => ::core::ptr::null::<::core::ffi::c_char>(),
-            }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let cached = crate::strcache::strcache_intern(ctx, &buf[..len]);
+            *string = cached.as_ptr();
+            idx.map_or(::core::ptr::null(), |i| {
+                cached.to_bytes()[i..].as_ptr().cast()
+            })
         }
     }
 }
@@ -4741,5 +4740,71 @@ mod enter_prereqs_vec_unsafe_oracle {
         assert_eq!(got[1].0, "x%");
         assert_eq!((got[1].1.as_deref(), got[1].2), (None, false));
         assert!(run(&["%"], Some(b""), true).is_empty());
+    }
+}
+#[cfg(test)]
+mod find_percent_cached_unsafe_oracle {
+    use super::*;
+
+    /// The pre-cleanup raw-pointer implementation, kept verbatim as an oracle.
+    unsafe fn find_percent_cached_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        string: *mut *const ::core::ffi::c_char,
+    ) -> *const ::core::ffi::c_char {
+        let s = ::std::ffi::CStr::from_ptr(*string).to_bytes();
+        match crate::parser::find_percent_cached(s) {
+            crate::parser::FindPercentCached::AsIs(None) => {
+                ::core::ptr::null::<::core::ffi::c_char>()
+            }
+            crate::parser::FindPercentCached::AsIs(Some(i)) => {
+                ::core::slice::from_raw_parts(*string as *const u8, s.len())[i..].as_ptr()
+                    as *const ::core::ffi::c_char
+            }
+            crate::parser::FindPercentCached::Collapsed { buf, idx } => {
+                let cached = strcache_add(ctx, buf.as_ptr() as *const ::core::ffi::c_char);
+                *string = cached;
+                match idx {
+                    Some(i) => ::core::slice::from_raw_parts(
+                        cached as *const u8,
+                        strlen(cached) as size_t,
+                    )[i..]
+                        .as_ptr() as *const ::core::ffi::c_char,
+                    None => ::core::ptr::null::<::core::ffi::c_char>(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        let inputs: &[&[u8]] = &[
+            b"",
+            b"abc",
+            b"%",
+            b"%abc",
+            b"a%b",
+            b"a\\%b",
+            b"a\\\\%b",
+            b"a\\\\\\%b",
+            b"a\\%b%c",
+            b"a\\%b\\%c",
+            b"\\%",
+            b"lib\\%.a(%.o)",
+        ];
+        for &input in inputs {
+            let orig = crate::strcache::strcache_intern(&ctx, input).as_ptr();
+            let mut new_s = orig;
+            let mut old_s = orig;
+            // SAFETY: `orig` is a NUL-terminated strcache entry that is never freed.
+            let (new_p, old_p) = unsafe {
+                (
+                    find_percent_cached(&ctx, &mut new_s),
+                    find_percent_cached_unsafe_oracle(&ctx, &raw mut old_s),
+                )
+            };
+            assert_eq!(new_s, old_s, "rewritten string for {input:?}");
+            assert_eq!(new_p, old_p, "percent pointer for {input:?}");
+        }
     }
 }
