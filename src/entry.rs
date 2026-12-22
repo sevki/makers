@@ -488,6 +488,21 @@ mod db_level_tests {
         assert_eq!(db_level(&ctx), DB_PRINT | DB_WHY);
         set_db_level(&ctx, DB_NONE);
     }
+
+    /// `SIGUSR1` toggles: off -> `DB_BASIC`, any nonzero mask -> off, as in
+    /// `main.c`'s `db_level = db_level ? DB_NONE : DB_BASIC`.
+    #[test]
+    fn debug_signal_handler_toggles() {
+        let ctx = super::install_default_exec_context_for_test();
+        set_db_level(ctx, DB_NONE);
+        super::debug_signal_handler(super::SIGUSR1);
+        assert_eq!(db_level(ctx), DB_BASIC);
+        super::debug_signal_handler(super::SIGUSR1);
+        assert_eq!(db_level(ctx), DB_NONE);
+        set_db_level(ctx, DB_JOBS | DB_WHY);
+        super::debug_signal_handler(super::SIGUSR1);
+        assert_eq!(db_level(ctx), DB_NONE);
+    }
 }
 /// Read-only `--keep-going` default: only referenced via `&raw const` as the
 /// option table's `default_value`, never written. Immutable removes a mutable
@@ -1627,26 +1642,21 @@ mod expand_command_line_file_tests {
         rec(&[b'.', b'/', b'x'], &mut Vec::new(), 8);
     }
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `SIGUSR1` handler: toggles debug output between off and `DB_BASIC`.
 ///
 /// Registered with `sigaction` (via `bsd_signal`) as the `SIGUSR1` handler,
 /// so it must be a C-ABI function.
-pub unsafe extern "C" fn debug_signal_handler(mut _sig: i32) {
+pub extern "C" fn debug_signal_handler(_sig: i32) {
     // Real kernel-invoked signal handler: it cannot take an `&ExecContext`
     // parameter, so it reaches `main_0`'s live context through the `CTX_PTR`
     // borrow channel, like `fatal_error_signal`'s cleanup helpers.
     with_exec_context(|ctx| {
-        set_db_level(
-            ctx,
-            if db_level(ctx) != 0 {
-                DB_NONE
-            } else {
-                DB_BASIC
-            },
-        );
+        let next = if db_level(ctx) == DB_NONE {
+            DB_BASIC
+        } else {
+            DB_NONE
+        };
+        set_db_level(ctx, next);
     });
 }
 /// # Safety
@@ -2678,10 +2688,7 @@ pub unsafe fn main_0(
             b"sigprocmask(SIG_SETMASK, SIGCHLD)\0" as *const u8 as *const ::core::ffi::c_char,
         ));
     }
-    let _ = bsd_signal(
-        SIGUSR1,
-        Some(debug_signal_handler as unsafe extern "C" fn(i32) -> ()),
-    );
+    let _ = bsd_signal(SIGUSR1, Some(debug_signal_handler));
     set_default_suffixes(&ctx, options)?;
     define_automatic_variables(&ctx)?;
     // Bound before the dereference rather than `?`-ed inside it, and reached
