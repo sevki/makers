@@ -1116,7 +1116,7 @@ mod tests {
         }
         assert!(a.ht_rehashes > 0, "test must exercise the rehash path");
         for ht in &mut tables {
-            unsafe { hash_free(ht, 0) };
+            unsafe { hash_free(ht, false) };
         }
     }
 
@@ -1173,7 +1173,7 @@ mod tests {
                 "count={count}"
             );
             for ht in &mut tables {
-                unsafe { hash_free(ht, 0) };
+                unsafe { hash_free(ht, false) };
             }
         }
     }
