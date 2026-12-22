@@ -2162,16 +2162,9 @@ pub fn f_mtime(
     } else {
         mtime = unsafe { name_mtime(ctx, name_ptr) };
         if mtime == NONEXISTENT_MTIME as uintmax_t && search && !ignore_vpath {
-            let mut name_0: *const ::core::ffi::c_char = unsafe {
-                vpath_search(
-                    ctx,
-                    name_ptr,
-                    &raw mut mtime,
-                    ::core::ptr::null_mut::<::core::ffi::c_uint>(),
-                    ::core::ptr::null_mut::<::core::ffi::c_uint>(),
-                )
-            }?
-            .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
+            let mut name_0: *const ::core::ffi::c_char =
+                unsafe { vpath_search(ctx, name_ptr, &raw mut mtime, None, None) }?
+                    .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
             let is_lib = name.len() >= 2 && name[0] == b'-' && name[1] == b'l';
             if !name_0.is_null()
                 || is_lib && {
@@ -2511,8 +2504,8 @@ unsafe fn library_search(
                     } else {
                         ::core::ptr::null_mut::<uintmax_t>()
                     },
-                    &raw mut vpath_index,
-                    &raw mut path_index,
+                    Some(&mut vpath_index),
+                    Some(&mut path_index),
                 )?
                 .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
                 if !f.is_null()

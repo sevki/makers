@@ -468,13 +468,13 @@ mod gpath_search_unsafe_oracle {
 /// Search the given `Vpath` list for a directory where `file` exists. If it
 /// is found, return the cached full pathname, storing the file's modtime
 /// into `*mtime_ptr` (when non-null) and the index of the matching search
-/// path into `*path_index` (when non-null). Returns `None` if not found.
+/// path into `path_index` (when given). Returns `None` if not found.
 unsafe fn selective_vpath_search(
     ctx: &crate::execctx::ExecContext,
     path: *mut Vpath,
     file: *const c_char,
     mut mtime_ptr: *mut uintmax_t,
-    path_index: *mut c_uint,
+    path_index: Option<&mut c_uint>,
 ) -> Result<Option<&'static CStr>, crate::build_result::BuildError> {
     let maxvpath = (*path).maxlen;
 
@@ -586,7 +586,7 @@ unsafe fn selective_vpath_search(
             if let Some(slot) = mtime_ptr.as_mut() {
                 *slot = UNKNOWN_MTIME;
             }
-            if let Some(slot) = path_index.as_mut() {
+            if let Some(slot) = path_index {
                 *slot = i as c_uint;
             }
             return Ok(Some(strcache_intern(ctx, &name_buf[..p + 1 + flen])));
@@ -628,59 +628,55 @@ fn lay_down_vpath_name(
 }
 
 /// Search the VPATH list whose pattern matches `file` for a directory where
-/// `file` exists. On success returns the cached full pathname and fills
-/// `*mtime_ptr`, `*vpath_index`, and `*path_index` as for
-/// [`selective_vpath_search`]; returns `None` if not found.
+/// `file` exists. On success returns the cached full pathname, fills
+/// `*mtime_ptr` and `path_index` as for [`selective_vpath_search`], and
+/// leaves in `vpath_index` the position of the matching `vpath` directive
+/// (one past the last directive when the general `VPATH` matched); returns
+/// `None` if not found.
 ///
 /// # Safety
-/// `file` must be a valid nul-terminated string; `mtime_ptr`, `vpath_index`,
-/// and `path_index` must each be null or valid for writes. When
-/// `vpath_index` is non-null, `path_index` must be non-null too.
+/// `file` must be a valid nul-terminated string and `mtime_ptr` must be null
+/// or valid for writes.
 pub unsafe fn vpath_search(
     ctx: &crate::execctx::ExecContext,
     file: *const c_char,
     mtime_ptr: *mut uintmax_t,
-    vpath_index: *mut c_uint,
-    path_index: *mut c_uint,
+    mut vpath_index: Option<&mut c_uint>,
+    mut path_index: Option<&mut c_uint>,
 ) -> Result<Option<&'static CStr>, crate::build_result::BuildError> {
-    // Absolute names need no vpath search.
-    let file_ref = file
-        .as_ref()
-        .expect("vpath_search requires a non-null file");
     let vpaths = ctx.vpaths.0.get();
     let general_vpath = ctx.general_vpath.0.get();
-    if *file_ref == '/' as c_char || (vpaths.is_null() && general_vpath.is_null()) {
+    // Absolute names need no vpath search.
+    if cstr_bytes(file).first() == Some(&b'/') || (vpaths.is_null() && general_vpath.is_null()) {
         return Ok(None);
     }
 
-    if !vpath_index.is_null() {
-        *vpath_index = 0;
-        // The contract pairs a non-null `vpath_index` with a non-null
-        // `path_index`; write through a checked reference so the deref is
-        // validated rather than assumed.
-        if let Some(slot) = path_index.as_mut() {
-            *slot = 0;
+    if let Some(vi) = vpath_index.as_deref_mut() {
+        *vi = 0;
+        if let Some(pi) = path_index.as_deref_mut() {
+            *pi = 0;
         }
     }
 
     let mut v = vpaths;
-    while !v.is_null() {
-        if pattern_matches((*v).pattern, (*v).percent, file) != 0 {
-            if let Some(p) = selective_vpath_search(ctx, v, file, mtime_ptr, path_index)? {
+    while let Some(vp) = v.as_ref() {
+        if pattern_matches(vp.pattern, vp.percent, file) != 0 {
+            if let Some(p) =
+                selective_vpath_search(ctx, v, file, mtime_ptr, path_index.as_deref_mut())?
+            {
                 return Ok(Some(p));
             }
         }
-        if !vpath_index.is_null() {
-            *vpath_index += 1;
+        if let Some(vi) = vpath_index.as_deref_mut() {
+            *vi += 1;
         }
-        v = (*v).next;
+        v = vp.next;
     }
 
-    if !general_vpath.is_null() {
-        return selective_vpath_search(ctx, general_vpath, file, mtime_ptr, path_index);
+    if general_vpath.is_null() {
+        return Ok(None);
     }
-
-    Ok(None)
+    selective_vpath_search(ctx, general_vpath, file, mtime_ptr, path_index)
 }
 
 /// Print the data base of VPATH search paths.
@@ -730,6 +726,71 @@ unsafe fn print_search_path(path: *const Vpath) {
             PATH_SEPARATOR_CHAR as u8
         };
         crate::output::trace_parts(&[CStr::from_ptr(entry).to_bytes(), &[sep]]);
+    }
+}
+
+#[cfg(test)]
+mod vpath_search_tests {
+    use {super::*, std::ffi::CString};
+
+    /// `vpath_index` counts the directives walked before the hit and
+    /// `path_index` names the directory within the matching directive; a miss
+    /// leaves `vpath_index` one past the last directive.
+    #[test]
+    fn reports_vpath_and_path_indices() {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let root = std::env::temp_dir().join(format!("vpath_search_idx_{}", std::process::id()));
+        let (da, db1, db2) = (root.join("a"), root.join("b1"), root.join("b2"));
+        for d in [&da, &db1, &db2] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(db2.join("hit.vsb"), b"").unwrap();
+        let directive = |pat: &str, dirs: String| {
+            let pattern = CString::new(pat).unwrap();
+            let dirpath = CString::new(dirs).unwrap();
+            // SAFETY: owned NUL-terminated strings, leaked into the vpath chain.
+            unsafe { construct_vpath_list(&ctx, pattern.into_raw(), dirpath.into_raw()) }.unwrap();
+        };
+        directive("%.vsa", da.to_str().unwrap().to_owned());
+        directive(
+            "%.vsb",
+            format!("{}:{}", db1.to_str().unwrap(), db2.to_str().unwrap()),
+        );
+
+        let search = |name: &str| {
+            let cname = CString::new(name).unwrap();
+            let (mut vi, mut pi) = (99, 99);
+            // SAFETY: NUL-terminated name; null mtime slot.
+            let found = unsafe {
+                vpath_search(
+                    &ctx,
+                    cname.as_ptr(),
+                    null_mut(),
+                    Some(&mut vi),
+                    Some(&mut pi),
+                )
+            }
+            .unwrap()
+            .map(|c| c.to_bytes().to_vec());
+            (found, vi, pi)
+        };
+
+        let (found, vi, pi) = search("hit.vsb");
+        let mut want = db2.to_str().unwrap().as_bytes().to_vec();
+        want.extend_from_slice(b"/hit.vsb");
+        assert_eq!(found, Some(want));
+        // `construct_vpath_list` pushes at the front (`build_vpath_lists`
+        // reverses later), so `%.vsb` is directive 0 here.
+        assert_eq!((vi, pi), (0, 1));
+
+        let (found, vi, pi) = search("miss.vsb");
+        assert_eq!((found, vi, pi), (None, 2, 0));
+
+        // Absolute names are never searched and leave the slots untouched.
+        let (found, vi, pi) = search("/hit.vsb");
+        assert_eq!((found, vi, pi), (None, 99, 99));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
