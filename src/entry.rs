@@ -1885,15 +1885,55 @@ fn program_basename(argv0: &[u8]) -> &[u8] {
 /// (empty when the buffer holds the empty string).
 fn cwd_buffer_path(buf: &[::core::ffi::c_char]) -> ::std::path::PathBuf {
     #[cfg(unix)]
-    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::ffi::OsStringExt;
     #[cfg(target_os = "wasi")]
-    use std::os::wasi::ffi::OsStrExt;
+    use std::os::wasi::ffi::OsStringExt;
     let bytes: Vec<u8> = buf
         .iter()
         .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
+        .map(|&c| c.to_ne_bytes()[0])
         .collect();
-    ::std::path::PathBuf::from(::std::ffi::OsStr::from_bytes(&bytes))
+    ::std::ffi::OsString::from_vec(bytes).into()
+}
+
+#[cfg(test)]
+mod cwd_buffer_path_tests {
+    use super::cwd_buffer_path;
+    use std::path::PathBuf;
+
+    fn buf_of(bytes: &[u8]) -> Vec<::core::ffi::c_char> {
+        bytes
+            .iter()
+            .map(|&b| ::core::ffi::c_char::from_ne_bytes([b]))
+            .collect()
+    }
+
+    #[test]
+    fn stops_at_first_nul() {
+        assert_eq!(
+            cwd_buffer_path(&buf_of(b"/tmp/dir\0junk\0")),
+            PathBuf::from("/tmp/dir")
+        );
+    }
+
+    #[test]
+    fn empty_string_is_empty_path() {
+        assert_eq!(cwd_buffer_path(&buf_of(b"\0/ignored")), PathBuf::new());
+        assert_eq!(cwd_buffer_path(&[]), PathBuf::new());
+    }
+
+    #[test]
+    fn unterminated_takes_whole_buffer() {
+        assert_eq!(cwd_buffer_path(&buf_of(b"/a/b")), PathBuf::from("/a/b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_high_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = cwd_buffer_path(&buf_of(b"/x\xff\x80y\0"));
+        assert_eq!(p.as_os_str().as_bytes(), b"/x\xff\x80y");
+    }
 }
 
 /// getcwd(3) via `std::env::current_dir`, copied into the fixed buffer the
