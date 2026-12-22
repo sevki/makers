@@ -14,7 +14,7 @@ use {
         stdio::FILE,
         strcache::strcache_add,
     },
-    libc::{__errno_location, close, free, remove, sprintf, strerror, strstr},
+    libc::{__errno_location, close, free, remove, sprintf, strerror},
     std::sync::atomic::Ordering,
 };
 extern "C" {
@@ -2198,26 +2198,17 @@ fn func_wordlist(
     }
     Ok(o)
 }
-fn func_findstring(
-    ctx: &crate::execctx::ExecContext,
-    mut o: *mut ::core::ffi::c_char,
-    argv: *mut *mut ::core::ffi::c_char,
-    _funcname: *const ::core::ffi::c_char,
-) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    // A safe `fn` still coerces to the function table's `unsafe fn` pointer; the
-    // only unsafe is the FFI. SAFETY: `argv[0]`/`argv[1]` are NUL-terminated C
-    // strings from the dispatcher (`findstring` has min = max = 2).
-    unsafe {
-        if !strstr(*argv.offset(1_i32 as isize), *argv.offset(0_i32 as isize)).is_null() {
-            o = variable_buffer_output(
-                ctx,
-                o,
-                *argv.offset(0_i32 as isize),
-                strlen(*argv.offset(0_i32 as isize)) as size_t,
-            );
-        }
+/// `$(findstring find,in)`: yields `find` if it occurs as a substring of `in`,
+/// otherwise nothing. An empty `find` is always found (as with `strstr`).
+/// Dispatched through the safe [`SafeFunc`] table (`findstring` has
+/// min = max = 2, so `args` always holds both arguments).
+fn func_findstring(_name: &[u8], args: &[&[u8]]) -> Vec<u8> {
+    let (find, text) = (args[0], args[1]);
+    if find.is_empty() || text.windows(find.len()).any(|w| w == find) {
+        find.to_vec()
+    } else {
+        Vec::new()
     }
-    Ok(o)
 }
 #[cfg(test)]
 mod filter_filterout_tests {
@@ -2542,18 +2533,21 @@ mod selection_tests {
     //! `*_unsafe_oracle` and driven through the real variable-output buffer
     //! against the converted safe handlers over the non-fatal (valid-argument)
     //! paths — the error paths call `fatal`, which aborts and cannot be unit
-    //! tested. The conversion is signature-only (moving `unsafe` from the `fn`
-    //! signature into blocks), so identical output confirms no behavioral drift.
+    //! tested. `func_word`/`func_wordlist` were signature-only conversions
+    //! (moving `unsafe` from the `fn` signature into blocks); `func_findstring`
+    //! is now a pure `SafeFunc` whose returned bytes are compared against what
+    //! the oracle writes into the buffer.
     use {
         super::{
             FmtArg, func_findstring, func_word, func_wordlist, make_lltoa, parse_numeric, size_t,
-            strlen, strstr, tokens, variable_buffer_output, word_span,
+            strlen, tokens, variable_buffer_output, word_span,
         },
         crate::{
             entry::initialize_stopchar_map,
             expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
             output::fatal,
         },
+        libc::strstr,
         std::ffi::{CString, c_char},
     };
 
@@ -2563,14 +2557,6 @@ mod selection_tests {
     // These shims bridge the two shapes. Every input this harness drives is a
     // valid, non-fatal one — the rejection paths are covered separately — so
     // `Ok` is the only reachable arm.
-    unsafe fn func_findstring_checked(
-        ctx: &crate::execctx::ExecContext,
-        o: *mut c_char,
-        argv: *mut *mut c_char,
-        name: *const c_char,
-    ) -> *mut c_char {
-        func_findstring(ctx, o, argv, name).expect("harness drives only valid inputs")
-    }
     unsafe fn func_word_checked(
         ctx: &crate::execctx::ExecContext,
         o: *mut c_char,
@@ -2745,13 +2731,17 @@ mod selection_tests {
             &[b"xaby", b"xaby"],
         ];
         for c in cases {
-            assert_matches(func_findstring_checked, func_findstring_unsafe_oracle, c);
+            let want = unsafe { emit(func_findstring_unsafe_oracle, c) };
+            assert_eq!(
+                func_findstring(b"findstring", c),
+                want,
+                "safe vs unsafe oracle diverged for args {c:?}"
+            );
         }
-        assert_eq!(
-            unsafe { emit(func_findstring_checked, &[b"ab", b"xaby"]) },
-            b"ab"
-        );
-        assert!(unsafe { emit(func_findstring_checked, &[b"z", b"xaby"]) }.is_empty());
+        assert_eq!(func_findstring(b"findstring", &[b"ab", b"xaby"]), b"ab");
+        assert!(func_findstring(b"findstring", &[b"z", b"xaby"]).is_empty());
+        assert!(func_findstring(b"findstring", &[b"ab", b""]).is_empty());
+        assert_eq!(func_findstring(b"findstring", &[b"", b""]), b"");
     }
 
     #[test]
@@ -4797,7 +4787,7 @@ const function_table_init: [FunctionTableEntry; 38] = [
     ft_entry(b"file\0", 1, 2, 1, func_file),
     ft_entry_safe(b"filter\0", 2, 2, 1, func_filter_filterout),
     ft_entry_safe(b"filter-out\0", 2, 2, 1, func_filter_filterout),
-    ft_entry(b"findstring\0", 2, 2, 1, func_findstring),
+    ft_entry_safe(b"findstring\0", 2, 2, 1, func_findstring),
     ft_entry_safe(b"firstword\0", 0, 1, 1, func_firstword),
     ft_entry(b"flavor\0", 0, 1, 1, func_flavor),
     ft_entry(b"foreach\0", 3, 3, 0, func_foreach),
