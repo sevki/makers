@@ -4165,7 +4165,7 @@ pub unsafe fn func_shell_base(
         free(*command_argv.offset(0_i32 as isize) as *mut ::core::ffi::c_void);
         free(command_argv as *mut ::core::ffi::c_void);
     }
-    free_childbase(&raw mut child);
+    free_childbase(&mut child);
     match rejected {
         Some(e) => Err(e),
         None => Ok(o),
