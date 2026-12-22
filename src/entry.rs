@@ -1,11 +1,11 @@
 #[cfg(target_family = "wasm")]
-use crate::compat::{stpcpy, ttyname};
+use crate::compat::ttyname;
 pub use crate::ffi_types::{
     __clock_t, __off_t, __off64_t, __pid_t, __sig_atomic_t, __uid_t, pid_t, sig_atomic_t, size_t,
     uintmax_t,
 };
 #[cfg(unix)]
-use libc::{stpcpy, ttyname};
+use libc::ttyname;
 use {
     crate::{
         default::{
@@ -2498,47 +2498,38 @@ pub unsafe fn main_0(
         1,
     )?;
     if !ctx.command_variables.0.get().is_null() {
-        let mut cv: *mut CommandVariable;
-        let mut v_1: *mut variable;
-        let mut len_0: size_t = 0;
-        let mut p: *mut ::core::ffi::c_char;
-        cv = ctx.command_variables.0.get();
-        while !cv.is_null() {
-            v_1 = (*cv).variable;
-            len_0 = len_0.wrapping_add((2 as size_t).wrapping_mul(strlen((*v_1).name)) as size_t);
-            if (*v_1).recursive() == 0 {
-                len_0 = len_0.wrapping_add(1);
-            }
-            len_0 = len_0.wrapping_add(1);
-            len_0 = len_0.wrapping_add((2 as size_t).wrapping_mul(strlen((*v_1).value)) as size_t);
-            len_0 = len_0.wrapping_add(1);
-            cv = (*cv).next;
-        }
         // Owned encoding scratch (was xmalloc + free); define_variable_in_set
         // copies the value, so the buffer is only needed locally.
-        let mut value_buf: Vec<u8> = Vec::with_capacity(len_0 as usize);
-        let value = value_buf.as_mut_ptr() as *mut ::core::ffi::c_char;
-        p = value;
-        cv = ctx.command_variables.0.get();
+        let mut value_buf: Vec<u8> = Vec::new();
+        let mut cv: *mut CommandVariable = ctx.command_variables.0.get();
         while !cv.is_null() {
-            v_1 = (*cv).variable;
-            p = quote_for_env(p, (*v_1).name);
+            let v_1: *mut variable = (*cv).variable;
+            quote_for_env(
+                &mut value_buf,
+                ::core::ffi::CStr::from_ptr((*v_1).name).to_bytes(),
+            );
             if (*v_1).recursive() == 0 {
-                let fresh42 = p;
-                p = p.offset(1_i32 as isize);
-                *fresh42 = ':' as i32 as ::core::ffi::c_char;
+                value_buf.push(b':');
             }
-            let fresh43 = p;
-            p = p.offset(1_i32 as isize);
-            *fresh43 = '=' as i32 as ::core::ffi::c_char;
-            p = quote_for_env(p, (*v_1).value);
-            let fresh44 = p;
-            p = p.offset(1_i32 as isize);
-            *fresh44 = ' ' as i32 as ::core::ffi::c_char;
+            value_buf.push(b'=');
+            quote_for_env(
+                &mut value_buf,
+                ::core::ffi::CStr::from_ptr((*v_1).value).to_bytes(),
+            );
+            value_buf.push(b' ');
             cv = (*cv).next;
         }
-        *p.offset(-1_i32 as isize) = 0;
-        crate::variable::define_named(&ctx, b"-*-command-variables-*-\0", value, o_automatic, 0)?;
+        // The list is non-empty, so the last byte is the trailing separator;
+        // it becomes the terminating NUL.
+        value_buf.pop();
+        value_buf.push(0);
+        crate::variable::define_named(
+            &ctx,
+            b"-*-command-variables-*-\0",
+            value_buf.as_ptr().cast::<::core::ffi::c_char>(),
+            o_automatic,
+            0,
+        )?;
         drop(value_buf);
         crate::variable::define_named(
             &ctx,
@@ -2680,40 +2671,35 @@ pub unsafe fn main_0(
     )?);
     if !options.eval_strings.borrow().is_empty() {
         let eval_strings = options.eval_strings.borrow();
-        let mut p_0: *mut ::core::ffi::c_char;
-        let mut endp: *mut ::core::ffi::c_char;
-        let mut len_1: size_t = (::core::mem::size_of::<[::core::ffi::c_char; 8]>() as size_t)
-            .wrapping_sub(1)
-            .wrapping_add(1)
-            .wrapping_mul(eval_strings.len() as size_t);
         for es in eval_strings.iter() {
             // Own a mutable, NUL-terminated copy of the eval string instead of
             // xstrdup + free: `eval_buffer` parses it in place (only shrinking
             // it), and the `Vec`'s Drop reclaims the buffer at end of scope —
             // RAII in place of the manual malloc/free pair.
             let mut owned: Vec<u8> = es.as_bytes_with_nul().to_vec();
-            len_1 = len_1.wrapping_add((2 as size_t).wrapping_mul((owned.len() - 1) as size_t));
             eval_buffer(
                 &ctx,
                 owned.as_mut_ptr() as *mut ::core::ffi::c_char,
                 ::core::ptr::null::<Floc>(),
             )?;
         }
-        let mut value_0_buf: Vec<u8> = Vec::with_capacity(len_1 as usize);
-        let value_0 = value_0_buf.as_mut_ptr() as *mut ::core::ffi::c_char;
-        endp = value_0;
-        p_0 = endp;
+        let mut value_0: Vec<u8> = Vec::new();
         for es in eval_strings.iter() {
-            p_0 = stpcpy(p_0, b"--eval=\0" as *const u8 as *const ::core::ffi::c_char);
-            p_0 = quote_for_env(p_0, es.as_ptr());
-            let fresh47 = p_0;
-            p_0 = p_0.offset(1_i32 as isize);
-            endp = fresh47;
-            *endp = ' ' as i32 as ::core::ffi::c_char;
+            value_0.extend_from_slice(b"--eval=");
+            quote_for_env(&mut value_0, es.as_bytes());
+            value_0.push(b' ');
         }
-        *endp = 0;
-        crate::variable::define_named(&ctx, b"-*-eval-flags-*-\0", value_0, o_automatic, 0)?;
-        drop(value_0_buf);
+        // Non-empty, so the trailing separator becomes the terminating NUL.
+        value_0.pop();
+        value_0.push(0);
+        crate::variable::define_named(
+            &ctx,
+            b"-*-eval-flags-*-\0",
+            value_0.as_ptr().cast::<::core::ffi::c_char>(),
+            o_automatic,
+            0,
+        )?;
+        drop(value_0);
     }
     let old_arg_job_slots: Option<u32> = options.arg_job_slots.get();
     options
@@ -4444,29 +4430,86 @@ unsafe fn decode_env_switches(
     }
     decode_switches(ctx, options, &tokens, origin)
 }
-unsafe extern "C" fn quote_for_env(
-    mut out: *mut ::core::ffi::c_char,
-    mut in_0: *const ::core::ffi::c_char,
-) -> *mut ::core::ffi::c_char {
-    while *in_0 as i32 != 0 {
-        if *in_0 as i32 == '$' as i32 {
-            let fresh29 = out;
-            out = out.offset(1_i32 as isize);
-            *fresh29 = '$' as i32 as ::core::ffi::c_char;
-        } else if stopchar_map()[*in_0 as ::core::ffi::c_uchar as usize] as i32 & 0x2_i32 != 0
-            || *in_0 as i32 == '\\' as i32
-        {
-            let fresh30 = out;
-            out = out.offset(1_i32 as isize);
-            *fresh30 = '\\' as i32 as ::core::ffi::c_char;
+/// `quote_for_env` from `main.c`: append `input` to `out`, doubling every `$`
+/// and backslash-escaping blanks and backslashes, so the word survives being
+/// re-read from `MAKEOVERRIDES` / `-*-eval-flags-*-` by a sub-make.
+fn quote_for_env(out: &mut Vec<u8>, input: &[u8]) {
+    for &c in input {
+        if c == b'$' {
+            out.push(b'$');
+        } else if i32::from(stopchar_map()[usize::from(c)]) & MAP_BLANK != 0 || c == b'\\' {
+            out.push(b'\\');
         }
-        let fresh31 = in_0;
-        in_0 = in_0.offset(1_i32 as isize);
-        let fresh32 = out;
-        out = out.offset(1_i32 as isize);
-        *fresh32 = *fresh31;
+        out.push(c);
     }
-    out
+}
+
+#[cfg(test)]
+mod quote_for_env_tests {
+    use super::{initialize_stopchar_map, quote_for_env, stopchar_map};
+
+    /// The original c2rust translation, kept verbatim as a differential
+    /// oracle for the safe `quote_for_env`.
+    unsafe extern "C" fn quote_for_env_unsafe_oracle(
+        mut out: *mut ::core::ffi::c_char,
+        mut in_0: *const ::core::ffi::c_char,
+    ) -> *mut ::core::ffi::c_char {
+        while *in_0 as i32 != 0 {
+            if *in_0 as i32 == '$' as i32 {
+                let fresh29 = out;
+                out = out.offset(1_i32 as isize);
+                *fresh29 = '$' as i32 as ::core::ffi::c_char;
+            } else if stopchar_map()[*in_0 as ::core::ffi::c_uchar as usize] as i32 & 0x2_i32 != 0
+                || *in_0 as i32 == '\\' as i32
+            {
+                let fresh30 = out;
+                out = out.offset(1_i32 as isize);
+                *fresh30 = '\\' as i32 as ::core::ffi::c_char;
+            }
+            let fresh31 = in_0;
+            in_0 = in_0.offset(1_i32 as isize);
+            let fresh32 = out;
+            out = out.offset(1_i32 as isize);
+            *fresh32 = *fresh31;
+        }
+        out
+    }
+
+    fn oracle(input: &[u8]) -> Vec<u8> {
+        let c_in = ::std::ffi::CString::new(input).unwrap();
+        let mut buf = vec![0u8; 2 * input.len() + 1];
+        let start = buf.as_mut_ptr().cast::<::core::ffi::c_char>();
+        // SAFETY: `buf` holds at least twice the input length, the most the
+        // oracle can write; `c_in` is NUL-terminated.
+        let end = unsafe { quote_for_env_unsafe_oracle(start, c_in.as_ptr()) };
+        let written = end as usize - start as usize;
+        buf.truncate(written);
+        buf
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        initialize_stopchar_map();
+        let all: Vec<u8> = (1..=255u8).collect();
+        let cases: [&[u8]; 9] = [
+            b"",
+            b"plain",
+            b"$(FOO) $$bar",
+            b"a b\tc",
+            b"back\\slash",
+            b"x=1 y=$z\\ \t",
+            b"\\$ \\",
+            b"--eval=all: ; @echo hi",
+            &all,
+        ];
+        for input in cases {
+            let mut out = b"prefix".to_vec();
+            quote_for_env(&mut out, input);
+            let mut expected = b"prefix".to_vec();
+            expected.extend_from_slice(&oracle(input));
+            assert_eq!(out, expected, "input {input:?}");
+        }
+    }
 }
 /// Drop the built-in suffix rules: free `.SUFFIXES`' builtin dependency chain
 /// and reset the `SUFFIXES` variable to empty. Split out of `disable_builtins`
