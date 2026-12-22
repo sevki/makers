@@ -447,19 +447,16 @@ pub unsafe fn unblock_all_sigs() {
     );
 }
 /// Build the `<file>:<line>` location label for a failed child's error message,
-/// or the static `<builtin>` when the recipe has no source location. Any heap
-/// buffer is pushed onto `allocations` so it outlives the `error()` call that
-/// reads it. Split out of `child_error`.
-fn child_error_label(floc: &Floc, allocations: &mut Vec<Vec<u8>>) -> *const ::core::ffi::c_char {
+/// or `<builtin>` when the recipe has no source location. Split out of
+/// `child_error`.
+fn child_error_label(floc: &Floc) -> Vec<u8> {
     let Some(filenm) = floc.filenm else {
-        return b"<builtin>\0" as *const u8 as *const ::core::ffi::c_char;
+        return b"<builtin>".to_vec();
     };
     let mut label = filenm.to_bytes().to_vec();
     label.push(b':');
     label.extend_from_slice(floc.lineno.wrapping_add(floc.offset).to_string().as_bytes());
-    label.push(0);
-    allocations.push(label);
-    allocations.last().unwrap().as_ptr() as *const ::core::ffi::c_char
+    label
 }
 
 /// The original `sprintf`-based body of [`child_error_label`], kept as the
@@ -639,88 +636,120 @@ fn entry_node(guard: &mut FileNode, entry: usize) -> &mut FileNode {
     }
 }
 
+/// The two halves of a failed child's error line, split around the signal
+/// description (which only libc's `strsignal` can produce).
+///
+/// `head` is `<pre>[<label>: <target>] ` plus, for a plain non-zero exit,
+/// `Error <code>`; `tail` is `<dump><post><smode>`. Both carry a trailing NUL so
+/// they can be handed to the `%s` formatter directly.
+#[derive(Debug, PartialEq, Eq)]
+struct ChildErrorParts {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+/// Build [`ChildErrorParts`] for a child that exited with `exit_code` or was
+/// killed by `exit_sig` (non-zero). `ignored` selects the `(ignored)` form used
+/// for `-`-prefixed recipe lines.
+fn child_error_parts(
+    label: &[u8],
+    target: &[u8],
+    exit_code: i32,
+    exit_sig: i32,
+    coredump: bool,
+    ignored: bool,
+    smode: &::core::ffi::CStr,
+) -> ChildErrorParts {
+    let (pre, post): (&[u8], &[u8]) = if ignored {
+        (b"", b" (ignored)")
+    } else {
+        (b"*** ", b"")
+    };
+    let dump: &[u8] = if exit_sig != 0 && coredump {
+        b" (core dumped)"
+    } else {
+        b""
+    };
+    // `%s` stops at the first NUL, so an embedded NUL in the name truncates it.
+    let target = target.split(|&b| b == 0).next().unwrap_or_default();
+
+    let mut head = Vec::new();
+    head.extend_from_slice(pre);
+    head.push(b'[');
+    head.extend_from_slice(label);
+    head.extend_from_slice(b": ");
+    head.extend_from_slice(target);
+    head.extend_from_slice(b"] ");
+    if exit_sig == 0 {
+        head.extend_from_slice(format!("Error {exit_code}").as_bytes());
+    }
+    head.push(0);
+
+    let mut tail = Vec::new();
+    tail.extend_from_slice(dump);
+    tail.extend_from_slice(post);
+    tail.extend_from_slice(smode.to_bytes_with_nul());
+    ChildErrorParts { head, tail }
+}
+
+/// Report a failed (or ignored-failure) recipe command for `child`.
+///
+/// # Safety
+///
+/// Calls libc `strsignal` and the printf-style [`error`]; `child` must be the
+/// live child whose command just finished.
 unsafe fn child_error(
     ctx: &crate::execctx::ExecContext,
-    child: *mut Child,
+    child: &mut Child,
     exit_code: i32,
     exit_sig: i32,
     coredump: i32,
     ignored: i32,
 ) {
-    let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
-    let mut pre: *const ::core::ffi::c_char = b"*** \0" as *const u8 as *const ::core::ffi::c_char;
-    let mut post: *const ::core::ffi::c_char = b"\0" as *const u8 as *const ::core::ffi::c_char;
-    let mut dump: *const ::core::ffi::c_char = b"\0" as *const u8 as *const ::core::ffi::c_char;
-    let cmd_offset = ((*child).command_line as u64).saturating_sub(1);
-    let floc = recipe_floc(ctx, (*child).file, cmd_offset);
-    let name_buf = file_name_cstr(ctx, (*child).file);
-    let f_name: *const ::core::ffi::c_char = name_buf.as_ptr() as *const ::core::ffi::c_char;
-    let mut smode: Option<&::core::ffi::CStr> = None;
-    let l: size_t;
-    if ignored != 0 && crate::entry::opt_run_silent(ctx) {
+    let ignored = ignored != 0;
+    if ignored && crate::entry::opt_run_silent(ctx) {
         return;
     }
-    if exit_sig != 0 && coredump != 0 {
-        dump = b" (core dumped)\0" as *const u8 as *const ::core::ffi::c_char;
-    }
-    if ignored != 0 {
-        pre = b"\0" as *const u8 as *const ::core::ffi::c_char;
-        post = b" (ignored)\0" as *const u8 as *const ::core::ffi::c_char;
-    }
-    let nm = child_error_label(&floc, &mut alloca_allocations);
-    l = strlen(pre)
-        .wrapping_add(strlen(nm))
-        .wrapping_add(strlen(f_name))
-        .wrapping_add(strlen(post)) as size_t;
-    if let Some(label) = crate::shuffle::get_mode(ctx) {
-        let mut buf = format!(" shuffle={}", label).into_bytes();
-        buf.push(0);
-        alloca_allocations.push(buf);
-        smode = Some(
-            ::core::ffi::CStr::from_bytes_with_nul(alloca_allocations.last().unwrap())
-                .expect("shuffle label is NUL-terminated with no interior NUL"),
-        );
-    }
-    set_output_context(if (*child).output.syncout() as i32 != 0 {
-        &raw mut (*child).output
+    // `usize` always fits in `u64` on supported targets, so this never saturates.
+    let cmd_offset = u64::try_from(child.command_line.saturating_sub(1)).unwrap_or(u64::MAX);
+    let floc = recipe_floc(ctx, child.file, cmd_offset);
+    let label = child_error_label(&floc);
+    let name_buf = file_name_cstr(ctx, child.file);
+    let smode = crate::shuffle::get_mode(ctx).map(|mode| {
+        ::std::ffi::CString::new(format!(" shuffle={mode}"))
+            .expect("shuffle label has no interior NUL")
+    });
+    let parts = child_error_parts(
+        &label,
+        &name_buf,
+        exit_code,
+        exit_sig,
+        coredump != 0,
+        ignored,
+        smode_or_empty(smode.as_deref()),
+    );
+    set_output_context(if child.output.syncout() != 0 {
+        &raw mut child.output
     } else {
         ::core::ptr::null_mut::<output>()
     });
     show_goal_error(ctx);
-    if exit_sig == 0 {
-        error(
-            ctx,
-            NILF,
-            l.wrapping_add(INTSTR_LENGTH),
-            b"%s[%s: %s] Error %d%s%s\0" as *const u8 as *const ::core::ffi::c_char,
-            &[
-                FmtArg::Str((pre) as *const ::core::ffi::c_char),
-                FmtArg::Str((nm) as *const ::core::ffi::c_char),
-                FmtArg::Str((f_name) as *const ::core::ffi::c_char),
-                FmtArg::Int((exit_code) as i64),
-                FmtArg::Str((post) as *const ::core::ffi::c_char),
-                FmtArg::Str(smode_or_empty(smode).as_ptr()),
-            ],
-        );
+    let signal_desc = if exit_sig == 0 {
+        c"".as_ptr()
     } else {
-        let s: *const ::core::ffi::c_char = strsignal(exit_sig);
-        error(
-            ctx,
-            NILF,
-            l.wrapping_add(strlen(s) as size_t)
-                .wrapping_add(strlen(dump) as size_t),
-            b"%s[%s: %s] %s%s%s%s\0" as *const u8 as *const ::core::ffi::c_char,
-            &[
-                FmtArg::Str((pre) as *const ::core::ffi::c_char),
-                FmtArg::Str((nm) as *const ::core::ffi::c_char),
-                FmtArg::Str((f_name) as *const ::core::ffi::c_char),
-                FmtArg::Str((s) as *const ::core::ffi::c_char),
-                FmtArg::Str((dump) as *const ::core::ffi::c_char),
-                FmtArg::Str((post) as *const ::core::ffi::c_char),
-                FmtArg::Str(smode_or_empty(smode).as_ptr()),
-            ],
-        );
-    }
+        strsignal(exit_sig).cast_const()
+    };
+    error(
+        ctx,
+        NILF,
+        0,
+        c"%s%s%s".as_ptr(),
+        &[
+            FmtArg::Str(parts.head.as_ptr().cast()),
+            FmtArg::Str(signal_desc),
+            FmtArg::Str(parts.tail.as_ptr().cast()),
+        ],
+    );
     set_output_context(::core::ptr::null_mut::<output>());
 }
 /// Number of children reaped by the `SIGCHLD` handler and not yet processed
@@ -1031,7 +1060,7 @@ pub unsafe fn reap_children(
         dontcare = (*c).dontcare() as i32;
         if child_failed != 0 && (*c).noerror() == 0 && !crate::entry::opt_ignore_errors(ctx) {
             if dontcare == 0 && child_failed == MAKE_FAILURE {
-                child_error(ctx, c, exit_code, exit_sig, coredump, 0);
+                child_error(ctx, &mut *c, exit_code, exit_sig, coredump, 0);
             }
             set_file_update_status_entry(
                 ctx,
@@ -1060,7 +1089,7 @@ pub unsafe fn reap_children(
             }
         } else {
             if child_failed != 0 {
-                child_error(ctx, c, exit_code, exit_sig, coredump, 1);
+                child_error(ctx, &mut *c, exit_code, exit_sig, coredump, 1);
                 child_failed = 0;
             }
             if job_next_command(c) != 0 {
@@ -3747,7 +3776,11 @@ mod collapse_dollar_refs_tests {
 #[cfg(test)]
 mod child_error_helper_tests {
     use {
-        super::{Floc, child_error_label, child_error_label_unsafe_oracle, smode_or_empty},
+        super::{
+            Floc, child_error_label, child_error_label_unsafe_oracle, child_error_parts,
+            smode_or_empty,
+        },
+        crate::output::{FmtArg, vformat_into},
         std::ffi::{CStr, CString},
     };
 
@@ -3801,15 +3834,10 @@ mod child_error_helper_tests {
             lineno: 0,
             offset: 0,
         };
-        let mut allocations: Vec<Vec<u8>> = Vec::new();
-        let label = child_error_label(&fl, &mut allocations);
-        let label = unsafe { CStr::from_ptr(label) };
-        assert_eq!(label.to_bytes(), b"<builtin>");
-        assert!(allocations.is_empty(), "builtin path allocates nothing");
+        assert_eq!(child_error_label(&fl), b"<builtin>");
     }
 
-    /// With a source file, the label is `<file>:<lineno+offset>` and lives in an
-    /// owned buffer tracked by `allocations`.
+    /// With a source file, the label is `<file>:<lineno+offset>`.
     #[test]
     fn label_formats_file_and_line() {
         let fl = Floc {
@@ -3818,11 +3846,7 @@ mod child_error_helper_tests {
             lineno: 10,
             offset: 2,
         };
-        let mut allocations: Vec<Vec<u8>> = Vec::new();
-        let label = child_error_label(&fl, &mut allocations);
-        let label = unsafe { CStr::from_ptr(label) };
-        assert_eq!(label.to_bytes(), b"Makefile:12");
-        assert_eq!(allocations.len(), 1, "formatted label owns one buffer");
+        assert_eq!(child_error_label(&fl), b"Makefile:12");
     }
 
     /// The safe label matches the preserved `sprintf` oracle byte for byte,
@@ -3842,15 +3866,130 @@ mod child_error_helper_tests {
                 lineno,
                 offset,
             };
-            let (mut a, mut b): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
-            let safe = unsafe { CStr::from_ptr(child_error_label(&fl, &mut a)) };
+            let mut b: Vec<Vec<u8>> = Vec::new();
+            let safe = child_error_label(&fl);
             let oracle = unsafe { CStr::from_ptr(child_error_label_unsafe_oracle(&fl, &mut b)) };
-            assert_eq!(
-                safe.to_bytes(),
-                oracle.to_bytes(),
-                "{filenm:?} {lineno} {offset}"
-            );
+            assert_eq!(safe, oracle.to_bytes(), "{filenm:?} {lineno} {offset}");
         }
+    }
+
+    /// The pre-cleanup `child_error` message formatting, preserved as an
+    /// oracle: the two original printf formats and their argument lists,
+    /// rendered through the same formatter `error()` uses.
+    fn child_error_message_unsafe_oracle(
+        names: (&CStr, &CStr),
+        status: (i32, i32, i32, i32),
+        smode: &CStr,
+        signal_desc: &CStr,
+    ) -> Vec<u8> {
+        let (nm, f_name) = names;
+        let (exit_code, exit_sig, coredump, ignored) = status;
+        let mut pre: *const ::core::ffi::c_char =
+            b"*** \0" as *const u8 as *const ::core::ffi::c_char;
+        let mut post: *const ::core::ffi::c_char = b"\0" as *const u8 as *const ::core::ffi::c_char;
+        let mut dump: *const ::core::ffi::c_char = b"\0" as *const u8 as *const ::core::ffi::c_char;
+        if exit_sig != 0 && coredump != 0 {
+            dump = b" (core dumped)\0" as *const u8 as *const ::core::ffi::c_char;
+        }
+        if ignored != 0 {
+            pre = b"\0" as *const u8 as *const ::core::ffi::c_char;
+            post = b" (ignored)\0" as *const u8 as *const ::core::ffi::c_char;
+        }
+        let mut out = Vec::new();
+        unsafe {
+            if exit_sig == 0 {
+                vformat_into(
+                    &mut out,
+                    b"%s[%s: %s] Error %d%s%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[
+                        FmtArg::Str(pre),
+                        FmtArg::Str(nm.as_ptr()),
+                        FmtArg::Str(f_name.as_ptr()),
+                        FmtArg::Int((exit_code) as i64),
+                        FmtArg::Str(post),
+                        FmtArg::Str(smode.as_ptr()),
+                    ],
+                );
+            } else {
+                vformat_into(
+                    &mut out,
+                    b"%s[%s: %s] %s%s%s%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[
+                        FmtArg::Str(pre),
+                        FmtArg::Str(nm.as_ptr()),
+                        FmtArg::Str(f_name.as_ptr()),
+                        FmtArg::Str(signal_desc.as_ptr()),
+                        FmtArg::Str(dump),
+                        FmtArg::Str(post),
+                        FmtArg::Str(smode.as_ptr()),
+                    ],
+                );
+            }
+        }
+        out
+    }
+
+    /// The split head/signal/tail rendering matches the original two-format
+    /// message byte for byte across exit codes, signals, core dumps, ignored
+    /// failures, and shuffle modes.
+    #[test]
+    fn child_error_parts_match_the_original_formats() {
+        let signal_desc = c"Killed";
+        for (label, name) in [(c"<builtin>", c"all"), (c"Makefile:12", c"sub/out.o")] {
+            for smode in [c"", c" shuffle=reverse"] {
+                for (exit_code, exit_sig, coredump) in [
+                    (2, 0, 0),
+                    (-1, 0, 1),
+                    (0, 9, 0),
+                    (0, 11, 1),
+                    (i32::MAX, 0, 0),
+                ] {
+                    for ignored in [0, 1] {
+                        let parts = child_error_parts(
+                            label.to_bytes(),
+                            name.to_bytes_with_nul(),
+                            exit_code,
+                            exit_sig,
+                            coredump != 0,
+                            ignored != 0,
+                            smode,
+                        );
+                        let desc = if exit_sig == 0 { c"" } else { signal_desc };
+                        let mut safe = Vec::new();
+                        unsafe {
+                            vformat_into(
+                                &mut safe,
+                                c"%s%s%s".as_ptr(),
+                                &[
+                                    FmtArg::Str(parts.head.as_ptr().cast()),
+                                    FmtArg::Str(desc.as_ptr()),
+                                    FmtArg::Str(parts.tail.as_ptr().cast()),
+                                ],
+                            );
+                        }
+                        let oracle = child_error_message_unsafe_oracle(
+                            (label, name),
+                            (exit_code, exit_sig, coredump, ignored),
+                            smode,
+                            signal_desc,
+                        );
+                        assert_eq!(
+                            String::from_utf8_lossy(&safe),
+                            String::from_utf8_lossy(&oracle),
+                            "{label:?} {name:?} {exit_code} {exit_sig} {coredump} {ignored} {smode:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A target name with an embedded NUL is truncated there, as `%s` would.
+    #[test]
+    fn child_error_parts_truncate_name_at_nul() {
+        let parts = child_error_parts(b"<builtin>", b"ab\0cd\0", 1, 0, false, false, c"");
+        assert_eq!(parts.head, b"*** [<builtin>: ab] Error 1\0");
+        assert_eq!(parts.tail, b"\0");
     }
 }
 
