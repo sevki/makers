@@ -923,69 +923,46 @@ pub unsafe fn undefine_variable_in_set(
     }
     Ok(())
 }
+/// Resolve a `special` variable at lookup time.
+///
+/// The only special variable with a computed value is `.VARIABLES`: when the
+/// global set has changed since the last rebuild, its value is replaced by
+/// the space-separated names of every live global variable (in hash-table
+/// order). Any other variable — or an unchanged set — is returned as is.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `var` must point at a live variable record whose `name` is a
+/// NUL-terminated string and whose `value` is null or a `malloc`-owned
+/// allocation, and the context's global variable set must be initialized
+/// and not mutated for the duration of the call.
 pub unsafe fn lookup_special_var(ctx: &ExecContext, var: *mut variable) -> *mut variable {
-    if variable_changenum(ctx)
-        != ctx
-            .last_changenum
-            .0
-            .load(::std::sync::atomic::Ordering::Relaxed)
-        && (*(*var).name as i32
-            == *(b".VARIABLES\0" as *const u8 as *const ::core::ffi::c_char) as i32
-            && (*(*var).name as i32 == 0
-                || strcmp(
-                    (*var).name.offset(1_i32 as isize),
-                    (b".VARIABLES\0" as *const u8 as *const ::core::ffi::c_char)
-                        .offset(1_i32 as isize),
-                ) == 0))
+    use ::std::sync::atomic::Ordering::Relaxed;
+    let changenum = variable_changenum(ctx);
+    if changenum == ctx.last_changenum.0.load(Relaxed)
+        || ::core::ffi::CStr::from_ptr((*var).name).to_bytes() != b".VARIABLES"
     {
-        let mut max: size_t = (strlen((*var).value) as size_t)
-            .wrapping_div(500)
-            .wrapping_add(1)
-            .wrapping_mul(500);
-        let mut len: size_t;
-        let mut p: *mut ::core::ffi::c_char;
-        let gvs = ctx.variable_globals.global_variable_set.as_ptr();
-        let mut vp: *mut *mut variable = (*gvs).table.ht_vec as *mut *mut variable;
-        let end: *mut *mut variable = vp.offset((*gvs).table.ht_size as isize);
-        (*var).value =
-            xrealloc((*var).value as *mut ::core::ffi::c_void, max) as *mut ::core::ffi::c_char;
-        p = (*var).value;
-        len = 0;
-        while vp < end {
-            if !((*vp).is_null()
-                || *vp as *mut ::core::ffi::c_void == hash_deleted_item as *mut ::core::ffi::c_void)
-            {
-                let v: *mut variable = *vp;
-                let l: i32 = (*v).length as i32;
-                len = len.wrapping_add((l + 1) as size_t);
-                if len > max {
-                    let off: size_t = p.offset_from((*var).value) as ::core::ffi::c_long as size_t;
-                    max = max.wrapping_add((((l + 1) / 500 + 1) * 500) as size_t);
-                    (*var).value = xrealloc((*var).value as *mut ::core::ffi::c_void, max)
-                        as *mut ::core::ffi::c_char;
-                    p = (*var).value.offset(off as isize) as *mut ::core::ffi::c_char;
-                }
-                p = mempcpy(
-                    p as *mut ::core::ffi::c_void,
-                    (*v).name as *const ::core::ffi::c_void,
-                    l as size_t,
-                ) as *mut ::core::ffi::c_char;
-                let fresh4 = p;
-                p = p.offset(1_i32 as isize);
-                *fresh4 = ' ' as i32 as ::core::ffi::c_char;
-            }
-            vp = vp.offset(1_i32 as isize);
-        }
-        *p.offset(-(1_i32 as isize)) = 0;
-        ctx.last_changenum.0.store(
-            variable_changenum(ctx),
-            ::std::sync::atomic::Ordering::Relaxed,
-        );
+        return var;
     }
+    // Only shared borrows of the table are taken while the names are
+    // gathered: `var` itself lives in that table, so it is written through
+    // the raw pointer only after the walk is over.
+    let globals = &*ctx.variable_globals.global_variable_set.as_ptr();
+    let mut names: Vec<u8> = Vec::new();
+    for v in live_variables(&globals.table) {
+        let len = usize::try_from(v.length).expect("variable name length fits in usize");
+        names.extend_from_slice(::core::slice::from_raw_parts(v.name.cast::<u8>(), len));
+        names.push(b' ');
+    }
+    // The trailing separator becomes the terminating NUL.
+    match names.last_mut() {
+        Some(last) => *last = 0,
+        None => names.push(0),
+    }
+    let value = xrealloc((*var).value.cast(), names.len()).cast::<u8>();
+    value.copy_from_nonoverlapping(names.as_ptr(), names.len());
+    (*var).value = value.cast();
+    ctx.last_changenum.0.store(changenum, Relaxed);
     var
 }
 unsafe fn check_variable_reference(
@@ -4277,5 +4254,183 @@ mod c_variable_from_target_tests {
         };
         let (cv, _name, _value) = c_variable_from_target(&ctx, &synthetic);
         assert!(cv.fileinfo.filenm.is_none(), "no source file, no name");
+    }
+}
+
+#[cfg(test)]
+mod lookup_special_var_tests {
+    //! Differential test for [`lookup_special_var`]: the pointer-cursor
+    //! c2rust translation is kept verbatim below as an oracle, and both
+    //! rebuild `.VARIABLES` over the same global set.
+
+    use {
+        super::*,
+        std::{ffi::CStr, ffi::CString, sync::atomic::Ordering},
+    };
+
+    /// The c2rust translation `lookup_special_var` replaced, kept verbatim.
+    unsafe fn lookup_special_var_unsafe_oracle(
+        ctx: &ExecContext,
+        var: *mut variable,
+    ) -> *mut variable {
+        if variable_changenum(ctx)
+            != ctx
+                .last_changenum
+                .0
+                .load(::std::sync::atomic::Ordering::Relaxed)
+            && (*(*var).name as i32
+                == *(b".VARIABLES\0" as *const u8 as *const ::core::ffi::c_char) as i32
+                && (*(*var).name as i32 == 0
+                    || strcmp(
+                        (*var).name.offset(1_i32 as isize),
+                        (b".VARIABLES\0" as *const u8 as *const ::core::ffi::c_char)
+                            .offset(1_i32 as isize),
+                    ) == 0))
+        {
+            let mut max: size_t = (strlen((*var).value) as size_t)
+                .wrapping_div(500)
+                .wrapping_add(1)
+                .wrapping_mul(500);
+            let mut len: size_t;
+            let mut p: *mut ::core::ffi::c_char;
+            let gvs = ctx.variable_globals.global_variable_set.as_ptr();
+            let mut vp: *mut *mut variable = (*gvs).table.ht_vec as *mut *mut variable;
+            let end: *mut *mut variable = vp.offset((*gvs).table.ht_size as isize);
+            (*var).value =
+                xrealloc((*var).value as *mut ::core::ffi::c_void, max) as *mut ::core::ffi::c_char;
+            p = (*var).value;
+            len = 0;
+            while vp < end {
+                if !((*vp).is_null()
+                    || *vp as *mut ::core::ffi::c_void
+                        == hash_deleted_item as *mut ::core::ffi::c_void)
+                {
+                    let v: *mut variable = *vp;
+                    let l: i32 = (*v).length as i32;
+                    len = len.wrapping_add((l + 1) as size_t);
+                    if len > max {
+                        let off: size_t =
+                            p.offset_from((*var).value) as ::core::ffi::c_long as size_t;
+                        max = max.wrapping_add((((l + 1) / 500 + 1) * 500) as size_t);
+                        (*var).value = xrealloc((*var).value as *mut ::core::ffi::c_void, max)
+                            as *mut ::core::ffi::c_char;
+                        p = (*var).value.offset(off as isize) as *mut ::core::ffi::c_char;
+                    }
+                    p = mempcpy(
+                        p as *mut ::core::ffi::c_void,
+                        (*v).name as *const ::core::ffi::c_void,
+                        l as size_t,
+                    ) as *mut ::core::ffi::c_char;
+                    let fresh4 = p;
+                    p = p.offset(1_i32 as isize);
+                    *fresh4 = ' ' as i32 as ::core::ffi::c_char;
+                }
+                vp = vp.offset(1_i32 as isize);
+            }
+            *p.offset(-(1_i32 as isize)) = 0;
+            ctx.last_changenum.0.store(
+                variable_changenum(ctx),
+                ::std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        var
+    }
+
+    fn fresh_ctx() -> ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// Define `name = value` in the global set and return the record.
+    ///
+    /// # Safety
+    /// `ctx` must have its global variable set initialized.
+    unsafe fn define_global(ctx: &ExecContext, name: &str, value: &str) -> *mut variable {
+        let cname = CString::new(name).unwrap();
+        let cvalue = CString::new(value).unwrap();
+        define_variable_in_set(
+            ctx,
+            cname.as_ptr(),
+            cname.as_bytes().len(),
+            cvalue.as_ptr(),
+            o_file,
+            0,
+            ctx.variable_globals.global_variable_set.as_ptr(),
+            ::core::ptr::null::<crate::floc::Floc>(),
+        ).expect("valid variable name")
+    }
+
+    /// Force the next lookup to rebuild, as if the set had changed.
+    fn invalidate(ctx: &ExecContext) {
+        ctx.last_changenum.0.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    /// # Safety
+    /// `var` must be a live record with a NUL-terminated value.
+    unsafe fn value_of(var: *mut variable) -> Vec<u8> {
+        CStr::from_ptr((*var).value).to_bytes().to_vec()
+    }
+
+    #[test]
+    fn variables_listing_matches_oracle() {
+        let ctx = fresh_ctx();
+        // SAFETY: single-threaded fresh context; every record comes from the
+        // initialized global set and stays live for the test.
+        unsafe {
+            let special = define_global(&ctx, ".VARIABLES", "");
+            // Enough long names to push the oracle through its grow path.
+            for i in 0..80 {
+                define_global(&ctx, &format!("SOME_RATHER_LONG_VARIABLE_NAME_{i}"), "x");
+            }
+            assert!(lookup_special_var(&ctx, special) == special);
+            let safe = value_of(special);
+            assert_eq!(
+                ctx.last_changenum.0.load(Ordering::Relaxed),
+                variable_changenum(&ctx)
+            );
+
+            invalidate(&ctx);
+            assert!(lookup_special_var_unsafe_oracle(&ctx, special) == special);
+            let oracle = value_of(special);
+
+            assert_eq!(safe, oracle);
+            assert!(safe.len() > 500, "listing exercised the grow path");
+            let names: Vec<&[u8]> = safe.split(|&b| b == b' ').collect();
+            assert!(names.contains(&&b".VARIABLES"[..]));
+            assert!(names.contains(&&b"SOME_RATHER_LONG_VARIABLE_NAME_79"[..]));
+        }
+    }
+
+    #[test]
+    fn unchanged_set_and_other_names_are_left_alone() {
+        let ctx = fresh_ctx();
+        // SAFETY: as above.
+        unsafe {
+            let special = define_global(&ctx, ".VARIABLES", "stale");
+            let other = define_global(&ctx, ".FEATURES", "keep");
+
+            // A name other than `.VARIABLES` is never rewritten.
+            invalidate(&ctx);
+            lookup_special_var(&ctx, other);
+            assert_eq!(value_of(other), b"keep");
+            lookup_special_var_unsafe_oracle(&ctx, other);
+            assert_eq!(value_of(other), b"keep");
+
+            // Memoized: with the change number current, nothing is rebuilt.
+            ctx.last_changenum
+                .0
+                .store(variable_changenum(&ctx), Ordering::Relaxed);
+            lookup_special_var(&ctx, special);
+            assert_eq!(value_of(special), b"stale");
+            lookup_special_var_unsafe_oracle(&ctx, special);
+            assert_eq!(value_of(special), b"stale");
+        }
     }
 }
