@@ -2227,8 +2227,11 @@ pub unsafe fn file_timestamp_cons(
 }
 /// Sample the wall clock and pack it into a `FILE_TIMESTAMP`, returning the
 /// packed value together with the clock resolution (always `1` ns on the
-/// `std::time` path). Safe: the only `unsafe` is the inner `file_timestamp_cons`
-/// call, which is sound with a null filename.
+/// `std::time` path).
+///
+/// If the current time can't be represented, this reports the same
+/// `Current time: timestamp out of range: substituting …` diagnostic as
+/// [`file_timestamp_cons`] with no filename, and returns the substitute.
 pub fn file_timestamp_now(ctx: &crate::execctx::ExecContext) -> (uintmax_t, i32) {
     // The original c2rust translation tried clock_gettime(CLOCK_REALTIME),
     // then gettimeofday, then time(). On supported platforms the clock_gettime
@@ -2236,17 +2239,19 @@ pub fn file_timestamp_now(ctx: &crate::execctx::ExecContext) -> (uintmax_t, i32)
     // std::time::SystemTime::now (backed by CLOCK_REALTIME on Linux) preserves
     // the observed behavior; its pre-epoch handling lives in
     // `pack_file_timestamp`.
-    let resolution = 1;
-    // SAFETY: a null filename is the documented "no name" sentinel that
-    // `file_timestamp_cons` handles.
-    let stamp = unsafe {
-        file_timestamp_cons(
+    const RESOLUTION: i32 = 1;
+    let stamp = pack_file_timestamp(SystemTime::now()).unwrap_or_else(|substitute| {
+        crate::output::msg::error(
             ctx,
-            ::core::ptr::null::<::core::ffi::c_char>(),
-            SystemTime::now(),
-        )
-    };
-    (stamp, resolution)
+            None,
+            &format!(
+                "Current time: timestamp out of range: substituting {}",
+                file_timestamp_string(substitute)
+            ),
+        );
+        substitute
+    });
+    (stamp, RESOLUTION)
 }
 /// Render a packed `FILE_TIMESTAMP` exactly as GNU make's
 /// `file_timestamp_sprintf`: `YYYY-MM-DD HH:MM:SS` in **local** time, followed
