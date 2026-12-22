@@ -709,8 +709,9 @@ pub unsafe fn print_dir_data_base(ctx: &crate::execctx::ExecContext) {
 /// glob `opendir` callback: position a cursor over the cached contents of
 /// `directory`, reading it to completion first.
 ///
-/// Safe to call: the C glob machinery invokes it through a function pointer, and
-/// the directory-cache FFI it drives is confined to the inner `unsafe` block.
+/// Registered as `glob_t::gl_opendir` by [`dir_setup_glob`] and called by the C
+/// `glob` (with `GLOB_ALTDIRFUNC`) through that pointer, so it must be a C-ABI
+/// function.
 extern "C" fn open_dirstream(directory: *const c_char) -> *mut c_void {
     // This is a glob `gl_opendir` callback invoked by the C glob machinery; its
     // C-ABI signature cannot carry the owned `ExecContext`. The directory cache
@@ -722,12 +723,18 @@ extern "C" fn open_dirstream(directory: *const c_char) -> *mut c_void {
     // whole body's verdict bridges once, here, rather than at each fallible
     // call inside it. This is the one site in this cone that keeps bridging
     // (#432 Phase B, #539).
-    crate::entry::with_exec_context(|ctx| unsafe { open_dirstream_cached(ctx, directory) })
-        .unwrap_or_else(|e| crate::output::exit_on_err(e))
+    crate::entry::with_exec_context(|ctx| {
+        // SAFETY: glob passes `gl_opendir` the NUL-terminated name of the
+        // directory it is about to scan.
+        unsafe { open_dirstream_cached(ctx, directory) }
+    }).unwrap_or_else(|e| crate::output::exit_on_err(e))
 }
 
 /// The body of [`open_dirstream`], with the fallible directory-cache reads
 /// left propagating so the callback's C boundary is the only bridge.
+///
+/// Returns null when the directory could not be stat'd or opened; otherwise a
+/// `Box`-allocated [`DirStream`] for [`close_dirstream`] to free.
 ///
 /// # Safety
 /// As [`open_dirstream`]: `directory` must be NUL-terminated.
@@ -735,35 +742,26 @@ unsafe fn open_dirstream_cached(
     ctx: &crate::execctx::ExecContext,
     directory: *const c_char,
 ) -> Result<*mut c_void, crate::build_result::BuildError> {
-    {
-        let dir = find_directory(ctx, directory)?
-            .as_mut()
-            .expect("find_directory never returns null");
-        let Some(dc) = dir.contents.as_mut() else {
-            // The directory could not be stat'd.
-            return Ok(null_mut());
-        };
-        if dc.dirfiles.is_none() {
-            // The directory could not be opened.
-            return Ok(null_mut());
-        }
-        // Read it all in now so the cache is complete.
-        dir_contents_file_exists_p(ctx, &raw mut *dir, null())?;
+    let dir = find_directory(ctx, directory)?;
+    // Read it all in now so the cache is complete. This is a no-op when the
+    // directory could not be stat'd (no contents) or opened (no file map),
+    // and it never changes which of those holds.
+    dir_contents_file_exists_p(ctx, dir, null())?;
+    let dir = dir.as_ref().expect("find_directory never returns null");
+    let Some(dirfiles) = dir.contents.as_ref().and_then(|dc| dc.dirfiles.as_ref()) else {
+        return Ok(null_mut());
+    };
 
-        // Snapshot the non-impossible entries once. The cache is fully read and
-        // is not mutated during the glob, so a flat `Vec` lets `read_dirstream`
-        // advance in O(1) per call (O(N) total) and frees it from the cache's
-        // lifetime.
-        let entries: Vec<(Box<[u8]>, Option<crate::fs::FileKind>)> = dc
-            .dirfiles
-            .as_ref()
-            .expect("dirfiles is Some (checked above)")
-            .iter()
-            .filter(|(_, e)| !e.impossible)
-            .map(|(name, e)| (name.clone(), e.kind))
-            .collect();
-        Ok(Box::into_raw(Box::new(DirStream { entries, index: 0 })).cast())
-    }
+    // Snapshot the non-impossible entries once. The cache is fully read and
+    // is not mutated during the glob, so a flat `Vec` lets `read_dirstream`
+    // advance in O(1) per call (O(N) total) and frees it from the cache's
+    // lifetime.
+    let entries = dirfiles
+        .iter()
+        .filter(|(_, e)| !e.impossible)
+        .map(|(name, e)| (name.clone(), e.kind))
+        .collect();
+    Ok(Box::into_raw(Box::new(DirStream { entries, index: 0 })).cast())
 }
 
 /// glob `readdir` callback: synthesize a `dirent` for the next cached
@@ -1261,5 +1259,110 @@ mod read_dirstream_tests {
         }
         assert!(prev_len > 1, "the 1000-byte name needed several dirents");
         assert!(read_dirstream(stream).is_null());
+    }
+}
+
+/// `open_dirstream_cached` differentially tested against its pre-cleanup body.
+#[cfg(test)]
+mod open_dirstream_tests {
+    use super::{
+        DirStream, dir_contents_file_exists_p, file_impossible, find_directory,
+        open_dirstream_cached,
+    };
+    use crate::execctx::ExecContext;
+    use ::core::ffi::{CStr, c_char, c_void};
+    use ::core::ptr::{null, null_mut};
+
+    /// The pre-cleanup `open_dirstream_cached` body, verbatim.
+    unsafe fn open_dirstream_cached_unsafe_oracle(
+        ctx: &ExecContext,
+        directory: *const c_char,
+    ) -> Result<*mut c_void, crate::build_result::BuildError> {
+        {
+            let dir = find_directory(ctx, directory)?
+                .as_mut()
+                .expect("find_directory never returns null");
+            let Some(dc) = dir.contents.as_mut() else {
+                // The directory could not be stat'd.
+                return Ok(null_mut());
+            };
+            if dc.dirfiles.is_none() {
+                // The directory could not be opened.
+                return Ok(null_mut());
+            }
+            // Read it all in now so the cache is complete.
+            dir_contents_file_exists_p(ctx, &raw mut *dir, null())?;
+
+            let entries: Vec<(Box<[u8]>, Option<crate::fs::FileKind>)> = dc
+                .dirfiles
+                .as_ref()
+                .expect("dirfiles is Some (checked above)")
+                .iter()
+                .filter(|(_, e)| !e.impossible)
+                .map(|(name, e)| (name.clone(), e.kind))
+                .collect();
+            Ok(Box::into_raw(Box::new(DirStream { entries, index: 0 })).cast())
+        }
+    }
+
+    type Snapshot = Option<Vec<(Box<[u8]>, Option<crate::fs::FileKind>)>>;
+
+    /// Take ownership of a returned stream as a sorted snapshot (`None` = null).
+    fn take(stream: *mut c_void) -> Snapshot {
+        if stream.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null stream is a fresh `Box::into_raw(DirStream)`.
+        let ds = unsafe { Box::from_raw(stream.cast::<DirStream>()) };
+        assert_eq!(ds.index, 0);
+        let mut entries = ds.entries;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(entries)
+    }
+
+    /// Open `dir` with both implementations, each on a fresh context; `prep`
+    /// runs first on each context to seed its cache.
+    fn check(dir: &CStr, prep: impl Fn(&ExecContext)) -> Snapshot {
+        let (new_ctx, oracle_ctx) = (ExecContext::default(), ExecContext::default());
+        prep(&new_ctx);
+        prep(&oracle_ctx);
+        // SAFETY: `dir` is NUL-terminated.
+        let new = take(unsafe { open_dirstream_cached(&new_ctx, dir.as_ptr()) }.expect("new"));
+        // SAFETY: as above.
+        let oracle = take(
+            unsafe { open_dirstream_cached_unsafe_oracle(&oracle_ctx, dir.as_ptr()) }
+                .expect("oracle"),
+        );
+        assert_eq!(new, oracle, "open_dirstream_cached disagreed on {dir:?}");
+        new
+    }
+
+    #[test]
+    fn differential() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let src = std::ffi::CString::new(format!("{manifest}/src")).unwrap();
+        let entries = check(&src, |_| {}).expect("src is a readable directory");
+        assert!(entries.iter().any(|(n, _)| &**n == b"dir.rs"));
+
+        // Not stat'able: no contents.
+        let missing = std::ffi::CString::new(format!("{manifest}/no-such-dir.xyz")).unwrap();
+        assert_eq!(check(&missing, |_| {}), None);
+
+        // Stat'able but not a directory: contents without a file map.
+        let file = std::ffi::CString::new(format!("{manifest}/Cargo.toml")).unwrap();
+        assert_eq!(check(&file, |_| {}), None);
+
+        // An impossible marker for a name not on disk is left out of the snapshot.
+        let ghost = std::ffi::CString::new(format!("{manifest}/src/ghost-impossible.o")).unwrap();
+        let with_ghost = check(&src, |ctx| {
+            // SAFETY: `ghost` is NUL-terminated.
+            unsafe { file_impossible(ctx, ghost.as_ptr()) }.expect("file_impossible");
+        }).expect("src is a readable directory");
+        assert!(
+            !with_ghost
+                .iter()
+                .any(|(n, _)| &**n == b"ghost-impossible.o")
+        );
+        assert_eq!(with_ghost, entries);
     }
 }
