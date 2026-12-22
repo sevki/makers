@@ -1641,7 +1641,7 @@ pub unsafe fn eval(
                                 loop {
                                     lb_next = lb_next.offset(wlen as isize);
                                     if cmdleft.is_null() {
-                                        cmdleft = find_char_unquote(p2, ';' as i32);
+                                        cmdleft = find_char_unquote(p2, b';');
                                         if !cmdleft.is_null() {
                                             let p2_off: size_t = p2
                                                 .offset_from(ctx.variable_buffer.ptr())
@@ -1666,7 +1666,7 @@ pub unsafe fn eval(
                                                 ctx.variable_buffer.ptr().add(cmd_off).offset(1);
                                         }
                                     }
-                                    colonp = find_char_unquote(p2, ':' as i32);
+                                    colonp = find_char_unquote(p2, b':');
                                     if !colonp.is_null() {
                                         let colon_off: size_t = colonp
                                             .offset_from(ctx.variable_buffer.ptr())
@@ -1835,7 +1835,7 @@ pub unsafe fn eval(
                                             )?;
                                             filenames = None;
                                         } else {
-                                            find_char_unquote(lb_next, '=' as i32);
+                                            find_char_unquote(lb_next, b'=');
                                             prefix = crate::entry::opt_cmd_prefix(ctx);
                                             no_targets = 0;
                                             if *lb_next as i32 != 0 {
@@ -1850,7 +1850,7 @@ pub unsafe fn eval(
                                                 )?;
                                                 p2 = ctx.variable_buffer.ptr().add(l_3);
                                                 if cmdleft.is_null() {
-                                                    cmdleft = find_char_unquote(p2, ';' as i32);
+                                                    cmdleft = find_char_unquote(p2, b';');
                                                     if !cmdleft.is_null() {
                                                         let p2_start: usize = p2 as usize;
                                                         let p2_end: usize = p2_start
@@ -3460,20 +3460,25 @@ unsafe extern "C" fn find_map_unquote(
         None => ::core::ptr::null_mut::<::core::ffi::c_char>(),
     }
 }
-unsafe extern "C" fn find_char_unquote(
+/// Find the first unquoted `stop` byte in the NUL-terminated string at
+/// `string`, collapsing escaping backslashes in place (see
+/// [`crate::parser::find_char_unquote_idx`]). Returns a pointer to it, or null.
+///
+/// # Safety
+///
+/// `string` must point to a valid, writable, NUL-terminated C string that is
+/// not aliased by any live reference for the duration of the call.
+unsafe fn find_char_unquote(
     string: *mut ::core::ffi::c_char,
-    stop: i32,
+    stop: u8,
 ) -> *mut ::core::ffi::c_char {
     // Bridge to the pure parser routine over a byte slice covering the C string
-    // plus its NUL terminator, instead of the c2rust strchr/strlen/memmove walk.
-    // No raw pointer arithmetic: the length comes from `CStr` and the result
-    // sub-pointer from `slice[i..].as_mut_ptr()` (per AGENTS.md).
-    let len = ::std::ffi::CStr::from_ptr(string).to_bytes().len();
-    let buf = ::core::slice::from_raw_parts_mut(string as *mut u8, len + 1);
-    match crate::parser::find_char_unquote_idx(buf, stop as u8) {
-        Some(i) => buf[i..].as_mut_ptr() as *mut ::core::ffi::c_char,
-        None => ::core::ptr::null_mut::<::core::ffi::c_char>(),
-    }
+    // plus its NUL terminator; the result sub-pointer comes from
+    // `slice[i..].as_mut_ptr()`, so there is no raw pointer arithmetic.
+    let len = ::std::ffi::CStr::from_ptr(string).count_bytes();
+    let buf = ::core::slice::from_raw_parts_mut(string.cast::<u8>(), len + 1);
+    crate::parser::find_char_unquote_idx(buf, stop)
+        .map_or(::core::ptr::null_mut(), |i| buf[i..].as_mut_ptr().cast())
 }
 unsafe extern "C" fn unescape_char(
     string: *mut ::core::ffi::c_char,
@@ -3493,7 +3498,7 @@ unsafe extern "C" fn unescape_char(
 /// C-style API operating on raw pointers inherited from the c2rust
 /// translation; all pointer arguments must be valid for the call.
 pub unsafe fn find_percent(pattern: *mut ::core::ffi::c_char) -> *mut ::core::ffi::c_char {
-    find_char_unquote(pattern, '%' as i32)
+    find_char_unquote(pattern, b'%')
 }
 /// # Safety
 ///
@@ -3899,6 +3904,38 @@ pub unsafe fn parse_file_seq(
     }
     *stringp = p;
     Ok(out)
+}
+
+#[cfg(test)]
+mod find_char_unquote_tests {
+    use super::find_char_unquote;
+
+    /// Run the pointer bridge over `input`, returning the offset of the found
+    /// stop (if any) and the buffer contents up to its NUL afterwards.
+    fn run(input: &[u8], stop: u8) -> (Option<usize>, Vec<u8>) {
+        let mut buf = input.to_vec();
+        buf.push(0);
+        let base = buf.as_mut_ptr();
+        // SAFETY: `buf` is a live, writable, NUL-terminated buffer not
+        // otherwise borrowed during the call.
+        let found = unsafe { find_char_unquote(base.cast(), stop) };
+        let off = (!found.is_null()).then(|| found.cast::<u8>() as usize - base as usize);
+        let end = buf.iter().position(|&b| b == 0).unwrap();
+        (off, buf[..end].to_vec())
+    }
+
+    #[test]
+    fn finds_unquoted_and_collapses_backslashes() {
+        assert_eq!(run(b"a:b", b':'), (Some(1), b"a:b".to_vec()));
+        assert_eq!(run(b"abc", b':'), (None, b"abc".to_vec()));
+        assert_eq!(run(b"", b';'), (None, Vec::new()));
+        // Escaped stop is consumed; the next unescaped one is found.
+        assert_eq!(run(b"a\\:b:c", b':'), (Some(3), b"a:b:c".to_vec()));
+        // Even backslash run: halved, and the stop is unescaped.
+        assert_eq!(run(b"a\\\\:b", b':'), (Some(2), b"a\\:b".to_vec()));
+        // Only escaped stops: none found, but the escapes are collapsed.
+        assert_eq!(run(b"x\\%y", b'%'), (None, b"x%y".to_vec()));
+    }
 }
 
 #[cfg(test)]
