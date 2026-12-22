@@ -1885,12 +1885,9 @@ pub fn print_usage(ctx: &crate::execctx::ExecContext, options: &Options, bad: i3
         "  --warn[=CONTROL]            Control warnings for makefile issues.\n",
     ];
     if options.print_version.get() {
-        // SAFETY: `print_version` reads the NUL-terminated version/host
-        // strings through the valid `ctx`; it writes and flushes through
-        // Rust stdout, so the banner lands before the usage text below.
-        unsafe {
-            print_version(ctx);
-        }
+        // `print_version` writes and flushes through Rust stdout, so the
+        // banner lands before the usage text below.
+        print_version(ctx);
         crate::output::trace_out_ctx(ctx, b"\n");
     }
     let mut text = format!(
@@ -5145,11 +5142,14 @@ pub fn should_print_dir(ctx: &crate::execctx::ExecContext, options: &Options) ->
     let nested = ctx.makelevel() > 0;
     !options.silent.get() && (nested || !options.directories.borrow().is_empty())
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn print_version(ctx: &crate::execctx::ExecContext) {
+/// The bytes of a `"...\0"` constant up to its first NUL — what
+/// `CStr::from_ptr(s.as_ptr()).to_bytes()` would read, without the raw pointer.
+fn nul_terminated_bytes(s: &str) -> &[u8] {
+    let bytes = s.as_bytes();
+    bytes.split(|&b| b == 0).next().unwrap_or(bytes)
+}
+/// Print the `GNU Make` version banner (once per run).
+pub fn print_version(ctx: &crate::execctx::ExecContext) {
     let precede: &[u8] = if opt_print_data_base(ctx) { b"# " } else { b"" };
     if ctx.printed_version.0.swap(true, Ordering::Relaxed) {
         return;
@@ -5157,11 +5157,11 @@ pub unsafe fn print_version(ctx: &crate::execctx::ExecContext) {
     let mut msg = Vec::with_capacity(512);
     msg.extend_from_slice(precede);
     msg.extend_from_slice(b"GNU Make ");
-    msg.extend_from_slice(::core::ffi::CStr::from_ptr(crate::version::version_string()).to_bytes());
+    msg.extend_from_slice(nul_terminated_bytes(crate::version::PACKAGE_VERSION));
     msg.extend_from_slice(b"\n");
     msg.extend_from_slice(precede);
     msg.extend_from_slice(b"Built for ");
-    msg.extend_from_slice(::core::ffi::CStr::from_ptr(crate::version::make_host()).to_bytes());
+    msg.extend_from_slice(nul_terminated_bytes(crate::version::MAKE_HOST));
     if let Some(desc) = ctx.remote_backend.0.description() {
         msg.extend_from_slice(b" (");
         msg.extend_from_slice(desc.to_bytes());
@@ -5270,47 +5270,44 @@ pub fn die_cleanup(ctx: &crate::execctx::ExecContext, status: i32) {
 /// C-style API operating on raw pointers inherited from the c2rust
 /// translation; `ctx` must be the live run's context.
 unsafe fn die_cleanup_body(ctx: &crate::execctx::ExecContext, status: i32) {
-    {
-        let err: i32;
-        if opt_print_version(ctx) {
-            print_version(ctx);
+    if opt_print_version(ctx) {
+        print_version(ctx);
+    }
+    temp_stdin_unlink(ctx);
+    let err = i32::from(status != 0);
+    while job_slots_used(ctx) > 0 {
+        // This is the end-of-run cleanup itself, reached once `ctx.dying` is
+        // already set — there is no caller left to hand a `Result` to, and
+        // `reap_children`'s own error arm finds `die_cleanup` guarded out,
+        // so a reap failure here exits with that child's status exactly as
+        // it did before the conversion (#432 Phase B, #441).
+        reap_children(ctx, 1, err).unwrap_or_else(|e| crate::output::exit_on_err(e));
+    }
+    ctx.remote_backend.0.cleanup();
+    remove_intermediates(ctx, 0);
+    if opt_print_data_base(ctx) {
+        print_data_base(ctx);
+    }
+    if with_options(ctx, |o| o.verify.get()) {
+        verify_file_data_base(ctx);
+    }
+    unload_all();
+    clean_jobserver(ctx, status);
+    // Cleanup is always reached with the live run's context (the signal
+    // handler routes here through the CTX_PTR channel), so `ctx.make_sync`
+    // is the record `output_context` may be pointing at.
+    let osync = output_context();
+    if !osync.is_null() {
+        crate::output::output_close(ctx, osync);
+        if osync != ctx.make_sync.as_ptr() {
+            crate::output::output_close(ctx, ctx.make_sync.as_ptr());
         }
-        temp_stdin_unlink(ctx);
-        err = (status != 0) as i32;
-        while job_slots_used(ctx) > 0 {
-            // This is the end-of-run cleanup itself, reached once `ctx.dying` is
-            // already set — there is no caller left to hand a `Result` to, and
-            // `reap_children`'s own error arm finds `die_cleanup` guarded out,
-            // so a reap failure here exits with that child's status exactly as
-            // it did before the conversion (#432 Phase B, #441).
-            reap_children(ctx, 1, err).unwrap_or_else(|e| crate::output::exit_on_err(e));
-        }
-        ctx.remote_backend.0.cleanup();
-        remove_intermediates(ctx, 0);
-        if opt_print_data_base(ctx) {
-            print_data_base(ctx);
-        }
-        if with_options(ctx, |o| o.verify.get()) {
-            verify_file_data_base(ctx);
-        }
-        unload_all();
-        clean_jobserver(ctx, status);
-        // Cleanup is always reached with the live run's context (the signal
-        // handler routes here through the CTX_PTR channel), so `ctx.make_sync`
-        // is the record `output_context` may be pointing at.
-        let osync = output_context();
-        if !osync.is_null() {
-            crate::output::output_close(ctx, osync);
-            if osync != ctx.make_sync.as_ptr() {
-                crate::output::output_close(ctx, ctx.make_sync.as_ptr());
-            }
-            set_output_context(::core::ptr::null_mut::<output>());
-        }
-        crate::output::output_close(ctx, ::core::ptr::null_mut::<output>());
-        osync_clear();
-        if let Some(dir) = ctx.directory_before_chdir.borrow().as_deref() {
-            let _ = chdir_path(dir);
-        }
+        set_output_context(::core::ptr::null_mut());
+    }
+    crate::output::output_close(ctx, ::core::ptr::null_mut());
+    osync_clear();
+    if let Some(dir) = ctx.directory_before_chdir.borrow().as_deref() {
+        let _ = chdir_path(dir);
     }
 }
 pub const __CHAR_BIT__: i32 = 8;
@@ -7043,6 +7040,40 @@ mod should_print_dir_diff_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod print_version_bytes_tests {
+    use super::nul_terminated_bytes;
+    use crate::version::{MAKE_HOST, PACKAGE_VERSION, make_host, version_string};
+
+    /// The pre-conversion read in `print_version`, kept as an oracle.
+    fn cstr_bytes_unsafe_oracle(p: *const ::core::ffi::c_char) -> Vec<u8> {
+        // SAFETY: `p` points at one of the crate's NUL-terminated `&'static str`
+        // constants.
+        unsafe { ::core::ffi::CStr::from_ptr(p) }
+            .to_bytes()
+            .to_vec()
+    }
+
+    #[test]
+    fn matches_cstr_read_of_version_constants() {
+        assert_eq!(
+            nul_terminated_bytes(PACKAGE_VERSION),
+            cstr_bytes_unsafe_oracle(version_string())
+        );
+        assert_eq!(
+            nul_terminated_bytes(MAKE_HOST),
+            cstr_bytes_unsafe_oracle(make_host())
+        );
+    }
+
+    #[test]
+    fn stops_at_first_nul_and_handles_missing_nul() {
+        assert_eq!(nul_terminated_bytes("ab\0cd\0"), b"ab");
+        assert_eq!(nul_terminated_bytes("abc"), b"abc");
+        assert_eq!(nul_terminated_bytes(""), b"");
     }
 }
 
