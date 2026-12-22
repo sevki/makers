@@ -2819,34 +2819,32 @@ unsafe fn split_prereqs_vec(
     ctx: &crate::execctx::ExecContext,
     mut p: *mut ::core::ffi::c_char,
 ) -> Result<Vec<crate::dep::DepNode>, crate::build_result::BuildError> {
-    // 0x100 = PARSEFS_NOSTRIP, 0x40 = PARSEFS_WAIT (recognise `.WAIT`).
-    let names = parse_file_seq(
-        ctx,
-        &raw mut p,
-        ::core::mem::size_of::<dep>() as size_t,
-        0x100_i32,
-        ::core::ptr::null::<::core::ffi::c_char>(),
-        0x40_i32,
-    )?;
-    let mut deps: Vec<crate::dep::DepNode> = names
-        .into_iter()
-        .map(|n| dep_from_name(n.name, n.wait, false))
-        .collect();
-    if p.as_ref().is_some_and(|c| *c != 0) {
-        p = p.offset(1_i32 as isize);
-        let ood_names = parse_file_seq(
+    /// `PARSEFS_WAIT`: recognise `.WAIT` markers in the sequence.
+    const PARSEFS_WAIT: i32 = 0x40;
+    // Normal prerequisites stop at a `|` (MAP_PIPE); the order-only ones after
+    // it run to the end of the string (MAP_NUL) and are marked `ignore_mtime`.
+    let passes = [(crate::entry::MAP_PIPE, false), (MAP_NUL, true)];
+    let mut deps: Vec<crate::dep::DepNode> = Vec::new();
+    for (stopmap, order_only) in passes {
+        let names = parse_file_seq(
             ctx,
             &raw mut p,
-            ::core::mem::size_of::<dep>() as size_t,
-            0x1_i32,
-            ::core::ptr::null::<::core::ffi::c_char>(),
-            0x40_i32,
+            ::core::mem::size_of::<dep>(),
+            stopmap,
+            ::core::ptr::null(),
+            PARSEFS_WAIT,
         )?;
-        for n in ood_names {
+        deps.extend(names.into_iter().map(|n| {
             let mut d = dep_from_name(n.name, n.wait, false);
-            d.ignore_mtime = true;
-            deps.push(d);
+            d.ignore_mtime = order_only;
+            d
+        }));
+        // `parse_file_seq` leaves `p` on the stop character: NUL ends the
+        // list, otherwise it is the `|` to step over.
+        if *p == 0 {
+            break;
         }
+        p = p.wrapping_add(1);
     }
     Ok(deps)
 }
@@ -4435,5 +4433,114 @@ mod do_undefine_tests {
         // SAFETY: as above.
         let left = unsafe { remaining_after(&defs, " FOO ", true) };
         assert_eq!(left, vec![false, true, true]);
+    }
+}
+
+#[cfg(test)]
+mod split_prereqs_vec_tests {
+    //! `split_prereqs_vec` against its preserved c2rust form: both must split
+    //! a prerequisite string into the same normal / order-only deps.
+
+    use {super::*, crate::expand::VARIABLE_BUFFER_TEST_LOCK};
+
+    /// The pre-cleanup c2rust implementation, kept verbatim as an oracle.
+    unsafe fn split_prereqs_vec_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut p: *mut ::core::ffi::c_char,
+    ) -> Result<Vec<crate::dep::DepNode>, crate::build_result::BuildError> {
+        let names = parse_file_seq(
+            ctx,
+            &raw mut p,
+            ::core::mem::size_of::<dep>() as size_t,
+            0x100_i32,
+            ::core::ptr::null::<::core::ffi::c_char>(),
+            0x40_i32,
+        )?;
+        let mut deps: Vec<crate::dep::DepNode> = names
+            .into_iter()
+            .map(|n| dep_from_name(n.name, n.wait, false))
+            .collect();
+        if p.as_ref().is_some_and(|c| *c != 0) {
+            p = p.offset(1_i32 as isize);
+            let ood_names = parse_file_seq(
+                ctx,
+                &raw mut p,
+                ::core::mem::size_of::<dep>() as size_t,
+                0x1_i32,
+                ::core::ptr::null::<::core::ffi::c_char>(),
+                0x40_i32,
+            )?;
+            for n in ood_names {
+                let mut d = dep_from_name(n.name, n.wait, false);
+                d.ignore_mtime = true;
+                deps.push(d);
+            }
+        }
+        Ok(deps)
+    }
+
+    fn fresh_ctx() -> crate::execctx::ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// Split `input` with the new version (`safe`) or the oracle and reduce
+    /// each dep to `(name, wait_here, ignore_mtime)`.
+    fn split(input: &str, safe: bool) -> Vec<(String, bool, bool)> {
+        let ctx = fresh_ctx();
+        let mut buf = input.as_bytes().to_vec();
+        buf.push(0);
+        let p: *mut ::core::ffi::c_char = buf.as_mut_ptr().cast();
+        // SAFETY: `buf` is a live, NUL-terminated, writable buffer.
+        let deps = unsafe {
+            if safe {
+                split_prereqs_vec(&ctx, p)
+            } else {
+                split_prereqs_vec_unsafe_oracle(&ctx, p)
+            }
+        }.expect("fixture parses");
+        deps.into_iter()
+            .map(|d| (d.name, d.wait_here, d.ignore_mtime))
+            .collect()
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for input in [
+            "",
+            "   ",
+            "a b c",
+            "a | b",
+            "| ood1 ood2",
+            "a b |",
+            "a .WAIT b | c .WAIT d",
+            "x|y",
+            "a | b | c",
+        ] {
+            assert_eq!(
+                split(input, true),
+                split(input, false),
+                "mismatch for {input:?}"
+            );
+        }
+        let got = split("a .WAIT b | c", true);
+        assert_eq!(
+            got,
+            vec![
+                ("a".to_owned(), false, false),
+                ("b".to_owned(), true, false),
+                ("c".to_owned(), false, true),
+            ]
+        );
     }
 }
