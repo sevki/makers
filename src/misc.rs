@@ -15,23 +15,21 @@ use ::core::{
 use libc::{getpid, mkstemp, umask};
 
 use libc::{
-    __errno_location, EINTR, calloc, free, getenv, malloc, realloc, sleep, sprintf, strdup,
-    strerror, strlen, strndup,
+    __errno_location, EINTR, calloc, free, malloc, realloc, sleep, sprintf, strdup, strerror,
+    strlen, strndup,
 };
 
 use crate::{
     entry::{posix_pedantic, stopchar_map},
-    ffi_types::{__mode_t, mode_t, pid_t, size_t, ssize_t},
+    ffi_types::{mode_t, pid_t, size_t, ssize_t},
     file::nameseq,
     floc::Floc,
     output::{FmtArg, error, out_of_memory},
     posixos::os_anontmp,
     stdio::FILE,
-    sys_stat::stat,
 };
 
 extern "C" {
-    fn stat(file: *const c_char, buf: *mut stat) -> i32;
     static mut stderr: *mut FILE;
     fn fprintf(stream: *mut FILE, format: *const c_char, ...) -> i32;
 }
@@ -49,10 +47,6 @@ const MAP_SPACE: i32 = MAP_BLANK | MAP_NEWLINE;
 fn stop_set(c: c_char, mask: i32) -> bool {
     stopchar_map()[c as u8 as usize] as i32 & mask != 0
 }
-
-/// File-type test from `S_ISDIR`: `(mode & S_IFMT) == S_IFDIR`.
-const S_IFMT: __mode_t = 0o170000;
-const S_IFDIR: __mode_t = 0o040000;
 
 #[inline]
 unsafe fn free_ns(n: *mut nameseq) {
@@ -605,73 +599,64 @@ const DEFAULT_TMPDIR: &::core::ffi::CStr = c"/tmp";
 const DEFAULT_TMPFILE: &::core::ffi::CStr = c"GmXXXXXX";
 
 /// Outcome of probing one `$TMPDIR`-style environment variable.
+#[derive(Debug, PartialEq, Eq)]
 enum TmpdirCandidate {
     /// Unset or empty: skip silently.
     Unset,
-    /// Set and pointing at a usable directory.
-    Usable(*const c_char),
+    /// Set and pointing at a usable directory; carries an owned copy of the value.
+    Usable(::std::ffi::CString),
     /// Set but unusable (missing, stat error, or not a directory): already
     /// reported, and means the caller should fall back to the default.
     Invalid,
 }
 
-/// `stat(2)` retried across `EINTR`, mirroring the C `EINTRLOOP`. Pulled out of
-/// `eval_tmpdir_var` so that probe isn't carrying the bare retry loop.
-///
-/// # Safety
-///
-/// `path` must be a valid NUL-terminated C string and `st` a valid `stat`
-/// pointer for the duration of the call.
-unsafe fn stat_retrying_eintr(path: *const c_char, st: *mut stat) -> i32 {
-    loop {
-        let r = stat(path, st);
-        if !(r == -1 && *__errno_location() == EINTR) {
-            return r;
-        }
-    }
+/// The bare `strerror` text for an I/O error, without std's
+/// ` (os error N)` suffix, so messages match the C `strerror(errno)` output.
+fn strerror_text(e: &::std::io::Error) -> String {
+    let text = e.to_string();
+    e.raw_os_error()
+        .and_then(|code| text.strip_suffix(&format!(" (os error {code})")))
+        .map_or_else(|| text.clone(), str::to_owned)
 }
 
 /// Probe one candidate environment variable, reporting any set-but-unusable
 /// value via `error`. Pulled out of `get_tmpdir` to keep that function flat.
-unsafe fn eval_tmpdir_var(
-    ctx: &crate::execctx::ExecContext,
-    var: &::core::ffi::CStr,
-) -> TmpdirCandidate {
-    let val = getenv(var.as_ptr());
-    if val.is_null() || *val == 0 {
-        return TmpdirCandidate::Unset;
-    }
+fn eval_tmpdir_var(ctx: &crate::execctx::ExecContext, var: &::core::ffi::CStr) -> TmpdirCandidate {
+    use crate::fs::{OsStrExt, OsStringExt};
 
-    let mut st: stat = ::core::mem::zeroed();
-    let r = stat_retrying_eintr(val, &mut st);
-    if r < 0 {
+    let Some(val) =
+        ::std::env::var_os(::std::ffi::OsStr::from_bytes(var.to_bytes())).filter(|v| !v.is_empty())
+    else {
+        return TmpdirCandidate::Unset;
+    };
+    // Environment values never contain an interior NUL.
+    let Ok(val) = ::std::ffi::CString::new(val.into_vec()) else {
+        return TmpdirCandidate::Unset;
+    };
+
+    let reason = match crate::fs::metadata(crate::fs::path(val.as_bytes())) {
+        Ok(md) if md.is_dir() => return TmpdirCandidate::Usable(val),
+        Ok(_) => String::from("not a directory"),
+        Err(e) => strerror_text(&e),
+    };
+    let reason = ::std::ffi::CString::new(reason).unwrap_or_default();
+    // SAFETY: the format string and every `FmtArg::Str` point at live,
+    // NUL-terminated `CStr`/`CString`s that outlive the call, and the three
+    // `%s` specifiers match the three arguments.
+    unsafe {
         error(
             ctx,
             null::<Floc>(),
-            var.count_bytes() + strlen(val) + strlen(strerror(*__errno_location())),
+            0,
             c"%s value %s: %s".as_ptr(),
             &[
-                FmtArg::Str((var.as_ptr()) as *const ::core::ffi::c_char),
-                FmtArg::Str((val) as *const ::core::ffi::c_char),
-                FmtArg::Str((strerror(*__errno_location())) as *const ::core::ffi::c_char),
+                FmtArg::Str(var.as_ptr()),
+                FmtArg::Str(val.as_ptr()),
+                FmtArg::Str(reason.as_ptr()),
             ],
         );
-        return TmpdirCandidate::Invalid;
     }
-    if st.st_mode & S_IFMT != S_IFDIR {
-        error(
-            ctx,
-            null::<Floc>(),
-            var.count_bytes() + strlen(val),
-            c"%s value %s: not a directory".as_ptr(),
-            &[
-                FmtArg::Str((var.as_ptr()) as *const ::core::ffi::c_char),
-                FmtArg::Str((val) as *const ::core::ffi::c_char),
-            ],
-        );
-        return TmpdirCandidate::Invalid;
-    }
-    TmpdirCandidate::Usable(val)
+    TmpdirCandidate::Invalid
 }
 
 /// Return the directory for temporary files: `$MAKE_TMPDIR`, `$TMPDIR`, or
@@ -690,8 +675,7 @@ pub unsafe fn get_tmpdir(ctx: &crate::execctx::ExecContext) -> ::std::ffi::CStri
     for var in [c"MAKE_TMPDIR", c"TMPDIR"] {
         match eval_tmpdir_var(ctx, var) {
             TmpdirCandidate::Unset => {}
-            TmpdirCandidate::Usable(val) => {
-                let dir = ::core::ffi::CStr::from_ptr(val).to_owned();
+            TmpdirCandidate::Usable(dir) => {
                 *ctx.tmpdir.borrow_mut() = Some(dir.clone());
                 return dir;
             }
@@ -1627,41 +1611,135 @@ mod end_of_token_unsafe_oracle {
 
 #[cfg(test)]
 mod eval_tmpdir_var_tests {
-    use super::{TmpdirCandidate, eval_tmpdir_var};
+    use {
+        super::{TmpdirCandidate, eval_tmpdir_var, strerror_text},
+        crate::{floc::Floc, output::FmtArg, output::error},
+        ::core::{ffi::c_char, ptr::null},
+        libc::{__errno_location, EINTR, S_IFDIR, S_IFMT, getenv, stat, strerror, strlen},
+    };
+
+    /// The pre-cleanup `stat(2)` retry loop, kept verbatim as an oracle.
+    unsafe fn stat_retrying_eintr(path: *const c_char, st: *mut stat) -> i32 {
+        loop {
+            let r = stat(path, st);
+            if !(r == -1 && *__errno_location() == EINTR) {
+                return r;
+            }
+        }
+    }
+
+    /// The pre-cleanup c2rust probe, kept verbatim as a differential oracle;
+    /// the only change is that `Usable` now carries an owned copy of the value.
+    unsafe fn eval_tmpdir_var_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        var: &::core::ffi::CStr,
+    ) -> TmpdirCandidate {
+        let val = getenv(var.as_ptr());
+        if val.is_null() || *val == 0 {
+            return TmpdirCandidate::Unset;
+        }
+
+        let mut st: stat = ::core::mem::zeroed();
+        let r = stat_retrying_eintr(val, &mut st);
+        if r < 0 {
+            error(
+                ctx,
+                null::<Floc>(),
+                var.count_bytes() + strlen(val) + strlen(strerror(*__errno_location())),
+                c"%s value %s: %s".as_ptr(),
+                &[
+                    FmtArg::Str((var.as_ptr()) as *const ::core::ffi::c_char),
+                    FmtArg::Str((val) as *const ::core::ffi::c_char),
+                    FmtArg::Str((strerror(*__errno_location())) as *const ::core::ffi::c_char),
+                ],
+            );
+            return TmpdirCandidate::Invalid;
+        }
+        if st.st_mode & S_IFMT != S_IFDIR {
+            error(
+                ctx,
+                null::<Floc>(),
+                var.count_bytes() + strlen(val),
+                c"%s value %s: not a directory".as_ptr(),
+                &[
+                    FmtArg::Str((var.as_ptr()) as *const ::core::ffi::c_char),
+                    FmtArg::Str((val) as *const ::core::ffi::c_char),
+                ],
+            );
+            return TmpdirCandidate::Invalid;
+        }
+        TmpdirCandidate::Usable(::core::ffi::CStr::from_ptr(val).to_owned())
+    }
 
     /// An unset variable yields `Unset`; a variable pointing at a real directory
-    /// yields `Usable` carrying its value. Drives the common (non-error) arms of
-    /// the probe and, through them, the `EINTR`-retrying `stat` wrapper — without
-    /// touching the `error`-reporting path.
+    /// yields `Usable` carrying its value — without touching the
+    /// `error`-reporting path.
     #[test]
     fn unset_then_usable_directory() {
         let ctx = crate::execctx::ExecContext::default();
 
         std::env::remove_var("MAKE_PROBE_TMPDIR_UNSET");
-        // SAFETY: pass the c2rust probe a NUL-terminated name; it only reads the
-        // process environment and `stat`s the value.
-        let unset = unsafe { eval_tmpdir_var(&ctx, c"MAKE_PROBE_TMPDIR_UNSET") };
+        let unset = eval_tmpdir_var(&ctx, c"MAKE_PROBE_TMPDIR_UNSET");
         assert!(
             matches!(unset, TmpdirCandidate::Unset),
             "an unset variable is skipped",
         );
 
         std::env::set_var("MAKE_PROBE_TMPDIR_DIR", "/tmp");
-        // SAFETY: as above; `/tmp` is a real directory, so the success arm runs.
-        let usable = unsafe { eval_tmpdir_var(&ctx, c"MAKE_PROBE_TMPDIR_DIR") };
+        let usable = eval_tmpdir_var(&ctx, c"MAKE_PROBE_TMPDIR_DIR");
         match usable {
-            // SAFETY: `Usable` carries the `getenv` value pointer, valid until
-            // the next environment mutation; we read it before removing the var.
             TmpdirCandidate::Usable(p) => {
                 assert_eq!(
-                    unsafe { ::core::ffi::CStr::from_ptr(p) }.to_bytes(),
+                    p.to_bytes(),
                     b"/tmp",
-                    "a usable directory returns its value",
+                    "a usable directory returns its value"
                 )
             }
             _ => panic!("expected a usable directory"),
         }
         std::env::remove_var("MAKE_PROBE_TMPDIR_DIR");
+    }
+
+    /// The safe probe and the preserved c2rust oracle agree on every outcome:
+    /// unset, empty, a directory, a regular file, and a missing path.
+    #[test]
+    fn matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        let var = c"MAKE_PROBE_TMPDIR_ORACLE";
+        let file = std::env::temp_dir().join(format!("tmpdir-oracle-{}", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+
+        let cases: [Option<std::ffi::OsString>; 5] = [
+            None,
+            Some("".into()),
+            Some("/".into()),
+            Some(file.clone().into_os_string()),
+            Some("/nonexistent/makers-tmpdir-probe".into()),
+        ];
+        for case in cases {
+            match &case {
+                Some(v) => std::env::set_var("MAKE_PROBE_TMPDIR_ORACLE", v),
+                None => std::env::remove_var("MAKE_PROBE_TMPDIR_ORACLE"),
+            }
+            let safe = eval_tmpdir_var(&ctx, var);
+            // SAFETY: `var` is NUL-terminated; the oracle only reads the
+            // environment, `stat`s the value, and reports through `error`.
+            let oracle = unsafe { eval_tmpdir_var_unsafe_oracle(&ctx, var) };
+            assert_eq!(safe, oracle, "mismatch for {case:?}");
+        }
+        std::env::remove_var("MAKE_PROBE_TMPDIR_ORACLE");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// `strerror_text` reproduces libc's `strerror` for common errno values.
+    #[test]
+    fn strerror_text_matches_libc() {
+        for code in [libc::ENOENT, libc::EACCES, libc::ENOTDIR, libc::ELOOP, 9999] {
+            let e = std::io::Error::from_raw_os_error(code);
+            // SAFETY: `strerror` returns a valid NUL-terminated string.
+            let c = unsafe { ::core::ffi::CStr::from_ptr(strerror(code)) };
+            assert_eq!(strerror_text(&e).as_bytes(), c.to_bytes(), "errno {code}");
+        }
     }
 }
 
