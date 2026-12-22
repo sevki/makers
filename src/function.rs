@@ -363,7 +363,7 @@ fn subst_bytes(text: &[u8], subst: &[u8], replace: &[u8], by_word: bool) -> Vec<
 /// each whitespace-separated token of `text` that matches `prefix%suffix` is
 /// rewritten (its stem spliced into `replace`'s `%`, if it has one) and the
 /// results are joined by single spaces; non-matching tokens pass through.
-fn patsubst_bytes(
+pub(crate) fn patsubst_bytes(
     text: &[u8],
     pattern: &[u8],
     pat_pct: Option<usize>,
@@ -412,7 +412,7 @@ fn patsubst_bytes(
 /// Locate the first unquoted `%` in an argument and drop the backslashes that
 /// quoted it, as `find_percent` does in place: the unquoted bytes and the `%`
 /// offset within them. Borrows `s` unchanged unless it held an escaped `%`.
-fn unquote_percent(s: &[u8]) -> (::std::borrow::Cow<'_, [u8]>, Option<usize>) {
+pub(crate) fn unquote_percent(s: &[u8]) -> (::std::borrow::Cow<'_, [u8]>, Option<usize>) {
     use crate::parser::{FindPercentCached, find_percent_cached};
     match find_percent_cached(s) {
         FindPercentCached::AsIs(idx) => (::std::borrow::Cow::Borrowed(s), idx),
@@ -3011,7 +3011,7 @@ mod foreach_tests {
         Ok(o)
     }
 
-    type Handler = unsafe fn(
+    pub(super) type Handler = unsafe fn(
         &crate::execctx::ExecContext,
         *mut c_char,
         *mut *mut c_char,
@@ -3020,7 +3020,7 @@ mod foreach_tests {
 
     /// Run `handler` over `args` through a fresh variable-output buffer and
     /// return the bytes up to the returned cursor.
-    fn emit(handler: Handler, args: &[&[u8]]) -> Vec<u8> {
+    pub(super) fn emit(handler: Handler, args: &[&[u8]]) -> Vec<u8> {
         let _g = VARIABLE_BUFFER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3072,57 +3072,111 @@ mod foreach_tests {
         assert!(emit(func_foreach, &[b"x", b"", b"$(x)"]).is_empty());
     }
 }
+/// Pair each name in `names` with its `$(let ...)` value drawn from `list`:
+/// every name but the last takes the next whitespace-separated word of
+/// `list` (or nothing once the words run out), and the last name takes the
+/// remainder of `list` with its leading whitespace dropped (trailing
+/// whitespace is kept). No names means no bindings.
+fn let_bindings<'a>(names: &'a [u8], list: &'a [u8]) -> Vec<(&'a [u8], &'a [u8])> {
+    fn skip_space(s: &[u8]) -> &[u8] {
+        &s[s.iter().take_while(|&&b| is_map_space(b)).count()..]
+    }
+    let names: Vec<&[u8]> = tokens(names).collect();
+    let Some((&last, init)) = names.split_last() else {
+        return Vec::new();
+    };
+    let mut rest = list;
+    let mut bindings: Vec<(&[u8], &[u8])> = init
+        .iter()
+        .map(|&name| {
+            let word = skip_space(rest);
+            let (word, tail) = word.split_at(
+                word.iter()
+                    .position(|&b| is_map_space(b))
+                    .unwrap_or(word.len()),
+            );
+            rest = tail;
+            (name, word)
+        })
+        .collect();
+    bindings.push((last, skip_space(rest)));
+    bindings
+}
+
+/// `$(let VAR...,LIST,TEXT)`: in a fresh scope, bind each `VAR` as an
+/// automatic variable per [`let_bindings`] and expand `TEXT` into the output
+/// buffer, returning the cursor past the expansion.
 unsafe fn func_let(
     ctx: &crate::execctx::ExecContext,
-    mut o: *mut ::core::ffi::c_char,
+    o: *mut ::core::ffi::c_char,
     argv: *mut *mut ::core::ffi::c_char,
-    mut _funcname: *const ::core::ffi::c_char,
+    _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let varnames = ExpandedArg::new(
-        ctx,
-        *argv.offset(0_i32 as isize),
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    )?;
-    let list = ExpandedArg::new(
-        ctx,
-        *argv.offset(1_i32 as isize),
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    )?;
-    let body: *const ::core::ffi::c_char = *argv.offset(2_i32 as isize);
-    let mut vp: *const ::core::ffi::c_char;
-    let mut vp_next: *const ::core::ffi::c_char = varnames.as_ptr();
-    let mut list_iterator: *const ::core::ffi::c_char = list.as_ptr();
-    let mut vlen: size_t = 0;
+    // The function table registers `let` with exactly three arguments.
+    let [varnames_arg, list_arg, body] = *argv.cast::<[*mut ::core::ffi::c_char; 3]>();
+    let varnames = ExpandedArg::new(ctx, varnames_arg, ::core::ptr::null())?;
+    let list = ExpandedArg::new(ctx, list_arg, ::core::ptr::null())?;
+    let bindings = let_bindings(
+        ::core::ffi::CStr::from_ptr(varnames.as_ptr()).to_bytes(),
+        ::core::ffi::CStr::from_ptr(list.as_ptr()).to_bytes(),
+    );
     push_new_variable_scope(ctx);
-    vp = find_next_token(&raw mut vp_next, &raw mut vlen);
-    while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-        .offset(*vp_next as ::core::ffi::c_uchar as isize) as i32
-        & (0x2_i32 | 0x4_i32)
-        != 0
-    {
-        vp_next = vp_next.offset(1_i32 as isize);
-    }
-    while *vp_next as i32 != 0 {
-        let mut len: size_t = 0;
-        let p: *mut ::core::ffi::c_char = find_next_token(&raw mut list_iterator, &raw mut len);
-        if !p.is_null() && *list_iterator as i32 != 0 {
-            list_iterator = list_iterator.offset(1_i32 as isize);
-            *p.offset(len as isize) = 0;
-        }
-        define_variable_in_set(
+    let set = (*ctx.variable_globals.current_variable_set_list.get()).set;
+    // Pop the scope on every path, including a rejected definition or body
+    // expansion (#561).
+    let expanded = bindings
+        .into_iter()
+        .try_for_each(|(name, value)| {
+            let value = [value, b"\0"].concat();
+            define_variable_in_set(
+                ctx,
+                name.as_ptr().cast(),
+                name.len(),
+                value.as_ptr().cast(),
+                o_automatic,
+                0,
+                set,
+                NILF,
+            ).map(drop)
+        })
+        .and_then(|()| expand_string_buf(ctx, o, body, usize::MAX));
+    pop_variable_scope(ctx);
+    let o = expanded?;
+    Ok(o.add(strlen(o)))
+}
+#[cfg(test)]
+mod let_tests {
+    //! AGENTS.md rule #3: the pre-conversion body of `func_let` is kept
+    //! verbatim as `func_let_unsafe_oracle` and driven through the real
+    //! variable-output buffer against the converted handler.
+    use super::{
+        ExpandedArg, NILF, SIZE_MAX, define_variable_in_set, expand_string_buf, find_next_token,
+        foreach_tests::emit, func_let, let_bindings, next_token, o_automatic, pop_variable_scope,
+        push_new_variable_scope, size_t, stopchar_map, strlen,
+    };
+
+    unsafe fn func_let_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut o: *mut ::core::ffi::c_char,
+        argv: *mut *mut ::core::ffi::c_char,
+        mut _funcname: *const ::core::ffi::c_char,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        let varnames = ExpandedArg::new(
             ctx,
-            vp,
-            vlen,
-            if !p.is_null() {
-                p as *const ::core::ffi::c_char
-            } else {
-                b"\0" as *const u8 as *const ::core::ffi::c_char
-            },
-            o_automatic,
-            0,
-            (*ctx.variable_globals.current_variable_set_list.get()).set,
-            NILF,
-        ).inspect_err(|_| pop_variable_scope(ctx))?;
+            *argv.offset(0_i32 as isize),
+            ::core::ptr::null::<::core::ffi::c_char>(),
+        )?;
+        let list = ExpandedArg::new(
+            ctx,
+            *argv.offset(1_i32 as isize),
+            ::core::ptr::null::<::core::ffi::c_char>(),
+        )?;
+        let body: *const ::core::ffi::c_char = *argv.offset(2_i32 as isize);
+        let mut vp: *const ::core::ffi::c_char;
+        let mut vp_next: *const ::core::ffi::c_char = varnames.as_ptr();
+        let mut list_iterator: *const ::core::ffi::c_char = list.as_ptr();
+        let mut vlen: size_t = 0;
+        push_new_variable_scope(ctx);
         vp = find_next_token(&raw mut vp_next, &raw mut vlen);
         while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
             .offset(*vp_next as ::core::ffi::c_uchar as isize) as i32
@@ -3131,25 +3185,99 @@ unsafe fn func_let(
         {
             vp_next = vp_next.offset(1_i32 as isize);
         }
+        while *vp_next as i32 != 0 {
+            let mut len: size_t = 0;
+            let p: *mut ::core::ffi::c_char = find_next_token(&raw mut list_iterator, &raw mut len);
+            if !p.is_null() && *list_iterator as i32 != 0 {
+                list_iterator = list_iterator.offset(1_i32 as isize);
+                *p.offset(len as isize) = 0;
+            }
+            define_variable_in_set(
+                ctx,
+                vp,
+                vlen,
+                if !p.is_null() {
+                    p as *const ::core::ffi::c_char
+                } else {
+                    b"\0" as *const u8 as *const ::core::ffi::c_char
+                },
+                o_automatic,
+                0,
+                (*ctx.variable_globals.current_variable_set_list.get()).set,
+                NILF,
+            ).inspect_err(|_| pop_variable_scope(ctx))?;
+            vp = find_next_token(&raw mut vp_next, &raw mut vlen);
+            while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
+                .offset(*vp_next as ::core::ffi::c_uchar as isize) as i32
+                & (0x2_i32 | 0x4_i32)
+                != 0
+            {
+                vp_next = vp_next.offset(1_i32 as isize);
+            }
+        }
+        if !vp.is_null() {
+            define_variable_in_set(
+                ctx,
+                vp,
+                vlen,
+                next_token(list_iterator),
+                o_automatic,
+                0,
+                (*ctx.variable_globals.current_variable_set_list.get()).set,
+                NILF,
+            ).inspect_err(|_| pop_variable_scope(ctx))?;
+        }
+        o = expand_string_buf(ctx, o, body, SIZE_MAX as size_t)
+            .inspect_err(|_| pop_variable_scope(ctx))?;
+        pop_variable_scope(ctx);
+        Ok(o.add(strlen(o)))
     }
-    if !vp.is_null() {
-        define_variable_in_set(
-            ctx,
-            vp,
-            vlen,
-            next_token(list_iterator),
-            o_automatic,
-            0,
-            (*ctx.variable_globals.current_variable_set_list.get()).set,
-            NILF,
-        ).inspect_err(|_| pop_variable_scope(ctx))?;
+
+    #[test]
+    fn let_bindings_splits_words_and_remainder() {
+        assert!(let_bindings(b"", b"a b").is_empty());
+        assert!(let_bindings(b"  \t ", b"a b").is_empty());
+        assert_eq!(
+            let_bindings(b"x", b"  a b  "),
+            vec![(&b"x"[..], &b"a b  "[..])]
+        );
+        assert_eq!(
+            let_bindings(b" x  y z ", b"a\tb  c d "),
+            vec![(&b"x"[..], &b"a"[..]), (b"y", b"b"), (b"z", b"c d ")]
+        );
+        assert_eq!(
+            let_bindings(b"x y z", b"a"),
+            vec![(&b"x"[..], &b"a"[..]), (b"y", b""), (b"z", b"")]
+        );
     }
-    // Same contract as the definitions above: the scope comes back off before
-    // a rejected body expansion escapes.
-    o = expand_string_buf(ctx, o, body, SIZE_MAX as size_t)
-        .inspect_err(|_| pop_variable_scope(ctx))?;
-    pop_variable_scope(ctx);
-    Ok(o.add(strlen(o)))
+
+    #[test]
+    fn func_let_matches_unsafe_oracle() {
+        let cases: &[&[&[u8]]] = &[
+            &[b"x", b"a b c", b"<$(x)>"],
+            &[b"x y", b"a b c", b"<$(x)|$(y)>"],
+            &[b"x y z", b"a", b"<$(x)|$(y)|$(z)>"],
+            &[b"  x \t y  ", b"  a\tb   c  ", b"<$(x)|$(y)>"],
+            &[b"x y", b"a\n b\n c ", b"<$(x)|$(y)>"],
+            &[b"x", b"", b"<$(x)>"],
+            &[b"x y", b"   ", b"<$(x)|$(y)>"],
+            &[b"", b"a b", b"<$(x)>"],
+            &[b"   ", b"a b", b"-"],
+            &[b"x y", b"a b c", b"$(let y,1 2,$(x)$(y))"],
+            &[b"x", b"a", b""],
+        ];
+        for c in cases {
+            assert_eq!(
+                emit(func_let, c),
+                emit(func_let_unsafe_oracle, c),
+                "safe vs unsafe oracle diverged for args {c:?}"
+            );
+        }
+        assert_eq!(
+            emit(func_let, &[b"x y", b"a b c", b"<$(x)|$(y)>"]),
+            b"<a|b c>"
+        );
+    }
 }
 /// A pattern from `$(filter ...)`/`$(filter-out ...)`'s first argument: its
 /// literal bytes (with any escaped `%` already collapsed) plus the index of
@@ -3298,55 +3426,135 @@ unsafe fn func_error(
     argv: *mut *mut ::core::ffi::c_char,
     funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    // Classify the diagnostic function (`error`/`warning`/`info`) through the
-    // typed AST layer instead of switching on the raw first byte of the name.
-    let logfn =
-        crate::parser::LogFunction::from_funcname(::std::ffi::CStr::from_ptr(funcname).to_bytes());
-    match logfn {
-        Some(crate::parser::LogFunction::Error) => {
-            return Err(fatal_err(
-                ctx,
-                ctx.reading_file.0.get(),
-                strlen(*argv.offset(0_i32 as isize)) as size_t,
-                b"%s\0" as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str(
-                    (*argv.offset(0_i32 as isize)) as *const ::core::ffi::c_char,
-                )],
-            ));
-        }
-        Some(crate::parser::LogFunction::Warning) => {
+    use crate::parser::LogFunction;
+    // The dispatcher passes a NUL-terminated `funcname` and an `argv` holding
+    // at least one NUL-terminated argument (`error`/`warning`/`info` all have
+    // min = max = 1); borrow both once as `CStr` so lengths come from the
+    // slice instead of repeated `strlen` walks.
+    let name = ::core::ffi::CStr::from_ptr(funcname);
+    let arg = ::core::ffi::CStr::from_ptr(*argv);
+    // Classify the diagnostic function through the typed AST layer instead of
+    // switching on the raw first byte of the name.
+    match LogFunction::from_funcname(name.to_bytes()) {
+        Some(LogFunction::Error) => Err(fatal_err(
+            ctx,
+            ctx.reading_file.0.get(),
+            arg.to_bytes().len(),
+            c"%s".as_ptr(),
+            &[FmtArg::Str(arg.as_ptr())],
+        )),
+        Some(LogFunction::Warning) => {
             error(
                 ctx,
                 ctx.reading_file.0.get(),
-                strlen(*argv.offset(0_i32 as isize)) as size_t,
-                b"%s\0" as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str(
-                    (*argv.offset(0_i32 as isize)) as *const ::core::ffi::c_char,
-                )],
+                arg.to_bytes().len(),
+                c"%s".as_ptr(),
+                &[FmtArg::Str(arg.as_ptr())],
             );
+            Ok(o)
         }
-        Some(crate::parser::LogFunction::Info) => {
-            // $(info ...): build "<arg>\n\0" in an owned buffer instead of a
-            // malloc/memcpy/free sequence.
-            let src = *argv.offset(0_i32 as isize);
-            let len = strlen(src) as usize;
-            let mut msg = Vec::<u8>::with_capacity(len + 2);
-            msg.extend_from_slice(::core::slice::from_raw_parts(src as *const u8, len));
-            msg.push(b'\n');
-            msg.push(0);
-            outputs(ctx, 0, msg.as_ptr() as *const ::core::ffi::c_char);
+        Some(LogFunction::Info) => {
+            // $(info ...): "<arg>\n" on stdout, built in an owned,
+            // NUL-terminated buffer for `outputs`.
+            let mut msg = Vec::with_capacity(arg.to_bytes().len() + 2);
+            msg.extend_from_slice(arg.to_bytes());
+            msg.extend_from_slice(b"\n\0");
+            outputs(ctx, 0, msg.as_ptr().cast());
+            Ok(o)
         }
-        _ => {
-            return Err(fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                strlen(funcname) as size_t,
-                b"INTERNAL: func_error: '%s'\0" as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str((funcname) as *const ::core::ffi::c_char)],
-            ));
+        None => Err(fatal_err(
+            ctx,
+            ctx.expanding_var_floc(),
+            name.to_bytes().len(),
+            c"INTERNAL: func_error: '%s'".as_ptr(),
+            &[FmtArg::Str(name.as_ptr())],
+        )),
+    }
+}
+#[cfg(test)]
+mod func_error_tests {
+    use super::*;
+
+    /// The pre-cleanup c2rust body, kept verbatim as a differential oracle.
+    unsafe fn func_error_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        o: *mut ::core::ffi::c_char,
+        argv: *mut *mut ::core::ffi::c_char,
+        funcname: *const ::core::ffi::c_char,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        let logfn = crate::parser::LogFunction::from_funcname(
+            ::std::ffi::CStr::from_ptr(funcname).to_bytes(),
+        );
+        match logfn {
+            Some(crate::parser::LogFunction::Error) => {
+                return Err(fatal_err(
+                    ctx,
+                    ctx.reading_file.0.get(),
+                    strlen(*argv.offset(0_i32 as isize)) as size_t,
+                    b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[FmtArg::Str(
+                        (*argv.offset(0_i32 as isize)) as *const ::core::ffi::c_char,
+                    )],
+                ));
+            }
+            Some(crate::parser::LogFunction::Warning) => {
+                error(
+                    ctx,
+                    ctx.reading_file.0.get(),
+                    strlen(*argv.offset(0_i32 as isize)) as size_t,
+                    b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[FmtArg::Str(
+                        (*argv.offset(0_i32 as isize)) as *const ::core::ffi::c_char,
+                    )],
+                );
+            }
+            Some(crate::parser::LogFunction::Info) => {
+                let src = *argv.offset(0_i32 as isize);
+                let len = strlen(src) as usize;
+                let mut msg = Vec::<u8>::with_capacity(len + 2);
+                msg.extend_from_slice(::core::slice::from_raw_parts(src as *const u8, len));
+                msg.push(b'\n');
+                msg.push(0);
+                outputs(ctx, 0, msg.as_ptr() as *const ::core::ffi::c_char);
+            }
+            _ => {
+                return Err(fatal_err(
+                    ctx,
+                    ctx.expanding_var_floc(),
+                    strlen(funcname) as size_t,
+                    b"INTERNAL: func_error: '%s'\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[FmtArg::Str((funcname) as *const ::core::ffi::c_char)],
+                ));
+            }
+        }
+        Ok(o)
+    }
+
+    /// The non-fatal arms (`warning`, `info`) print and hand back the output
+    /// cursor unchanged; the safe and oracle bodies must agree on that for
+    /// every argument shape. (The fatal arms run `die_cleanup`, which a unit
+    /// test must not trigger; the fixtures cover them against the C oracle.)
+    #[test]
+    fn func_error_matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        let mut buf = [0 as ::core::ffi::c_char; 4];
+        let o = buf.as_mut_ptr();
+        for name in [c"warning", c"info"] {
+            for arg in [c"", c"msg", c"two words", c"tab\there"] {
+                let mut argv = [arg.as_ptr().cast_mut(), ::core::ptr::null_mut()];
+                // SAFETY: `argv` holds one valid NUL-terminated argument and
+                // `name` is a NUL-terminated `error`/`warning`/`info` name.
+                let (got, want) = unsafe {
+                    (
+                        func_error(&ctx, o, argv.as_mut_ptr(), name.as_ptr()),
+                        func_error_unsafe_oracle(&ctx, o, argv.as_mut_ptr(), name.as_ptr()),
+                    )
+                };
+                assert_eq!(got.ok(), Some(o), "{name:?} {arg:?}");
+                assert_eq!(want.ok(), Some(o), "{name:?} {arg:?}");
+            }
         }
     }
-    Ok(o)
 }
 /// Alphabetically sort the whitespace-separated words of `bytes`, drop
 /// duplicates, and rejoin single-space-separated — the transformation
@@ -3643,51 +3851,39 @@ fn classify_textint(t: &[u8]) -> TextInt {
     }
 }
 
-/// # Safety
-///
-/// C-style API operating on raw pointers; `number` and `msg` must be valid
-/// NUL-terminated strings and the out-parameters must be valid for writes.
-/// Returns [`BuildError`](crate::build_result::BuildError) on an empty or
-/// non-numeric value rather than ending the process; the sole caller
-/// (`func_intcmp`) propagates it out through the dispatch ABI (#432 Phase B,
-/// #442).
-unsafe fn parse_textint(
-    ctx: &crate::execctx::ExecContext,
-    number: *const ::core::ffi::c_char,
-    msg: *const ::core::ffi::c_char,
-    sign: *mut i32,
-    numstart: *mut *const ::core::ffi::c_char,
-) -> Result<*const ::core::ffi::c_char, crate::build_result::BuildError> {
-    let p: *const ::core::ffi::c_char = next_token(number);
-    let t = ::core::ffi::CStr::from_ptr(p).to_bytes();
+/// Parse a textual integer the way make's `parse_textint` does: skip leading
+/// `MAP_SPACE` whitespace (`next_token`), then classify the rest. On success
+/// returns the sign (`-1`/`0`/`+1`) and the significant digits (leading zeros
+/// stripped, empty for zero) as a sub-slice of `number`; on failure returns
+/// the [`TextInt`] diagnostic class (`Empty` or `NotNumeric`). Pure.
+fn parse_textint(number: &[u8]) -> Result<(i32, &[u8]), TextInt> {
+    let lead = number
+        .iter()
+        .position(|&c| !is_map_space(c))
+        .unwrap_or(number.len());
+    let t = &number[lead..];
     match classify_textint(t) {
-        TextInt::Empty => Err(fatal_err(
-            ctx,
-            ctx.expanding_var_floc(),
-            strlen(msg) as size_t,
-            b"%s: empty value\0" as *const u8 as *const ::core::ffi::c_char,
-            &[FmtArg::Str((msg) as *const ::core::ffi::c_char)],
-        )),
-        TextInt::NotNumeric => Err(fatal_err(
-            ctx,
-            ctx.expanding_var_floc(),
-            (strlen(msg) as size_t).wrapping_add(strlen(number) as size_t),
-            b"%s: '%s'\0" as *const u8 as *const ::core::ffi::c_char,
-            &[
-                FmtArg::Str((msg) as *const ::core::ffi::c_char),
-                FmtArg::Str((number) as *const ::core::ffi::c_char),
-            ],
-        )),
         TextInt::Parsed {
-            sign: s,
+            sign,
             num_start,
             num_end,
-        } => {
-            *sign = s;
-            *numstart = p.add(num_start);
-            Ok(p.add(num_end))
-        }
+        } => Ok((sign, &t[num_start..num_end])),
+        failure => Err(failure),
     }
+}
+
+/// Which optional result argument of `$(intcmp lhs,rhs[,lt[,eq[,gt]]])` to
+/// expand, as an index into the `n_extra` arguments after the two operands,
+/// or `None` when nothing is expanded. An omitted `gt` falls back to `eq`;
+/// an omitted `eq` expands to nothing. Pure.
+fn intcmp_branch(cmp: i32, n_extra: usize) -> Option<usize> {
+    let idx = match cmp.cmp(&0) {
+        ::core::cmp::Ordering::Less => 0,
+        ::core::cmp::Ordering::Equal => 1,
+        ::core::cmp::Ordering::Greater if n_extra >= 3 => 2,
+        ::core::cmp::Ordering::Greater => 1,
+    };
+    (idx < n_extra).then_some(idx)
 }
 /// Compare two integers parsed by `parse_textint`, given each one's sign
 /// (`-1`, `0`, or `+1`) and the byte span of its magnitude digits as the
@@ -3713,79 +3909,69 @@ fn compare_textint(lsign: i32, ldigits: &[u8], rsign: i32, rdigits: &[u8]) -> i3
     cmp
 }
 
+/// `$(intcmp lhs,rhs[,lt[,eq[,gt]]])`: compare two integers of arbitrary
+/// length; with no result arguments, echo the (normalised) value when equal.
+/// Rejects an empty or non-numeric operand with a fatal
+/// [`BuildError`](crate::build_result::BuildError).
+///
+/// # Safety
+///
+/// `argv` must be the dispatcher's NULL-terminated array of 2..=5
+/// NUL-terminated C strings, and `o` the current variable-buffer cursor.
 unsafe fn func_intcmp(
     ctx: &crate::execctx::ExecContext,
     mut o: *mut ::core::ffi::c_char,
-    mut argv: *mut *mut ::core::ffi::c_char,
-    mut _funcname: *const ::core::ffi::c_char,
+    argv: *mut *mut ::core::ffi::c_char,
+    _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut lsign: i32 = 0;
-    let mut rsign: i32 = 0;
-    let mut lnum: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
-    let mut rnum: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
-    let lhs_str = ExpandedArg::new(
-        ctx,
-        *argv.offset(0_i32 as isize),
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    )?;
-    let rhs_str = ExpandedArg::new(
-        ctx,
-        *argv.offset(1_i32 as isize),
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    )?;
-    let llim: *const ::core::ffi::c_char = parse_textint(
-        ctx,
-        lhs_str.as_ptr(),
-        b"non-numeric first argument to 'intcmp' function\0"
-            as *const u8 as *const ::core::ffi::c_char,
-        &raw mut lsign,
-        &raw mut lnum,
-    )?;
-    let rlim: *const ::core::ffi::c_char = parse_textint(
-        ctx,
-        rhs_str.as_ptr(),
-        b"non-numeric second argument to 'intcmp' function\0"
-            as *const u8 as *const ::core::ffi::c_char,
-        &raw mut rsign,
-        &raw mut rnum,
-    )?;
-    // `parse_textint` hands back end pointers; form the digit spans once at the
-    // boundary and let the pure comparator do the rest.
-    let ldigits = ::core::slice::from_raw_parts(lnum as *const u8, llim.offset_from(lnum) as usize);
-    let rdigits = ::core::slice::from_raw_parts(rnum as *const u8, rlim.offset_from(rnum) as usize);
-    let llen: ptrdiff_t = ldigits.len() as ptrdiff_t;
-    let cmp: i32 = compare_textint(lsign, ldigits, rsign, rdigits);
-    argv = argv.offset(2_i32 as isize);
-    if (*argv).is_null() && cmp == 0 {
+    let argc = (0..).take_while(|&i| !(*argv.add(i)).is_null()).count();
+    let args = ::core::slice::from_raw_parts(argv, argc);
+    let lhs = ExpandedArg::new(ctx, args[0], ::core::ptr::null())?;
+    let rhs = ExpandedArg::new(ctx, args[1], ::core::ptr::null())?;
+    let msgs = [
+        c"non-numeric first argument to 'intcmp' function",
+        c"non-numeric second argument to 'intcmp' function",
+    ];
+    let mut operands: [(i32, &[u8]); 2] = [(0, b""); 2];
+    for ((slot, arg), msg) in operands.iter_mut().zip([&lhs, &rhs]).zip(msgs) {
+        let number = ::core::ffi::CStr::from_ptr(arg.as_ptr());
+        *slot = match parse_textint(number.to_bytes()) {
+            Ok(parsed) => parsed,
+            Err(TextInt::NotNumeric) => {
+                return Err(fatal_err(
+                    ctx,
+                    ctx.expanding_var_floc(),
+                    msg.to_bytes().len().wrapping_add(number.to_bytes().len()),
+                    c"%s: '%s'".as_ptr(),
+                    &[FmtArg::Str(msg.as_ptr()), FmtArg::Str(number.as_ptr())],
+                ));
+            }
+            Err(_) => {
+                return Err(fatal_err(
+                    ctx,
+                    ctx.expanding_var_floc(),
+                    msg.to_bytes().len(),
+                    c"%s: empty value".as_ptr(),
+                    &[FmtArg::Str(msg.as_ptr())],
+                ));
+            }
+        };
+    }
+    let [(lsign, ldigits), (rsign, rdigits)] = operands;
+    let cmp = compare_textint(lsign, ldigits, rsign, rdigits);
+    let extra = &args[2..];
+    if extra.is_empty() && cmp == 0 {
         if lsign < 0 {
-            o = variable_buffer_output(
-                ctx,
-                o,
-                b"-\0" as *const u8 as *const ::core::ffi::c_char,
-                1,
-            );
+            o = variable_buffer_output(ctx, o, c"-".as_ptr(), 1);
         }
-        o = variable_buffer_output(
-            ctx,
-            o,
-            lnum.offset(-((lsign == 0) as i32 as isize)),
-            (llen + (lsign == 0) as i32 as ptrdiff_t) as size_t,
-        );
+        // Zero has no significant digits left after stripping; echo one `0`.
+        let digits: &[u8] = if lsign == 0 { b"0" } else { ldigits };
+        o = variable_buffer_output(ctx, o, digits.as_ptr().cast(), digits.len());
     }
-    if !(*argv).is_null() && cmp >= 0 {
-        argv = argv.offset(1_i32 as isize);
-        if cmp > 0 && !(*argv).is_null() && !(*argv.offset(1_i32 as isize)).is_null() {
-            argv = argv.offset(1_i32 as isize);
-        }
-    }
-    if !(*argv).is_null() {
-        let expansion = ExpandedArg::new(ctx, *argv, ::core::ptr::null::<::core::ffi::c_char>())?;
-        o = variable_buffer_output(
-            ctx,
-            o,
-            expansion.as_ptr(),
-            strlen(expansion.as_ptr()) as size_t,
-        );
+    if let Some(i) = intcmp_branch(cmp, extra.len()) {
+        let expansion = ExpandedArg::new(ctx, extra[i], ::core::ptr::null())?;
+        let len = ::core::ffi::CStr::from_ptr(expansion.as_ptr()).count_bytes();
+        o = variable_buffer_output(ctx, o, expansion.as_ptr(), len);
     }
     Ok(o)
 }
@@ -6473,6 +6659,185 @@ mod builtin_rejection_tests {
             !pad.is_empty(),
             "sign and padding do not defeat the compare"
         );
+    }
+
+    /// The pre-cleanup `parse_textint`, preserved verbatim as a test oracle.
+    unsafe fn parse_textint_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        number: *const ::core::ffi::c_char,
+        msg: *const ::core::ffi::c_char,
+        sign: *mut i32,
+        numstart: *mut *const ::core::ffi::c_char,
+    ) -> Result<*const ::core::ffi::c_char, crate::build_result::BuildError> {
+        use super::{FmtArg, TextInt, classify_textint, fatal_err, next_token, size_t, strlen};
+        let p: *const ::core::ffi::c_char = next_token(number);
+        let t = ::core::ffi::CStr::from_ptr(p).to_bytes();
+        match classify_textint(t) {
+            TextInt::Empty => Err(fatal_err(
+                ctx,
+                ctx.expanding_var_floc(),
+                strlen(msg) as size_t,
+                b"%s: empty value\0" as *const u8 as *const ::core::ffi::c_char,
+                &[FmtArg::Str((msg) as *const ::core::ffi::c_char)],
+            )),
+            TextInt::NotNumeric => Err(fatal_err(
+                ctx,
+                ctx.expanding_var_floc(),
+                (strlen(msg) as size_t).wrapping_add(strlen(number) as size_t),
+                b"%s: '%s'\0" as *const u8 as *const ::core::ffi::c_char,
+                &[
+                    FmtArg::Str((msg) as *const ::core::ffi::c_char),
+                    FmtArg::Str((number) as *const ::core::ffi::c_char),
+                ],
+            )),
+            TextInt::Parsed {
+                sign: s,
+                num_start,
+                num_end,
+            } => {
+                *sign = s;
+                *numstart = p.add(num_start);
+                Ok(p.add(num_end))
+            }
+        }
+    }
+
+    /// The pre-cleanup `func_intcmp`, preserved verbatim as a test oracle.
+    unsafe fn func_intcmp_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut o: *mut ::core::ffi::c_char,
+        mut argv: *mut *mut ::core::ffi::c_char,
+        mut _funcname: *const ::core::ffi::c_char,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        use super::{ExpandedArg, compare_textint, ptrdiff_t, size_t, strlen};
+        use crate::expand::variable_buffer_output;
+        let mut lsign: i32 = 0;
+        let mut rsign: i32 = 0;
+        let mut lnum: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
+        let mut rnum: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
+        let lhs_str = ExpandedArg::new(
+            ctx,
+            *argv.offset(0_i32 as isize),
+            ::core::ptr::null::<::core::ffi::c_char>(),
+        )?;
+        let rhs_str = ExpandedArg::new(
+            ctx,
+            *argv.offset(1_i32 as isize),
+            ::core::ptr::null::<::core::ffi::c_char>(),
+        )?;
+        let llim: *const ::core::ffi::c_char = parse_textint_unsafe_oracle(
+            ctx,
+            lhs_str.as_ptr(),
+            b"non-numeric first argument to 'intcmp' function\0"
+                as *const u8 as *const ::core::ffi::c_char,
+            &raw mut lsign,
+            &raw mut lnum,
+        )?;
+        let rlim: *const ::core::ffi::c_char = parse_textint_unsafe_oracle(
+            ctx,
+            rhs_str.as_ptr(),
+            b"non-numeric second argument to 'intcmp' function\0"
+                as *const u8 as *const ::core::ffi::c_char,
+            &raw mut rsign,
+            &raw mut rnum,
+        )?;
+        let ldigits =
+            ::core::slice::from_raw_parts(lnum as *const u8, llim.offset_from(lnum) as usize);
+        let rdigits =
+            ::core::slice::from_raw_parts(rnum as *const u8, rlim.offset_from(rnum) as usize);
+        let llen: ptrdiff_t = ldigits.len() as ptrdiff_t;
+        let cmp: i32 = compare_textint(lsign, ldigits, rsign, rdigits);
+        argv = argv.offset(2_i32 as isize);
+        if (*argv).is_null() && cmp == 0 {
+            if lsign < 0 {
+                o = variable_buffer_output(
+                    ctx,
+                    o,
+                    b"-\0" as *const u8 as *const ::core::ffi::c_char,
+                    1,
+                );
+            }
+            o = variable_buffer_output(
+                ctx,
+                o,
+                lnum.offset(-((lsign == 0) as i32 as isize)),
+                (llen + (lsign == 0) as i32 as ptrdiff_t) as size_t,
+            );
+        }
+        if !(*argv).is_null() && cmp >= 0 {
+            argv = argv.offset(1_i32 as isize);
+            if cmp > 0 && !(*argv).is_null() && !(*argv.offset(1_i32 as isize)).is_null() {
+                argv = argv.offset(1_i32 as isize);
+            }
+        }
+        if !(*argv).is_null() {
+            let expansion =
+                ExpandedArg::new(ctx, *argv, ::core::ptr::null::<::core::ffi::c_char>())?;
+            o = variable_buffer_output(
+                ctx,
+                o,
+                expansion.as_ptr(),
+                strlen(expansion.as_ptr()) as size_t,
+            );
+        }
+        Ok(o)
+    }
+
+    #[test]
+    fn intcmp_matches_unsafe_oracle() {
+        let cases: &[&[&str]] = &[
+            &["7", "7"],
+            &["2", "10"],
+            &["10", "2"],
+            &["-3", "-3"],
+            &["-0", "+000"],
+            &["0", "0"],
+            &[" +4 ", "4"],
+            &["-12", "-9"],
+            &["0012", "12"],
+            &[
+                "123456789012345678901234567890",
+                "123456789012345678901234567891",
+            ],
+            &["1", "2", "lt"],
+            &["2", "2", "lt"],
+            &["3", "2", "lt"],
+            &["1", "2", "lt", "eq"],
+            &["2", "2", "lt", "eq"],
+            &["3", "2", "lt", "eq"],
+            &["1", "2", "lt", "eq", "gt"],
+            &["2", "2", "lt", "eq", "gt"],
+            &["3", "2", "lt", "eq", "gt"],
+            &["-5", "5", "", "eq", "gt"],
+            &["x", "2"],
+            &["1", "y"],
+            &["", "2"],
+            &["1", "  "],
+            &["1 2", "1"],
+        ];
+        for args in cases {
+            let new = unsafe { drive(func_intcmp, "intcmp", args) };
+            let old = unsafe { drive(func_intcmp_unsafe_oracle, "intcmp", args) };
+            match (new, old) {
+                (Ok(n), Ok(o)) => assert_eq!(n, o, "intcmp output differs for {args:?}"),
+                (Err(_), Err(_)) => {}
+                (n, o) => panic!("intcmp result kind differs for {args:?}: {n:?} vs {o:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn intcmp_branch_selects_result_argument() {
+        use super::intcmp_branch;
+        assert_eq!(intcmp_branch(-1, 0), None);
+        assert_eq!(intcmp_branch(0, 0), None);
+        assert_eq!(intcmp_branch(1, 0), None);
+        assert_eq!(intcmp_branch(-1, 1), Some(0));
+        assert_eq!(intcmp_branch(0, 1), None);
+        assert_eq!(intcmp_branch(1, 1), None);
+        assert_eq!(intcmp_branch(0, 2), Some(1));
+        assert_eq!(intcmp_branch(1, 2), Some(1));
+        assert_eq!(intcmp_branch(1, 3), Some(2));
     }
 
     #[test]

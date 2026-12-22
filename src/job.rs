@@ -10,8 +10,8 @@ use libc::{getloadavg, stpcpy, strsignal};
 use {
     crate::{
         file::{
-            CommandState, FileId, FileNode, UpdateStatus, VariableSet, VariableSetList, cs_finished,
-            cs_running, us_failed, us_question, us_success,
+            CommandState, FileId, FileNode, UpdateStatus, VariableSet, VariableSetList, cs_running,
+            us_failed, us_question, us_success,
         },
         misc::{xmalloc, xstrdup},
         recipe::RecipeLineFlags,
@@ -447,19 +447,16 @@ pub unsafe fn unblock_all_sigs() {
     );
 }
 /// Build the `<file>:<line>` location label for a failed child's error message,
-/// or the static `<builtin>` when the recipe has no source location. Any heap
-/// buffer is pushed onto `allocations` so it outlives the `error()` call that
-/// reads it. Split out of `child_error`.
-fn child_error_label(floc: &Floc, allocations: &mut Vec<Vec<u8>>) -> *const ::core::ffi::c_char {
+/// or `<builtin>` when the recipe has no source location. Split out of
+/// `child_error`.
+fn child_error_label(floc: &Floc) -> Vec<u8> {
     let Some(filenm) = floc.filenm else {
-        return b"<builtin>\0" as *const u8 as *const ::core::ffi::c_char;
+        return b"<builtin>".to_vec();
     };
     let mut label = filenm.to_bytes().to_vec();
     label.push(b':');
     label.extend_from_slice(floc.lineno.wrapping_add(floc.offset).to_string().as_bytes());
-    label.push(0);
-    allocations.push(label);
-    allocations.last().unwrap().as_ptr() as *const ::core::ffi::c_char
+    label
 }
 
 /// The original `sprintf`-based body of [`child_error_label`], kept as the
@@ -639,88 +636,120 @@ fn entry_node(guard: &mut FileNode, entry: usize) -> &mut FileNode {
     }
 }
 
+/// The two halves of a failed child's error line, split around the signal
+/// description (which only libc's `strsignal` can produce).
+///
+/// `head` is `<pre>[<label>: <target>] ` plus, for a plain non-zero exit,
+/// `Error <code>`; `tail` is `<dump><post><smode>`. Both carry a trailing NUL so
+/// they can be handed to the `%s` formatter directly.
+#[derive(Debug, PartialEq, Eq)]
+struct ChildErrorParts {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+/// Build [`ChildErrorParts`] for a child that exited with `exit_code` or was
+/// killed by `exit_sig` (non-zero). `ignored` selects the `(ignored)` form used
+/// for `-`-prefixed recipe lines.
+fn child_error_parts(
+    label: &[u8],
+    target: &[u8],
+    exit_code: i32,
+    exit_sig: i32,
+    coredump: bool,
+    ignored: bool,
+    smode: &::core::ffi::CStr,
+) -> ChildErrorParts {
+    let (pre, post): (&[u8], &[u8]) = if ignored {
+        (b"", b" (ignored)")
+    } else {
+        (b"*** ", b"")
+    };
+    let dump: &[u8] = if exit_sig != 0 && coredump {
+        b" (core dumped)"
+    } else {
+        b""
+    };
+    // `%s` stops at the first NUL, so an embedded NUL in the name truncates it.
+    let target = target.split(|&b| b == 0).next().unwrap_or_default();
+
+    let mut head = Vec::new();
+    head.extend_from_slice(pre);
+    head.push(b'[');
+    head.extend_from_slice(label);
+    head.extend_from_slice(b": ");
+    head.extend_from_slice(target);
+    head.extend_from_slice(b"] ");
+    if exit_sig == 0 {
+        head.extend_from_slice(format!("Error {exit_code}").as_bytes());
+    }
+    head.push(0);
+
+    let mut tail = Vec::new();
+    tail.extend_from_slice(dump);
+    tail.extend_from_slice(post);
+    tail.extend_from_slice(smode.to_bytes_with_nul());
+    ChildErrorParts { head, tail }
+}
+
+/// Report a failed (or ignored-failure) recipe command for `child`.
+///
+/// # Safety
+///
+/// Calls libc `strsignal` and the printf-style [`error`]; `child` must be the
+/// live child whose command just finished.
 unsafe fn child_error(
     ctx: &crate::execctx::ExecContext,
-    child: *mut Child,
+    child: &mut Child,
     exit_code: i32,
     exit_sig: i32,
     coredump: i32,
     ignored: i32,
 ) {
-    let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
-    let mut pre: *const ::core::ffi::c_char = b"*** \0" as *const u8 as *const ::core::ffi::c_char;
-    let mut post: *const ::core::ffi::c_char = b"\0" as *const u8 as *const ::core::ffi::c_char;
-    let mut dump: *const ::core::ffi::c_char = b"\0" as *const u8 as *const ::core::ffi::c_char;
-    let cmd_offset = ((*child).command_line as u64).saturating_sub(1);
-    let floc = recipe_floc(ctx, (*child).file, cmd_offset);
-    let name_buf = file_name_cstr(ctx, (*child).file);
-    let f_name: *const ::core::ffi::c_char = name_buf.as_ptr() as *const ::core::ffi::c_char;
-    let mut smode: Option<&::core::ffi::CStr> = None;
-    let l: size_t;
-    if ignored != 0 && crate::entry::opt_run_silent(ctx) {
+    let ignored = ignored != 0;
+    if ignored && crate::entry::opt_run_silent(ctx) {
         return;
     }
-    if exit_sig != 0 && coredump != 0 {
-        dump = b" (core dumped)\0" as *const u8 as *const ::core::ffi::c_char;
-    }
-    if ignored != 0 {
-        pre = b"\0" as *const u8 as *const ::core::ffi::c_char;
-        post = b" (ignored)\0" as *const u8 as *const ::core::ffi::c_char;
-    }
-    let nm = child_error_label(&floc, &mut alloca_allocations);
-    l = strlen(pre)
-        .wrapping_add(strlen(nm))
-        .wrapping_add(strlen(f_name))
-        .wrapping_add(strlen(post)) as size_t;
-    if let Some(label) = crate::shuffle::get_mode(ctx) {
-        let mut buf = format!(" shuffle={}", label).into_bytes();
-        buf.push(0);
-        alloca_allocations.push(buf);
-        smode = Some(
-            ::core::ffi::CStr::from_bytes_with_nul(alloca_allocations.last().unwrap())
-                .expect("shuffle label is NUL-terminated with no interior NUL"),
-        );
-    }
-    set_output_context(if (*child).output.syncout() as i32 != 0 {
-        &raw mut (*child).output
+    // `usize` always fits in `u64` on supported targets, so this never saturates.
+    let cmd_offset = u64::try_from(child.command_line.saturating_sub(1)).unwrap_or(u64::MAX);
+    let floc = recipe_floc(ctx, child.file, cmd_offset);
+    let label = child_error_label(&floc);
+    let name_buf = file_name_cstr(ctx, child.file);
+    let smode = crate::shuffle::get_mode(ctx).map(|mode| {
+        ::std::ffi::CString::new(format!(" shuffle={mode}"))
+            .expect("shuffle label has no interior NUL")
+    });
+    let parts = child_error_parts(
+        &label,
+        &name_buf,
+        exit_code,
+        exit_sig,
+        coredump != 0,
+        ignored,
+        smode_or_empty(smode.as_deref()),
+    );
+    set_output_context(if child.output.syncout() != 0 {
+        &raw mut child.output
     } else {
         ::core::ptr::null_mut::<output>()
     });
     show_goal_error(ctx);
-    if exit_sig == 0 {
-        error(
-            ctx,
-            NILF,
-            l.wrapping_add(INTSTR_LENGTH),
-            b"%s[%s: %s] Error %d%s%s\0" as *const u8 as *const ::core::ffi::c_char,
-            &[
-                FmtArg::Str((pre) as *const ::core::ffi::c_char),
-                FmtArg::Str((nm) as *const ::core::ffi::c_char),
-                FmtArg::Str((f_name) as *const ::core::ffi::c_char),
-                FmtArg::Int((exit_code) as i64),
-                FmtArg::Str((post) as *const ::core::ffi::c_char),
-                FmtArg::Str(smode_or_empty(smode).as_ptr()),
-            ],
-        );
+    let signal_desc = if exit_sig == 0 {
+        c"".as_ptr()
     } else {
-        let s: *const ::core::ffi::c_char = strsignal(exit_sig);
-        error(
-            ctx,
-            NILF,
-            l.wrapping_add(strlen(s) as size_t)
-                .wrapping_add(strlen(dump) as size_t),
-            b"%s[%s: %s] %s%s%s%s\0" as *const u8 as *const ::core::ffi::c_char,
-            &[
-                FmtArg::Str((pre) as *const ::core::ffi::c_char),
-                FmtArg::Str((nm) as *const ::core::ffi::c_char),
-                FmtArg::Str((f_name) as *const ::core::ffi::c_char),
-                FmtArg::Str((s) as *const ::core::ffi::c_char),
-                FmtArg::Str((dump) as *const ::core::ffi::c_char),
-                FmtArg::Str((post) as *const ::core::ffi::c_char),
-                FmtArg::Str(smode_or_empty(smode).as_ptr()),
-            ],
-        );
-    }
+        strsignal(exit_sig).cast_const()
+    };
+    error(
+        ctx,
+        NILF,
+        0,
+        c"%s%s%s".as_ptr(),
+        &[
+            FmtArg::Str(parts.head.as_ptr().cast()),
+            FmtArg::Str(signal_desc),
+            FmtArg::Str(parts.tail.as_ptr().cast()),
+        ],
+    );
     set_output_context(::core::ptr::null_mut::<output>());
 }
 /// Number of children reaped by the `SIGCHLD` handler and not yet processed
@@ -1031,7 +1060,7 @@ pub unsafe fn reap_children(
         dontcare = (*c).dontcare() as i32;
         if child_failed != 0 && (*c).noerror() == 0 && !crate::entry::opt_ignore_errors(ctx) {
             if dontcare == 0 && child_failed == MAKE_FAILURE {
-                child_error(ctx, c, exit_code, exit_sig, coredump, 0);
+                child_error(ctx, &mut *c, exit_code, exit_sig, coredump, 0);
             }
             set_file_update_status_entry(
                 ctx,
@@ -1060,7 +1089,7 @@ pub unsafe fn reap_children(
             }
         } else {
             if child_failed != 0 {
-                child_error(ctx, c, exit_code, exit_sig, coredump, 1);
+                child_error(ctx, &mut *c, exit_code, exit_sig, coredump, 1);
                 child_failed = 0;
             }
             if job_next_command(c) != 0 {
@@ -1520,126 +1549,121 @@ pub unsafe fn start_job_command(
     set_output_context(::core::ptr::null_mut::<output>());
     outcome
 }
+/// Try to start the job `c`. If the load is too high (and it is not a remote
+/// job) the child is pushed back onto `ctx.waiting_jobs` and `Ok(false)` is
+/// returned; otherwise its first command is started and `Ok(true)` returned.
+/// A job left running goes onto the `ctx.children` chain; a job that finished
+/// immediately has its target noticed and the child freed.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `c` must point to a valid, heap-allocated [`Child`] that is not on any job
+/// chain and is not otherwise borrowed; ownership passes to this function (it
+/// is linked into a chain or freed).
 pub unsafe fn start_waiting_job(
     ctx: &crate::execctx::ExecContext,
     c: *mut Child,
-) -> Result<i32, crate::build_result::BuildError> {
-    let f: FileId = (*c).file;
-    let e: usize = (*c).entry;
-    (*c).set_remote(ctx.remote_backend.0.can_start_job(true) as ::core::ffi::c_uint);
-    if (*c).remote() == 0 && (job_slots_used(ctx) > 0 && load_too_high(ctx) != 0) {
+) -> Result<bool, crate::build_result::BuildError> {
+    let child = &mut *c;
+    let (f, e) = (child.file, child.entry);
+    child.set_remote(u32::from(ctx.remote_backend.0.can_start_job(true)));
+    if child.remote() == 0 && job_slots_used(ctx) > 0 && load_too_high(ctx) != 0 {
         set_file_command_state_entry(ctx, f, e, cs_running);
-        (*c).next = ctx.waiting_jobs.0.get();
+        child.next = ctx.waiting_jobs.0.get();
         ctx.waiting_jobs.0.set(c);
-        return Ok(0);
+        return Ok(false);
     }
-    start_job_command(ctx, c)?;
+    start_job_command(ctx, ::core::ptr::from_mut(child))?;
     // Finished states (cs_not_started reset to success, cs_finished) need the
     // file noticed and the child freed; a still-running job does not.
-    let mut finish = false;
-    match file_command_state_entry(ctx, f, e) as i32 {
-        2 => {
-            (*c).next = ctx.children.0.get();
-            if (*c).pid > 0 {
-                if 0x4_i32 & db_level(ctx) != 0 {
-                    let fname = file_name_cstr(ctx, (*c).file);
+    let finish = match file_command_state_entry(ctx, f, e) {
+        CommandState::Running => {
+            child.next = ctx.children.0.get();
+            if child.pid > 0 {
+                if crate::entry::DB_JOBS & db_level(ctx) != 0 {
+                    let fname = file_name_cstr(ctx, child.file);
+                    let remote: &[u8] = if child.remote() != 0 {
+                        b" (remote)"
+                    } else {
+                        b""
+                    };
                     crate::output::trace_parts(&[
                         b"Putting child ",
                         &ptr_bytes(c),
                         b" (",
                         &fname[..fname.len() - 1],
                         b") PID ",
-                        &pid_bytes((*c).pid),
-                        if (*c).remote() as i32 != 0 {
-                            b" (remote)"
-                        } else {
-                            b""
-                        },
+                        &pid_bytes(child.pid),
+                        remote,
                         b" on the chain.\n",
                     ]);
                 }
                 ctx.job_slots_used.0.fetch_add(1, Ordering::Relaxed);
-                if (*c).jobslot() as i32 == 0 {} else {
-                    panic!("assertion failed: c->jobslot == 0");
-                };
-                (*c).set_jobslot(1 as ::core::ffi::c_uint as ::core::ffi::c_uint);
+                assert!(child.jobslot() == 0, "assertion failed: c->jobslot == 0");
+                child.set_jobslot(1);
             }
             ctx.children.0.set(c);
             unblock_sigs(ctx);
+            false
         }
-        0 => {
+        CommandState::NotStarted => {
             set_file_update_status_entry(ctx, f, e, UpdateStatus::Success);
-            finish = true;
+            true
         }
-        3 => {
-            finish = true;
+        CommandState::Finished => true,
+        CommandState::DepsRunning => {
+            panic!("assertion failed: f->command_state == cs_finished")
         }
-        _ => {
-            if file_command_state_entry(ctx, f, e) as i32 == cs_finished as i32 {} else {
-                panic!("assertion failed: f->command_state == cs_finished");
-            };
-        }
-    }
+    };
     if finish {
         notice_finished_file(ctx, f, e)?;
         free_child(ctx, c)?;
     }
-    Ok(1)
+    Ok(true)
 }
 /// Fold one unescaped backslash-newline (and the whitespace around it) inside a
 /// `$(...)`/`${...}` reference to a single space — or, when the backslash is
-/// itself escaped, copy it through verbatim. `ref_0` marks the start of the
-/// reference body and `outref` its first written byte (bounding the trailing-
-/// whitespace rewind). Returns the advanced `(out, in_0)` write/read cursors.
+/// itself escaped, copy it through verbatim.
 ///
-/// # Safety
-///
-/// Cursors must point within one writable, NUL-terminated recipe-line buffer,
-/// with `in_0` at a `\`-`\n` pair; `ref_0`/`outref` bound the current reference.
-unsafe fn fold_ref_continuation(
-    mut out: *mut ::core::ffi::c_char,
-    mut in_0: *mut ::core::ffi::c_char,
-    ref_0: *mut ::core::ffi::c_char,
-    outref: *mut ::core::ffi::c_char,
-) -> (*mut ::core::ffi::c_char, *mut ::core::ffi::c_char) {
-    let mut quoted: i32 = 0;
-    let mut p: *mut ::core::ffi::c_char = in_0.offset(-(1_i32 as isize));
-    while p > ref_0 && *p as i32 == '\\' as i32 {
-        quoted = (quoted == 0) as i32;
-        p = p.offset(-1_i32 as isize);
-    }
-    if quoted != 0 {
-        let fresh2 = in_0;
-        in_0 = in_0.offset(1_i32 as isize);
-        let fresh3 = out;
-        out = out.offset(1_i32 as isize);
-        *fresh3 = *fresh2;
+/// `line` starts at the reference's first written byte (so the trailing-
+/// whitespace rewind of `out` stops at index 0) and runs through the line's
+/// NUL terminator. `body_start` is the index of the first byte of the reference
+/// body, bounding the backward scan for escaping backslashes; `in_0` is the
+/// index of the `\` of a `\`-`\n` pair and `out` the write cursor (`out <=
+/// in_0`). Returns the advanced `(out, in_0)` write/read indices.
+fn fold_ref_continuation(
+    line: &mut [u8],
+    mut out: usize,
+    mut in_0: usize,
+    body_start: usize,
+) -> (usize, usize) {
+    const MAP_BLANK: u16 = 0x2;
+    const MAP_NEWLINE: u16 = 0x4;
+    let has_class = |b: u8, mask: u16| stopchar_map()[usize::from(b)] & mask != 0;
+
+    // The backslash at `in_0` is escaped when an odd number of further
+    // backslashes immediately precede it inside the reference body.
+    let preceding = line[body_start..in_0]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    if preceding % 2 == 1 {
+        line[out] = line[in_0];
+        (out + 1, in_0 + 1)
     } else {
-        in_0 = in_0.offset(2_i32 as isize);
-        while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-            .offset(*in_0 as ::core::ffi::c_uchar as isize) as i32
-            & (0x2_i32 | 0x4_i32)
-            != 0
-        {
-            in_0 = in_0.offset(1_i32 as isize);
+        in_0 += 2;
+        // The NUL terminator is neither blank nor newline, so this stops
+        // inside `line`.
+        while has_class(line[in_0], MAP_BLANK | MAP_NEWLINE) {
+            in_0 += 1;
         }
-        while out > outref
-            && *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-                .offset(*out.offset(-1_i32 as isize) as ::core::ffi::c_uchar as isize) as i32
-                & 0x2_i32
-                != 0
-        {
-            out = out.offset(-1_i32 as isize);
+        while out > 0 && has_class(line[out - 1], MAP_BLANK) {
+            out -= 1;
         }
-        let fresh4 = out;
-        out = out.offset(1_i32 as isize);
-        *fresh4 = ' ' as i32 as ::core::ffi::c_char;
+        line[out] = b' ';
+        (out + 1, in_0)
     }
-    (out, in_0)
 }
 
 /// Collapse one `$(...)`/`${...}` reference body in place. `ref_0` points just
@@ -1671,7 +1695,19 @@ unsafe fn collapse_one_ref(
     let mut count: i32 = 0;
     while *in_0 as i32 != 0 {
         if *in_0 as i32 == '\\' as i32 && *in_0.offset(1_i32 as isize) as i32 == '\n' as i32 {
-            (out, in_0) = fold_ref_continuation(out, in_0, ref_0, outref);
+            // `outref..=NUL` is one writable, NUL-terminated span: every byte
+            // before the line's terminator is non-NUL (copies and folds only
+            // ever write non-NUL bytes), and `outref <= ref_0 + 1 <= in_0`.
+            let len = ::core::ffi::CStr::from_ptr(outref).count_bytes() + 1;
+            let line = std::slice::from_raw_parts_mut(outref.cast::<u8>(), len);
+            let (o, i) = fold_ref_continuation(
+                line,
+                out.addr() - outref.addr(),
+                in_0.addr() - outref.addr(),
+                ref_0.addr() + 1 - outref.addr(),
+            );
+            out = outref.wrapping_add(o);
+            in_0 = outref.wrapping_add(i);
         } else {
             if *in_0 as i32 == closeparen as i32 && {
                 count -= 1;
@@ -1881,11 +1917,8 @@ pub unsafe fn new_job(
                     &[],
                 ));
             }
-            let got_token: i32 = jobserver_acquire(
-                ctx,
-                (ctx.waiting_jobs.0.get() != NULL as *mut Child) as i32,
-            )? as i32;
-            if !(got_token == 1) {
+            let got_token = jobserver_acquire(ctx, !ctx.waiting_jobs.0.get().is_null())?;
+            if !got_token {
                 continue;
             }
             if 0x4_i32 & db_level(ctx) != 0 {
@@ -2312,7 +2345,7 @@ pub unsafe fn start_waiting_jobs(
         reap_children(ctx, 0, 0)?;
         job = ctx.waiting_jobs.0.get();
         ctx.waiting_jobs.0.set((*job).next);
-        if !(start_waiting_job(ctx, job)? != 0 && !ctx.waiting_jobs.0.get().is_null()) {
+        if !(start_waiting_job(ctx, job)? && !ctx.waiting_jobs.0.get().is_null()) {
             break;
         }
     }
@@ -3742,12 +3775,111 @@ mod collapse_dollar_refs_tests {
     fn reference_without_continuation_unchanged() {
         assert_eq!(collapse("$(subst a,b,$(x))"), "$(subst a,b,$(x))");
     }
+
+    /// Original c2rust raw-pointer implementation of `fold_ref_continuation`,
+    /// preserved verbatim as a differential oracle.
+    unsafe fn fold_ref_continuation_unsafe_oracle(
+        mut out: *mut ::core::ffi::c_char,
+        mut in_0: *mut ::core::ffi::c_char,
+        ref_0: *mut ::core::ffi::c_char,
+        outref: *mut ::core::ffi::c_char,
+    ) -> (*mut ::core::ffi::c_char, *mut ::core::ffi::c_char) {
+        let mut quoted: i32 = 0;
+        let mut p: *mut ::core::ffi::c_char = in_0.offset(-(1_i32 as isize));
+        while p > ref_0 && *p as i32 == '\\' as i32 {
+            quoted = (quoted == 0) as i32;
+            p = p.offset(-1_i32 as isize);
+        }
+        if quoted != 0 {
+            let fresh2 = in_0;
+            in_0 = in_0.offset(1_i32 as isize);
+            let fresh3 = out;
+            out = out.offset(1_i32 as isize);
+            *fresh3 = *fresh2;
+        } else {
+            in_0 = in_0.offset(2_i32 as isize);
+            while *(crate::entry::stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
+                .offset(*in_0 as ::core::ffi::c_uchar as isize) as i32
+                & (0x2_i32 | 0x4_i32)
+                != 0
+            {
+                in_0 = in_0.offset(1_i32 as isize);
+            }
+            while out > outref
+                && *(crate::entry::stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
+                    .offset(*out.offset(-1_i32 as isize) as ::core::ffi::c_uchar as isize) as i32
+                    & 0x2_i32
+                    != 0
+            {
+                out = out.offset(-1_i32 as isize);
+            }
+            let fresh4 = out;
+            out = out.offset(1_i32 as isize);
+            *fresh4 = ' ' as i32 as ::core::ffi::c_char;
+        }
+        (out, in_0)
+    }
+
+    /// Drive the safe `fold_ref_continuation` and the preserved oracle over the
+    /// same buffer state and assert identical bytes and cursors. Indices are
+    /// absolute into `input`: `ref_0` is the opening paren, `outref` the
+    /// reference's first written byte, `out` the write cursor and `in_0` the
+    /// `\` of the `\`-`\n` pair.
+    fn check_fold(input: &str, ref_0: usize, outref: usize, out: usize, in_0: usize) {
+        let mut safe: Vec<u8> = input.bytes().chain(std::iter::once(0)).collect();
+        let mut oracle = safe.clone();
+        let (o, i) = super::fold_ref_continuation(
+            &mut safe[outref..],
+            out - outref,
+            in_0 - outref,
+            ref_0 + 1 - outref,
+        );
+        let base = oracle.as_mut_ptr().cast::<::core::ffi::c_char>();
+        let (oo, oi) = unsafe {
+            let (po, pi) = fold_ref_continuation_unsafe_oracle(
+                base.add(out),
+                base.add(in_0),
+                base.add(ref_0),
+                base.add(outref),
+            );
+            (po.offset_from(base), pi.offset_from(base))
+        };
+        assert_eq!(safe, oracle, "buffer mismatch for {input:?}");
+        assert_eq!(
+            (o + outref, i + outref),
+            (usize::try_from(oo).unwrap(), usize::try_from(oi).unwrap()),
+            "cursor mismatch for {input:?}"
+        );
+    }
+
+    #[test]
+    fn fold_ref_continuation_matches_oracle() {
+        crate::entry::initialize_stopchar_map();
+        // Plain fold, no compaction gap (out == in).
+        check_fold("$(foo \\\n   bar)", 1, 2, 6, 6);
+        // Fold with trailing blanks before the backslash rewound.
+        check_fold("$(foo   \\\n\t bar)", 1, 2, 8, 8);
+        // Escaped backslash (one preceding `\`) is copied through.
+        check_fold("$(a\\\\\nb)", 1, 2, 4, 4);
+        // Two preceding backslashes: the continuation is live again.
+        check_fold("$(a\\\\\\\nb)", 1, 2, 5, 5);
+        // Backslash run reaching the body start stops at `ref_0`.
+        check_fold("$(\\\\\nx)", 1, 2, 3, 3);
+        // Compaction gap: out lags in, rewind stops at outref.
+        check_fold("xx$(  \\\n y)", 3, 2, 3, 6);
+        // Continuation followed directly by the terminator.
+        check_fold("$(a \\\n", 1, 2, 4, 4);
+    }
 }
 
 #[cfg(test)]
 mod child_error_helper_tests {
     use {
-        super::{Floc, child_error_label, child_error_label_unsafe_oracle, smode_or_empty},
+        super::{
+            Floc, child_error_label, child_error_label_unsafe_oracle, child_error_parts,
+            smode_or_empty,
+        },
+        crate::output::{FmtArg, vformat_into},
         std::ffi::{CStr, CString},
     };
 
@@ -3801,15 +3933,10 @@ mod child_error_helper_tests {
             lineno: 0,
             offset: 0,
         };
-        let mut allocations: Vec<Vec<u8>> = Vec::new();
-        let label = child_error_label(&fl, &mut allocations);
-        let label = unsafe { CStr::from_ptr(label) };
-        assert_eq!(label.to_bytes(), b"<builtin>");
-        assert!(allocations.is_empty(), "builtin path allocates nothing");
+        assert_eq!(child_error_label(&fl), b"<builtin>");
     }
 
-    /// With a source file, the label is `<file>:<lineno+offset>` and lives in an
-    /// owned buffer tracked by `allocations`.
+    /// With a source file, the label is `<file>:<lineno+offset>`.
     #[test]
     fn label_formats_file_and_line() {
         let fl = Floc {
@@ -3818,11 +3945,7 @@ mod child_error_helper_tests {
             lineno: 10,
             offset: 2,
         };
-        let mut allocations: Vec<Vec<u8>> = Vec::new();
-        let label = child_error_label(&fl, &mut allocations);
-        let label = unsafe { CStr::from_ptr(label) };
-        assert_eq!(label.to_bytes(), b"Makefile:12");
-        assert_eq!(allocations.len(), 1, "formatted label owns one buffer");
+        assert_eq!(child_error_label(&fl), b"Makefile:12");
     }
 
     /// The safe label matches the preserved `sprintf` oracle byte for byte,
@@ -3842,15 +3965,130 @@ mod child_error_helper_tests {
                 lineno,
                 offset,
             };
-            let (mut a, mut b): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
-            let safe = unsafe { CStr::from_ptr(child_error_label(&fl, &mut a)) };
+            let mut b: Vec<Vec<u8>> = Vec::new();
+            let safe = child_error_label(&fl);
             let oracle = unsafe { CStr::from_ptr(child_error_label_unsafe_oracle(&fl, &mut b)) };
-            assert_eq!(
-                safe.to_bytes(),
-                oracle.to_bytes(),
-                "{filenm:?} {lineno} {offset}"
-            );
+            assert_eq!(safe, oracle.to_bytes(), "{filenm:?} {lineno} {offset}");
         }
+    }
+
+    /// The pre-cleanup `child_error` message formatting, preserved as an
+    /// oracle: the two original printf formats and their argument lists,
+    /// rendered through the same formatter `error()` uses.
+    fn child_error_message_unsafe_oracle(
+        names: (&CStr, &CStr),
+        status: (i32, i32, i32, i32),
+        smode: &CStr,
+        signal_desc: &CStr,
+    ) -> Vec<u8> {
+        let (nm, f_name) = names;
+        let (exit_code, exit_sig, coredump, ignored) = status;
+        let mut pre: *const ::core::ffi::c_char =
+            b"*** \0" as *const u8 as *const ::core::ffi::c_char;
+        let mut post: *const ::core::ffi::c_char = b"\0" as *const u8 as *const ::core::ffi::c_char;
+        let mut dump: *const ::core::ffi::c_char = b"\0" as *const u8 as *const ::core::ffi::c_char;
+        if exit_sig != 0 && coredump != 0 {
+            dump = b" (core dumped)\0" as *const u8 as *const ::core::ffi::c_char;
+        }
+        if ignored != 0 {
+            pre = b"\0" as *const u8 as *const ::core::ffi::c_char;
+            post = b" (ignored)\0" as *const u8 as *const ::core::ffi::c_char;
+        }
+        let mut out = Vec::new();
+        unsafe {
+            if exit_sig == 0 {
+                vformat_into(
+                    &mut out,
+                    b"%s[%s: %s] Error %d%s%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[
+                        FmtArg::Str(pre),
+                        FmtArg::Str(nm.as_ptr()),
+                        FmtArg::Str(f_name.as_ptr()),
+                        FmtArg::Int((exit_code) as i64),
+                        FmtArg::Str(post),
+                        FmtArg::Str(smode.as_ptr()),
+                    ],
+                );
+            } else {
+                vformat_into(
+                    &mut out,
+                    b"%s[%s: %s] %s%s%s%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[
+                        FmtArg::Str(pre),
+                        FmtArg::Str(nm.as_ptr()),
+                        FmtArg::Str(f_name.as_ptr()),
+                        FmtArg::Str(signal_desc.as_ptr()),
+                        FmtArg::Str(dump),
+                        FmtArg::Str(post),
+                        FmtArg::Str(smode.as_ptr()),
+                    ],
+                );
+            }
+        }
+        out
+    }
+
+    /// The split head/signal/tail rendering matches the original two-format
+    /// message byte for byte across exit codes, signals, core dumps, ignored
+    /// failures, and shuffle modes.
+    #[test]
+    fn child_error_parts_match_the_original_formats() {
+        let signal_desc = c"Killed";
+        for (label, name) in [(c"<builtin>", c"all"), (c"Makefile:12", c"sub/out.o")] {
+            for smode in [c"", c" shuffle=reverse"] {
+                for (exit_code, exit_sig, coredump) in [
+                    (2, 0, 0),
+                    (-1, 0, 1),
+                    (0, 9, 0),
+                    (0, 11, 1),
+                    (i32::MAX, 0, 0),
+                ] {
+                    for ignored in [0, 1] {
+                        let parts = child_error_parts(
+                            label.to_bytes(),
+                            name.to_bytes_with_nul(),
+                            exit_code,
+                            exit_sig,
+                            coredump != 0,
+                            ignored != 0,
+                            smode,
+                        );
+                        let desc = if exit_sig == 0 { c"" } else { signal_desc };
+                        let mut safe = Vec::new();
+                        unsafe {
+                            vformat_into(
+                                &mut safe,
+                                c"%s%s%s".as_ptr(),
+                                &[
+                                    FmtArg::Str(parts.head.as_ptr().cast()),
+                                    FmtArg::Str(desc.as_ptr()),
+                                    FmtArg::Str(parts.tail.as_ptr().cast()),
+                                ],
+                            );
+                        }
+                        let oracle = child_error_message_unsafe_oracle(
+                            (label, name),
+                            (exit_code, exit_sig, coredump, ignored),
+                            smode,
+                            signal_desc,
+                        );
+                        assert_eq!(
+                            String::from_utf8_lossy(&safe),
+                            String::from_utf8_lossy(&oracle),
+                            "{label:?} {name:?} {exit_code} {exit_sig} {coredump} {ignored} {smode:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A target name with an embedded NUL is truncated there, as `%s` would.
+    #[test]
+    fn child_error_parts_truncate_name_at_nul() {
+        let parts = child_error_parts(b"<builtin>", b"ab\0cd\0", 1, 0, false, false, c"");
+        assert_eq!(parts.head, b"*** [<builtin>: ab] Error 1\0");
+        assert_eq!(parts.tail, b"\0");
     }
 }
 
@@ -4106,7 +4344,7 @@ mod start_waiting_jobs_tests {
 
     /// One pass of the drain loop: with a job already running and the load
     /// limit pinned at zero, `start_waiting_job` puts the job straight back on
-    /// the chain and returns 0, which ends the loop. The reap it does first
+    /// the chain and returns `false`, which ends the loop. The reap it does first
     /// finds no children, so the whole pass succeeds — the point being that
     /// success now travels back as `Ok(())` through the same `?` path a
     /// failure would take.
@@ -4133,6 +4371,34 @@ mod start_waiting_jobs_tests {
         // Reclaim it: the re-queue path deliberately does not free the child.
         // SAFETY: nothing else owns `c`, and the chain is dropped with the ctx.
         unsafe { drop(Box::from_raw(c)) };
+    }
+
+    /// Called directly, the load-limit path reports `false`, marks the target
+    /// running, clears the remote bit, and pushes the child onto the front of
+    /// the existing waiting chain (linking it to the previous head).
+    #[test]
+    fn start_waiting_job_requeues_in_front_of_existing_chain() {
+        let ctx = test_ctx();
+        let file = ctx.filenodes.intern(FileNode::new(b"postponed\0".to_vec()));
+        let earlier = boxed_child(file);
+        let c = boxed_child(file);
+        ctx.waiting_jobs.0.set(earlier);
+        ctx.job_slots_used.0.fetch_add(1, Ordering::Relaxed);
+        ctx.options.max_load_average.set(0.0);
+
+        // SAFETY: `c` is a live child owned by this test and on no chain yet.
+        let started = unsafe { super::start_waiting_job(&ctx, c) }.expect("re-queue cannot fail");
+
+        assert!(!started, "a load-limited job is not started");
+        assert_eq!(ctx.waiting_jobs.0.get(), c, "new head is the re-queued job");
+        // SAFETY: both children are still owned by this test; nothing freed them.
+        let (child, _earlier) = unsafe { (Box::from_raw(c), Box::from_raw(earlier)) };
+        assert_eq!(child.next, earlier, "re-queued job links to the old head");
+        assert_eq!(child.remote(), 0);
+        assert_eq!(
+            super::file_command_state_entry(&ctx, file, 0),
+            crate::file::CommandState::Running
+        );
     }
 }
 

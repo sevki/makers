@@ -248,6 +248,16 @@ pub fn metadata(p: &Path) -> io::Result<Metadata> {
     retry_eintr(|| fs::metadata(p)).map(|m| Metadata::from_std(&m))
 }
 
+/// Metadata for `p` itself, not following a final symlink (`lstat`).
+pub fn symlink_metadata(p: &Path) -> io::Result<Metadata> {
+    retry_eintr(|| fs::symlink_metadata(p)).map(|m| Metadata::from_std(&m))
+}
+
+/// The target of the symlink `p`, as raw bytes (`readlink`).
+pub fn read_link(p: &Path) -> io::Result<Vec<u8>> {
+    retry_eintr(|| fs::read_link(p)).map(|t| t.into_os_string().into_vec())
+}
+
 /// Metadata for an already-open file (`fstat`).
 fn metadata_of(f: &fs::File) -> io::Result<Metadata> {
     f.metadata().map(|m| Metadata::from_std(&m))

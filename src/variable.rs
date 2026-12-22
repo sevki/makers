@@ -18,6 +18,7 @@ extern "C" {
         __s2: *const ::core::ffi::c_void,
         __n: size_t,
     ) -> i32;
+    #[cfg(test)]
     fn strncmp(
         __s1: *const ::core::ffi::c_char,
         __s2: *const ::core::ffi::c_char,
@@ -421,90 +422,96 @@ pub fn define_target_variable(
     }
 }
 
+/// Allocates a zeroed pattern variable for `target` (whose `%` is at
+/// `suffix`) and links it into `ctx.pattern_vars`, which is kept sorted by
+/// target length. A new entry goes after every existing entry of the same or
+/// shorter length; `ctx.last_pattern_vars` remembers the most recent entry per
+/// length (below 256) so repeated lengths skip the scan.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `target` must be a NUL-terminated string and `suffix` must point into it;
+/// both must outlive the returned entry, which stores them. Every node already
+/// reachable from `ctx.pattern_vars` / `ctx.last_pattern_vars` must be a live
+/// `PatternVar` allocated by this function.
 pub unsafe fn create_pattern_var(
     ctx: &ExecContext,
     target: *const ::core::ffi::c_char,
     suffix: *const ::core::ffi::c_char,
 ) -> *mut PatternVar {
-    let len: size_t = strlen(target) as size_t;
-    let p: *mut PatternVar =
-        xcalloc(::core::mem::size_of::<PatternVar>() as size_t) as *mut PatternVar;
-    let last_pattern_vars = ctx.last_pattern_vars.0.as_ptr();
-    if !ctx.pattern_vars.0.get().is_null() {
-        if len < 256 && !(*last_pattern_vars)[len as usize].is_null() {
-            (*p).next = (*(*last_pattern_vars)[len as usize]).next;
-            (*(*last_pattern_vars)[len as usize]).next = p;
-        } else {
-            let mut v: *mut *mut PatternVar;
-            v = ctx.pattern_vars.0.as_ptr();
-            loop {
-                if (*v).is_null() || (**v).len > len {
-                    (*p).next = *v;
-                    *v = p;
-                    break;
-                } else {
-                    v = &raw mut (**v).next;
-                }
+    let len: size_t = strlen(target);
+    let p = xcalloc(::core::mem::size_of::<PatternVar>()).cast::<PatternVar>();
+    let cache = ::core::cell::Cell::as_slice_of_cells(&ctx.last_pattern_vars.0);
+    let slot = cache.get(len);
+    // Splice point: `prev` (null means the list head) and the node after it.
+    // A cached entry of this length is only ever set once the list is
+    // non-empty, so a hit always has a live `next` link to splice into.
+    let (prev, next) = match slot.map(::core::cell::Cell::get).filter(|c| !c.is_null()) {
+        Some(last) => (last, (*last).next),
+        None => {
+            let mut prev = ::core::ptr::null_mut::<PatternVar>();
+            let mut next = ctx.pattern_vars.0.get();
+            while let Some(node) = next.as_ref().filter(|n| n.len <= len) {
+                prev = next;
+                next = node.next;
             }
+            (prev, next)
         }
-    } else {
-        ctx.pattern_vars.0.set(p);
-        (*p).next = ::core::ptr::null_mut::<PatternVar>();
+    };
+    match prev.as_mut() {
+        Some(prev) => prev.next = p,
+        None => ctx.pattern_vars.0.set(p),
     }
-    (*p).target = target;
-    (*p).len = len;
-    (*p).suffix = suffix.offset(1_i32 as isize);
-    if len < 256 {
-        (*last_pattern_vars)[len as usize] = p;
+    let pv = &mut *p;
+    pv.next = next;
+    pv.target = target;
+    pv.len = len;
+    pv.suffix = suffix.wrapping_add(1);
+    if let Some(slot) = slot {
+        slot.set(p);
     }
     p
 }
+/// Does the `%` pattern `pattern` (with its `%` at byte `percent`) match
+/// `target`?
+///
+/// A match needs the target to be at least as long as the pattern (so the stem
+/// is non-empty), to start with the text before the `%`, and to end with the
+/// text after it.
+fn pattern_var_matches(pattern: &[u8], percent: usize, target: &[u8]) -> bool {
+    let (prefix, suffix) = (&pattern[..percent], &pattern[percent + 1..]);
+    pattern.len() <= target.len() && target.starts_with(prefix) && target.ends_with(suffix)
+}
+
+/// Find the next pattern-specific variable whose pattern matches `target`,
+/// searching after `start`, or from the head of `ctx.pattern_vars` when
+/// `start` is null. Returns null when nothing further matches.
+///
+/// # Safety
+///
+/// `start` must be null or a live node of `ctx.pattern_vars`, and every node in
+/// that list must have `target` pointing at a NUL-terminated pattern with
+/// `suffix` pointing just past its `%` (as `create_pattern_var` builds them).
 unsafe fn lookup_pattern_var(
     ctx: &ExecContext,
     start: *mut PatternVar,
-    target: *const ::core::ffi::c_char,
-    targlen: size_t,
+    target: &[u8],
 ) -> *mut PatternVar {
-    let mut p: *mut PatternVar;
-    p = if !start.is_null() {
-        (*start).next
-    } else {
-        ctx.pattern_vars.0.get()
+    let mut p = match start.as_ref() {
+        Some(prev) => prev.next,
+        None => ctx.pattern_vars.0.get(),
     };
-    while !p.is_null() {
-        let stem: *const ::core::ffi::c_char;
-        let stemlen: size_t;
-        if !((*p).len > targlen) {
-            stem = target
-                .offset(((*p).suffix.offset_from((*p).target) as ::core::ffi::c_long - 1) as isize);
-            stemlen = targlen.wrapping_sub((*p).len).wrapping_add(1);
-            if !(stem > target
-                && !(strncmp(
-                    (*p).target,
-                    target,
-                    stem.offset_from(target) as ::core::ffi::c_long as size_t,
-                ) == 0))
-                && *(*p).suffix as i32 == *stem.offset(stemlen as isize) as i32
-                && (*(*p).suffix as i32 == 0
-                    || *(*p).suffix.offset(1_i32 as isize) as i32
-                        == *stem.offset(stemlen.wrapping_add(1) as isize) as i32
-                        && (*(*p).suffix.offset(1_i32 as isize) as i32 == 0
-                            || strcmp(
-                                ((*p).suffix.offset(1_i32 as isize) as *const ::core::ffi::c_char)
-                                    .offset(1_i32 as isize),
-                                (stem.offset(stemlen.wrapping_add(1) as isize)
-                                    as *const ::core::ffi::c_char)
-                                    .offset(1_i32 as isize),
-                            ) == 0))
-            {
-                break;
-            }
+    while let Some(pv) = p.as_ref() {
+        let pattern = ::core::ffi::CStr::from_ptr(pv.target).to_bytes();
+        let percent = pv
+            .suffix
+            .addr()
+            .wrapping_sub(pv.target.addr())
+            .wrapping_sub(1);
+        if pattern_var_matches(pattern, percent, target) {
+            break;
         }
-        p = (*p).next;
+        p = pv.next;
     }
     p
 }
@@ -1147,16 +1154,8 @@ pub fn initialize_file_variables(
     // the c2rust pointer-based machinery; only their inputs/outputs cross into
     // the idiomatic side here.
     unsafe {
-        let mut name_c = name.clone();
-        name_c.push(0);
-        let name_ptr = name_c.as_ptr() as *const ::core::ffi::c_char;
-        let targlen: size_t = name.len() as size_t;
-        let mut p: *mut PatternVar = lookup_pattern_var(
-            ctx,
-            ::core::ptr::null_mut::<PatternVar>(),
-            name_ptr,
-            targlen,
-        );
+        let mut p: *mut PatternVar =
+            lookup_pattern_var(ctx, ::core::ptr::null_mut::<PatternVar>(), &name);
         if !p.is_null() {
             // Expand the matched pattern values inside a throwaway scope so the
             // legacy expanders behave exactly as before, then snapshot each
@@ -1214,7 +1213,7 @@ pub fn initialize_file_variables(
                 v.set_export((*p).variable.export() as variable_export);
                 v.set_private_var((*p).variable.private_var() as ::core::ffi::c_uint);
                 collected.push(target_variable_from_c(v));
-                p = lookup_pattern_var(ctx, p, name_ptr, targlen);
+                p = lookup_pattern_var(ctx, p, &name);
                 if p.is_null() {
                     break;
                 }
@@ -2255,55 +2254,39 @@ pub unsafe fn target_environment(
         None => Ok(result_0),
     }
 }
+/// Apply the side effect of assigning one of the special variables
+/// (`MAKEFLAGS`, `.RECIPEPREFIX`, `.WARNINGS`); any other name is a no-op.
+///
+/// # Safety
+///
+/// `var.name` and `var.value` must point to valid NUL-terminated strings, as
+/// they do for every variable stored in a variable set.
 unsafe fn set_special_var(
     ctx: &crate::execctx::ExecContext,
-    var: *mut variable,
+    var: &variable,
     origin: variable_origin,
-) -> Result<*mut variable, crate::build_result::BuildError> {
-    let Some(varr) = var.as_ref() else {
-        return Ok(var);
-    };
-    let vname: *const ::core::ffi::c_char = varr.name;
-    let vn0: i32 = vname.as_ref().map_or(-1, |c| *c as i32);
-    if vn0 == *(b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char) as i32
-        && (vn0 == 0
-            || strcmp(
-                vname.offset(1_i32 as isize),
-                (b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char).offset(1_i32 as isize),
-            ) == 0)
-    {
-        crate::entry::reset_makeflags(ctx, &ctx.options, origin)?;
-    } else if vn0 == *(b".RECIPEPREFIX\0" as *const u8 as *const ::core::ffi::c_char) as i32
-        && (vn0 == 0
-            || strcmp(
-                vname.offset(1_i32 as isize),
-                (b".RECIPEPREFIX\0" as *const u8 as *const ::core::ffi::c_char)
-                    .offset(1_i32 as isize),
-            ) == 0)
-    {
-        let new_prefix = (if *varr.value.offset(0_i32 as isize) as i32 == 0 {
-            RECIPEPREFIX_DEFAULT
-        } else {
-            *varr.value.offset(0_i32 as isize) as i32
-        }) as ::core::ffi::c_char;
-        crate::entry::with_options(ctx, |o| o.cmd_prefix.set(new_prefix));
-    } else if vn0 == *(b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char) as i32
-        && (vn0 == 0
-            || strcmp(
-                vname.offset(1_i32 as isize),
-                (b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char).offset(1_i32 as isize),
-            ) == 0)
-    {
-        let actions: *mut ::core::ffi::c_char = allocated_expand_variable(
-            ctx,
-            b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char,
-            (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t).wrapping_sub(1),
-        )?;
-        let arg = ::core::ffi::CStr::from_ptr(actions).to_str().unwrap_or("");
-        warning::decode_actions(ctx, arg, Some(&varr.fileinfo));
-        free(actions as *mut ::core::ffi::c_void);
+) -> Result<(), crate::build_result::BuildError> {
+    const WARNINGS: &::core::ffi::CStr = c".WARNINGS";
+    match ::core::ffi::CStr::from_ptr(var.name).to_bytes() {
+        b"MAKEFLAGS" => crate::entry::reset_makeflags(ctx, &ctx.options, origin)?,
+        b".RECIPEPREFIX" => {
+            // An empty value restores the default prefix (a tab).
+            let new_prefix = match *var.value {
+                0 => ::core::ffi::c_char::from_ne_bytes([crate::rule::RECIPEPREFIX_DEFAULT]),
+                first => first,
+            };
+            crate::entry::with_options(ctx, |o| o.cmd_prefix.set(new_prefix));
+        }
+        b".WARNINGS" => {
+            let actions =
+                allocated_expand_variable(ctx, WARNINGS.as_ptr(), WARNINGS.count_bytes())?;
+            let arg = ::core::ffi::CStr::from_ptr(actions).to_str().unwrap_or("");
+            warning::decode_actions(ctx, arg, Some(&var.fileinfo));
+            free(actions.cast());
+        }
+        _ => {}
     }
-    Ok(var)
+    Ok(())
 }
 /// # Safety
 ///
@@ -2557,10 +2540,10 @@ pub unsafe fn do_variable_definition(
         vr.set_conditional(u32::from(conditional));
     }
     free(alloc_value as *mut ::core::ffi::c_void);
-    Ok(match v.as_mut() {
-        Some(vr) if vr.special() as i32 != 0 => set_special_var(ctx, vr as *mut variable, origin)?,
-        _ => v,
-    })
+    if let Some(vr) = v.as_ref().filter(|vr| vr.special() != 0) {
+        set_special_var(ctx, vr, origin)?;
+    }
+    Ok(v)
 }
 /// # Safety
 ///
@@ -3219,6 +3202,131 @@ mod should_export_tests {
     }
 }
 
+/// Differential test: the rewritten [`create_pattern_var`] must build the same
+/// pattern-variable list (order, lengths, target/suffix pointers) and the same
+/// per-length cache as the original c2rust implementation, preserved verbatim.
+#[cfg(test)]
+mod create_pattern_var_unsafe_oracle {
+    use {
+        super::{PatternVar, create_pattern_var, size_t, strlen},
+        crate::{execctx::ExecContext, misc::xcalloc},
+        ::std::ffi::CString,
+    };
+
+    unsafe fn create_pattern_var_unsafe_oracle(
+        ctx: &ExecContext,
+        target: *const ::core::ffi::c_char,
+        suffix: *const ::core::ffi::c_char,
+    ) -> *mut PatternVar {
+        let len: size_t = strlen(target) as size_t;
+        let p: *mut PatternVar =
+            xcalloc(::core::mem::size_of::<PatternVar>() as size_t) as *mut PatternVar;
+        let last_pattern_vars = ctx.last_pattern_vars.0.as_ptr();
+        if !ctx.pattern_vars.0.get().is_null() {
+            if len < 256 && !(*last_pattern_vars)[len as usize].is_null() {
+                (*p).next = (*(*last_pattern_vars)[len as usize]).next;
+                (*(*last_pattern_vars)[len as usize]).next = p;
+            } else {
+                let mut v: *mut *mut PatternVar;
+                v = ctx.pattern_vars.0.as_ptr();
+                loop {
+                    if (*v).is_null() || (**v).len > len {
+                        (*p).next = *v;
+                        *v = p;
+                        break;
+                    } else {
+                        v = &raw mut (**v).next;
+                    }
+                }
+            }
+        } else {
+            ctx.pattern_vars.0.set(p);
+            (*p).next = ::core::ptr::null_mut::<PatternVar>();
+        }
+        (*p).target = target;
+        (*p).len = len;
+        (*p).suffix = suffix.offset(1_i32 as isize);
+        if len < 256 {
+            (*last_pattern_vars)[len as usize] = p;
+        }
+        p
+    }
+
+    type Snapshot = Vec<(*const ::core::ffi::c_char, size_t, *const ::core::ffi::c_char)>;
+
+    /// Walks the list head-to-tail and records each node's identity fields,
+    /// plus which list position each cache slot points at.
+    unsafe fn snapshot(ctx: &ExecContext) -> (Snapshot, Vec<(usize, Option<usize>)>) {
+        let mut nodes = Vec::new();
+        let mut order = Vec::new();
+        let mut p = ctx.pattern_vars.0.get();
+        while let Some(node) = p.as_ref() {
+            nodes.push((node.target, node.len, node.suffix));
+            order.push(p);
+            p = node.next;
+        }
+        let cache = ctx
+            .last_pattern_vars
+            .0
+            .get()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.is_null())
+            .map(|(len, c)| (len, order.iter().position(|o| o == c)))
+            .collect();
+        (nodes, cache)
+    }
+
+    #[test]
+    fn rewritten_list_matches_oracle() {
+        // Mix of repeated, shorter, longer and >= 256-byte (uncached) targets,
+        // with the `%` at varying offsets.
+        let long_a = format!("{}%", "a".repeat(300));
+        let long_b = format!("%{}", "b".repeat(300));
+        let long_c = format!("{}%", "c".repeat(255));
+        let targets: Vec<CString> = [
+            "%.o",
+            "%.c",
+            "lib%.a",
+            "%",
+            "x%",
+            "%.o",
+            long_a.as_str(),
+            "a%b",
+            long_b.as_str(),
+            long_c.as_str(),
+            "%.oo",
+            "%",
+            "dir/%.o",
+            long_a.as_str(),
+            "%.h",
+        ]
+        .iter()
+        .map(|s| CString::new(*s).unwrap())
+        .collect();
+
+        let new_ctx = ExecContext::default();
+        let old_ctx = ExecContext::default();
+        // SAFETY: every target is a live NUL-terminated `CString` that
+        // outlives both contexts, `suffix` points at its `%`, and both
+        // contexts are fresh so their lists hold only entries made here.
+        unsafe {
+            for t in &targets {
+                let pct = t.as_bytes().iter().position(|&b| b == b'%').unwrap();
+                let suffix = t.as_ptr().add(pct);
+                let a = create_pattern_var(&new_ctx, t.as_ptr(), suffix);
+                let b = create_pattern_var_unsafe_oracle(&old_ctx, t.as_ptr(), suffix);
+                assert_eq!((*a).len, (*b).len);
+                assert_eq!((*a).suffix, (*b).suffix);
+                assert_eq!(snapshot(&new_ctx), snapshot(&old_ctx));
+            }
+            let (nodes, _) = snapshot(&new_ctx);
+            assert_eq!(nodes.len(), targets.len());
+            assert!(nodes.windows(2).all(|w| w[0].1 <= w[1].1));
+        }
+    }
+}
+
 /// Differential test: the new safe [`should_export`] must agree byte-for-byte
 /// with the original c2rust unsafe implementation across every relevant input.
 #[cfg(test)]
@@ -3471,6 +3579,132 @@ mod initialize_file_variables_tests {
                 .pat_searched,
             "child's pattern search ran"
         );
+    }
+}
+
+#[cfg(test)]
+mod lookup_pattern_var_tests {
+    use {
+        super::{
+            PatternVar, create_pattern_var, lookup_pattern_var, pattern_var_matches, strcmp,
+            strncmp,
+        },
+        crate::{execctx::ExecContext, ffi_types::size_t},
+        ::std::ffi::CString,
+    };
+
+    /// The c2rust translation of `lookup_pattern_var`, kept verbatim as a
+    /// differential oracle for the slice-based rewrite.
+    unsafe fn lookup_pattern_var_unsafe_oracle(
+        ctx: &ExecContext,
+        start: *mut PatternVar,
+        target: *const ::core::ffi::c_char,
+        targlen: size_t,
+    ) -> *mut PatternVar {
+        let mut p: *mut PatternVar;
+        p = if !start.is_null() {
+            (*start).next
+        } else {
+            ctx.pattern_vars.0.get()
+        };
+        while !p.is_null() {
+            let stem: *const ::core::ffi::c_char;
+            let stemlen: size_t;
+            if !((*p).len > targlen) {
+                stem = target.offset(
+                    ((*p).suffix.offset_from((*p).target) as ::core::ffi::c_long - 1) as isize,
+                );
+                stemlen = targlen.wrapping_sub((*p).len).wrapping_add(1);
+                if !(stem > target
+                    && !(strncmp(
+                        (*p).target,
+                        target,
+                        stem.offset_from(target) as ::core::ffi::c_long as size_t,
+                    ) == 0))
+                    && *(*p).suffix as i32 == *stem.offset(stemlen as isize) as i32
+                    && (*(*p).suffix as i32 == 0
+                        || *(*p).suffix.offset(1_i32 as isize) as i32
+                            == *stem.offset(stemlen.wrapping_add(1) as isize) as i32
+                            && (*(*p).suffix.offset(1_i32 as isize) as i32 == 0
+                                || strcmp(
+                                    ((*p).suffix.offset(1_i32 as isize)
+                                        as *const ::core::ffi::c_char)
+                                        .offset(1_i32 as isize),
+                                    (stem.offset(stemlen.wrapping_add(1) as isize)
+                                        as *const ::core::ffi::c_char)
+                                        .offset(1_i32 as isize),
+                                ) == 0))
+                {
+                    break;
+                }
+            }
+            p = (*p).next;
+        }
+        p
+    }
+
+    #[test]
+    fn pattern_var_matches_prefix_and_suffix() {
+        assert!(pattern_var_matches(b"%.o", 0, b"foo.o"));
+        assert!(pattern_var_matches(b"%", 0, b"x"));
+        assert!(pattern_var_matches(b"lib%.a", 3, b"libfoo.a"));
+        assert!(pattern_var_matches(b"lib%.a", 3, b"libx.a"));
+        assert!(!pattern_var_matches(b"lib%.a", 3, b"lib.a"));
+        assert!(!pattern_var_matches(b"%.o", 0, b".o"));
+        assert!(!pattern_var_matches(b"%.o", 0, b"foo.c"));
+        assert!(!pattern_var_matches(b"a%", 1, b"ba"));
+    }
+
+    /// Every match the rewrite reports, in order, equals the oracle's.
+    #[test]
+    fn lookup_matches_unsafe_oracle() {
+        let ctx = ExecContext::default();
+        let patterns: Vec<(CString, usize)> = [
+            "%.o", "%", "lib%.a", "foo%", "%bar.o", "a%b", "x%", "%.oo", "f%.o", "%o",
+        ]
+        .iter()
+        .map(|s| {
+            let percent = s.find('%').unwrap();
+            (CString::new(*s).unwrap(), percent)
+        })
+        .collect();
+        // SAFETY: each pattern is a NUL-terminated `CString` outliving `ctx`'s
+        // use of it, and the suffix pointer is one past its `%`.
+        for (pat, percent) in &patterns {
+            unsafe {
+                create_pattern_var(&ctx, pat.as_ptr(), pat.as_ptr().add(*percent));
+            }
+        }
+        let targets: [&str; 12] = [
+            "foo.o", "libfoo.a", "lib.a", "foobar.o", "ab", "axb", "x", "o", "f.o", "", "bar.o",
+            "foo.oo",
+        ];
+        for t in targets {
+            let tc = CString::new(t).unwrap();
+            let mut got = Vec::new();
+            let mut want = Vec::new();
+            // SAFETY: the list was built by `create_pattern_var` above and the
+            // target is NUL-terminated with `t.len()` bytes before the NUL.
+            unsafe {
+                let mut p = lookup_pattern_var(&ctx, ::core::ptr::null_mut(), t.as_bytes());
+                while !p.is_null() {
+                    got.push(p);
+                    p = lookup_pattern_var(&ctx, p, t.as_bytes());
+                }
+                let len = t.len() as size_t;
+                let mut q = lookup_pattern_var_unsafe_oracle(
+                    &ctx,
+                    ::core::ptr::null_mut(),
+                    tc.as_ptr(),
+                    len,
+                );
+                while !q.is_null() {
+                    want.push(q);
+                    q = lookup_pattern_var_unsafe_oracle(&ctx, q, tc.as_ptr(), len);
+                }
+            }
+            assert_eq!(got, want, "target {t:?}");
+        }
     }
 }
 
@@ -4029,7 +4263,8 @@ mod special_var_rejection_tests {
             ctx.variable_globals.global_variable_set.as_ptr(),
             ::core::ptr::null::<crate::floc::Floc>(),
         )?;
-        set_special_var(ctx, v, super::o_file)
+        set_special_var(ctx, &*v, super::o_file)?;
+        Ok(v)
     }
 
     /// A switch that cannot be decoded is refused rather than exiting.
@@ -4055,6 +4290,154 @@ mod special_var_rejection_tests {
             let v = assign_makeflags(&ctx, "-k").expect("well-formed switch");
             assert!(!v.is_null());
         }
+    }
+}
+
+#[cfg(test)]
+mod set_special_var_oracle_tests {
+    //! Differential test for the slice/`match` rewrite of `set_special_var`
+    //! against the c2rust `strcmp`/`.offset()` original, kept verbatim below.
+
+    use {
+        super::{
+            RECIPEPREFIX_DEFAULT, allocated_expand_variable, free, o_file, set_special_var, size_t,
+            strcmp, variable, variable_origin, warning,
+        },
+        std::ffi::CString,
+    };
+
+    unsafe fn set_special_var_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        var: *mut variable,
+        origin: variable_origin,
+    ) -> Result<*mut variable, crate::build_result::BuildError> {
+        let Some(varr) = var.as_ref() else {
+            return Ok(var);
+        };
+        let vname: *const ::core::ffi::c_char = varr.name;
+        let vn0: i32 = vname.as_ref().map_or(-1, |c| *c as i32);
+        if vn0 == *(b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char) as i32
+            && (vn0 == 0
+                || strcmp(
+                    vname.offset(1_i32 as isize),
+                    (b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char)
+                        .offset(1_i32 as isize),
+                ) == 0)
+        {
+            crate::entry::reset_makeflags(ctx, &ctx.options, origin)?;
+        } else if vn0 == *(b".RECIPEPREFIX\0" as *const u8 as *const ::core::ffi::c_char) as i32
+            && (vn0 == 0
+                || strcmp(
+                    vname.offset(1_i32 as isize),
+                    (b".RECIPEPREFIX\0" as *const u8 as *const ::core::ffi::c_char)
+                        .offset(1_i32 as isize),
+                ) == 0)
+        {
+            let new_prefix = (if *varr.value.offset(0_i32 as isize) as i32 == 0 {
+                RECIPEPREFIX_DEFAULT
+            } else {
+                *varr.value.offset(0_i32 as isize) as i32
+            }) as ::core::ffi::c_char;
+            crate::entry::with_options(ctx, |o| o.cmd_prefix.set(new_prefix));
+        } else if vn0 == *(b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char) as i32
+            && (vn0 == 0
+                || strcmp(
+                    vname.offset(1_i32 as isize),
+                    (b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char)
+                        .offset(1_i32 as isize),
+                ) == 0)
+        {
+            let actions: *mut ::core::ffi::c_char = allocated_expand_variable(
+                ctx,
+                b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char,
+                (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t).wrapping_sub(1),
+            )?;
+            let arg = ::core::ffi::CStr::from_ptr(actions).to_str().unwrap_or("");
+            warning::decode_actions(ctx, arg, Some(&varr.fileinfo));
+            free(actions as *mut ::core::ffi::c_void);
+        }
+        Ok(var)
+    }
+
+    fn fresh_ctx() -> crate::execctx::ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// Observable state after an assignment: did it succeed, and the recipe
+    /// prefix it left behind.
+    type Outcome = (bool, ::core::ffi::c_char);
+
+    /// Define `name = value` globally in a fresh context and run either the
+    /// rewrite or the oracle on it.
+    fn run(name: &str, value: &str, oracle: bool) -> Outcome {
+        let ctx = fresh_ctx();
+        let cname = CString::new(name).unwrap();
+        let cvalue = CString::new(value).unwrap();
+        // SAFETY: `ctx` has its global set initialized; the strings outlive the
+        // call and `define_variable_in_set` returns a valid non-null variable.
+        unsafe {
+            let v = super::define_variable_in_set(
+                &ctx,
+                cname.as_ptr(),
+                name.len(),
+                cvalue.as_ptr(),
+                o_file,
+                0,
+                ctx.variable_globals.global_variable_set.as_ptr(),
+                ::core::ptr::null::<crate::floc::Floc>(),
+            ).expect("define");
+            let ok = if oracle {
+                set_special_var_unsafe_oracle(&ctx, v, o_file).is_ok_and(|r| r == v)
+            } else {
+                set_special_var(&ctx, &*v, o_file).is_ok()
+            };
+            (ok, crate::entry::opt_cmd_prefix(&ctx))
+        }
+    }
+
+    #[test]
+    fn rewrite_matches_oracle() {
+        let cases = [
+            ("MAKEFLAGS", "-k"),
+            ("MAKEFLAGS", "--output-sync=bogus"),
+            ("MAKEFLAGS", ""),
+            (".RECIPEPREFIX", ">"),
+            (".RECIPEPREFIX", ">>"),
+            (".RECIPEPREFIX", ""),
+            (".WARNINGS", "error"),
+            (".WARNINGS", ""),
+            ("MAKEFLAGSX", "--output-sync=bogus"),
+            (".RECIPEPREFI", ">"),
+            ("FOO", "bar"),
+            ("M", "x"),
+        ];
+        for (name, value) in cases {
+            assert_eq!(
+                run(name, value, false),
+                run(name, value, true),
+                "{name} = {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recipeprefix_sets_and_resets() {
+        assert_eq!(
+            run(".RECIPEPREFIX", ">", false),
+            (true, b'>' as ::core::ffi::c_char)
+        );
+        assert_eq!(
+            run(".RECIPEPREFIX", "", false),
+            (true, b'\t' as ::core::ffi::c_char)
+        );
     }
 }
 

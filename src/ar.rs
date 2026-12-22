@@ -9,9 +9,6 @@ use crate::{
     file::{Dep, File, SeqNode},
     strcache::strcache_add,
 };
-extern "C" {
-    fn strlen(__s: *const ::core::ffi::c_char) -> size_t;
-}
 pub type file = File;
 pub type cmd_state = ::core::ffi::c_uint;
 pub const cs_finished: cmd_state = 3;
@@ -196,6 +193,18 @@ impl ParsedArName {
     pub(crate) fn memname(&self) -> *const ::core::ffi::c_char {
         self.buf[self.member_off..].as_ptr() as *const ::core::ffi::c_char
     }
+
+    /// The archive name (`archive`), borrowed from the owned buffer.
+    pub(crate) fn archive(&self) -> &::core::ffi::CStr {
+        ::core::ffi::CStr::from_bytes_until_nul(&self.buf)
+            .expect("ParsedArName: the archive name is NUL-terminated by `parse`")
+    }
+
+    /// The member name (`member`), borrowed from the owned buffer.
+    pub(crate) fn member(&self) -> &::core::ffi::CStr {
+        ::core::ffi::CStr::from_bytes_until_nul(&self.buf[self.member_off..])
+            .expect("ParsedArName: the member name is NUL-terminated by `parse`")
+    }
 }
 
 /// # Safety
@@ -245,77 +254,62 @@ pub unsafe fn ar_member_date(
         Ok(-1_i32 as time_t)
     }
 }
+/// Update the date of the archive member named by `name`, an
+/// `archive(member)` reference (as accepted by [`ar_name_err`]).
+///
+/// Returns `Ok(true)` when the member was touched. Any other outcome (no such
+/// archive, not an archive, an I/O error, no such member) is reported on
+/// stderr exactly as make does and yields `Ok(false)`; an `Err` only carries a
+/// fatal condition raised while resolving the archive's own mtime.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers; all pointer arguments must be
-/// valid (NUL-terminated where strings are expected) for the call.
+/// `name` is borrowed safely, so callers have no pointer obligations. The
+/// function stays `unsafe` because it drives the C-shaped [`ar_member_touch`]
+/// scanner and the printf-style [`error`]/[`perror_with_name`] reporters; it
+/// passes them only NUL-terminated strings borrowed from `name` or its parsed
+/// copy, with every `%s` in each format matched by one [`FmtArg::Str`].
 pub unsafe fn ar_touch(
     ctx: &crate::execctx::ExecContext,
-    name: *const ::core::ffi::c_char,
-) -> Result<i32, crate::build_result::BuildError> {
+    name: &::core::ffi::CStr,
+) -> Result<bool, crate::build_result::BuildError> {
     // Own the split `archive`/`member` buffer for the call (replacing the old
     // `ar_parse_name` xstrdup + `free`).
-    let parsed = ParsedArName::parse(::core::ffi::CStr::from_ptr(name));
-    let arname = parsed.arname();
-    let memname = parsed.memname();
-    let mut val: i32;
-    let arfile = enter_file(ctx, ::core::ffi::CStr::from_ptr(arname).to_bytes());
+    let parsed = ParsedArName::parse(name);
+    let arname = parsed.archive();
+    let memname = parsed.member();
+    let arfile = enter_file(ctx, arname.to_bytes());
     f_mtime(ctx, arfile, false)?;
-    val = 1;
-    match ar_member_touch(ctx, arname, memname) {
-        -1 => {
-            error(
-                ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                strlen(arname) as size_t,
-                b"touch: archive '%s' does not exist\0" as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str((arname) as *const ::core::ffi::c_char)],
-            );
-        }
-        -2 => {
-            error(
-                ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                strlen(arname) as size_t,
-                b"touch: '%s' is not a valid archive\0" as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str((arname) as *const ::core::ffi::c_char)],
-            );
-        }
+    let arname_len = arname.to_bytes().len();
+    let (len, fmt, args) = match ar_member_touch(ctx, arname.as_ptr(), memname.as_ptr()) {
+        0 => return Ok(true),
         -3 => {
-            perror_with_name(
-                ctx,
-                b"touch: \0" as *const u8 as *const ::core::ffi::c_char,
-                arname,
-            );
+            perror_with_name(ctx, c"touch: ".as_ptr(), arname.as_ptr());
+            return Ok(false);
         }
-        1 => {
-            error(
-                ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                (strlen(memname) as size_t).wrapping_add(strlen(arname) as size_t),
-                b"touch: member '%s' does not exist in '%s'\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-                &[
-                    FmtArg::Str((memname) as *const ::core::ffi::c_char),
-                    FmtArg::Str((arname) as *const ::core::ffi::c_char),
-                ],
-            );
-        }
-        0 => {
-            val = 0;
-        }
-        _ => {
-            error(
-                ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                strlen(name) as size_t,
-                b"touch: bad return code from ar_member_touch on '%s'\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str((name) as *const ::core::ffi::c_char)],
-            );
-        }
-    }
-    Ok(val)
+        -1 => (
+            arname_len,
+            c"touch: archive '%s' does not exist",
+            vec![FmtArg::Str(arname.as_ptr())],
+        ),
+        -2 => (
+            arname_len,
+            c"touch: '%s' is not a valid archive",
+            vec![FmtArg::Str(arname.as_ptr())],
+        ),
+        1 => (
+            memname.to_bytes().len() + arname_len,
+            c"touch: member '%s' does not exist in '%s'",
+            vec![FmtArg::Str(memname.as_ptr()), FmtArg::Str(arname.as_ptr())],
+        ),
+        _ => (
+            name.to_bytes().len(),
+            c"touch: bad return code from ar_member_touch on '%s'",
+            vec![FmtArg::Str(name.as_ptr())],
+        ),
+    };
+    error(ctx, ::core::ptr::null(), len, fmt.as_ptr(), &args);
+    Ok(false)
 }
 unsafe fn ar_glob_match<T: SeqNode>(
     member: &ArMember<'_>,
@@ -668,14 +662,57 @@ mod ar_date_touch_rejection_tests {
     }
 
     /// Touching a member of an archive that does not exist reports failure
-    /// (non-zero) through the normal return, again without exiting.
+    /// through the normal return, again without exiting.
     #[test]
     fn touching_a_missing_archive_reports_failure() {
         let ctx = fresh_ctx();
         let name = CString::new("no_such_archive_xyz.a(member.o)").unwrap();
-        // SAFETY: as above.
-        let val = unsafe { ar_touch(&ctx, name.as_ptr()) }
-            .expect("a missing archive is reported, not refused");
-        assert_ne!(val, 0, "touch of a nonexistent archive does not succeed");
+        // SAFETY: `ar_touch` has no caller obligations; fresh context.
+        let touched =
+            unsafe { ar_touch(&ctx, &name) }.expect("a missing archive is reported, not refused");
+        assert!(!touched, "touch of a nonexistent archive does not succeed");
+    }
+
+    /// Write a one-member `ar` archive (`a.o`, two bytes) into a fresh
+    /// directory and return the archive path.
+    fn one_member_archive(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ar_touch_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lib.a");
+        let mut bytes = b"!<arch>\n".to_vec();
+        bytes.extend_from_slice(format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "a.o/", 0, 0, 0, 644, 2
+        ).as_bytes());
+        bytes.extend_from_slice(b"x\n");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// A present member is touched: `Ok(true)`, and its header date is
+    /// rewritten from the zero it was created with.
+    #[test]
+    fn touching_a_present_member_succeeds() {
+        let ctx = fresh_ctx();
+        let path = one_member_archive("present");
+        let name = CString::new(format!("{}(a.o)", path.display())).unwrap();
+        // SAFETY: `ar_touch` has no caller obligations; fresh context.
+        let touched = unsafe { ar_touch(&ctx, &name) }.expect("touch is not refused");
+        let date = std::fs::read(&path).unwrap()[8 + 16..8 + 28].to_vec();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(touched, "an existing member is touched");
+        assert_ne!(&date[..], format!("{:<12}", 0).as_bytes(), "date rewritten");
+    }
+
+    /// A member missing from a valid archive is reported, not touched.
+    #[test]
+    fn touching_a_missing_member_reports_failure() {
+        let ctx = fresh_ctx();
+        let path = one_member_archive("missing");
+        let name = CString::new(format!("{}(b.o)", path.display())).unwrap();
+        // SAFETY: `ar_touch` has no caller obligations; fresh context.
+        let touched = unsafe { ar_touch(&ctx, &name) }.expect("touch is not refused");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(!touched, "an absent member is not touched");
     }
 }

@@ -12,18 +12,12 @@ use {
         output::FmtArg,
         strcache::strcache_add,
     },
-    libc::{__errno_location, close, free, open, sprintf, strcmp, strcpy, strerror, strrchr},
+    libc::{__errno_location, close, free, open, sprintf, strcmp, strerror},
 };
 extern "C" {
     fn fstat(__fd: i32, __buf: *mut stat) -> i32;
-    fn lstat(__file: *const ::core::ffi::c_char, __buf: *mut stat) -> i32;
     fn read(__fd: i32, __buf: *mut ::core::ffi::c_void, __nbytes: size_t) -> ssize_t;
     fn write(__fd: i32, __buf: *const ::core::ffi::c_void, __n: size_t) -> ssize_t;
-    fn readlink(
-        __path: *const ::core::ffi::c_char,
-        __buf: *mut ::core::ffi::c_char,
-        __len: size_t,
-    ) -> ssize_t;
     fn strlen(__s: *const ::core::ffi::c_char) -> size_t;
 }
 // Hand-declared (bypassing `libc`'s per-target gating): on wasm32-wasip1,
@@ -1847,11 +1841,12 @@ pub fn touch_file(
         if crate::entry::opt_just_print(ctx) {
             return Ok(us_success);
         }
-        if ar_name_err(ctx, ::core::ffi::CStr::from_ptr(name_ptr))? {
-            return Ok(if ar_touch(ctx, name_ptr)? != 0 {
-                us_failed
-            } else {
+        let name_c = ::core::ffi::CStr::from_ptr(name_ptr);
+        if ar_name_err(ctx, name_c)? {
+            return Ok(if ar_touch(ctx, name_c)? {
                 us_success
+            } else {
+                us_failed
             });
         }
         let mut fd: i32;
@@ -2326,7 +2321,8 @@ pub unsafe fn name_mtime(
     ctx: &crate::execctx::ExecContext,
     name: *const ::core::ffi::c_char,
 ) -> uintmax_t {
-    let mut mtime: uintmax_t = match crate::fs::metadata(crate::fs::path_from_c(name)) {
+    let path = crate::fs::path_from_c(name);
+    let mut mtime: uintmax_t = match crate::fs::metadata(path) {
         Ok(m) => match m.modified() {
             Some(t) => file_timestamp_cons(ctx, name, system_time_from_unix(t.secs, t.nanos)),
             // The file is there but carries no timestamp; treat it as
@@ -2354,7 +2350,7 @@ pub unsafe fn name_mtime(
         }
     };
     if crate::entry::opt_check_symlink(ctx) && strlen(name) <= GET_PATH_MAX as size_t {
-        mtime = follow_symlink_mtime(ctx, name, mtime);
+        mtime = follow_symlink_mtime(ctx, path, mtime);
     }
     mtime
 }
@@ -2364,91 +2360,64 @@ pub unsafe fn name_mtime(
 /// return the resulting timestamp. Split out of `name_mtime` so the chain walk's
 /// branchy `lstat`/`readlink` loop lives in its own function.
 ///
+/// The diagnostics (`perror_with_name`, and `file_timestamp_cons`'s
+/// out-of-range warning) go through the C-style `error` sink, which is what
+/// keeps this `unsafe`; the walk itself is safe std filesystem calls.
+///
 /// # Safety
-/// `name` must be a valid nul-terminated path no longer than `GET_PATH_MAX`.
+/// `ctx` must be the live execution context whose output sinks the
+/// diagnostics are written to; there are no pointer preconditions.
 unsafe fn follow_symlink_mtime(
     ctx: &crate::execctx::ExecContext,
-    name: *const ::core::ffi::c_char,
+    name: &::std::path::Path,
     mut mtime: uintmax_t,
 ) -> uintmax_t {
-    let mut st: stat = ::core::mem::zeroed();
-    let mut e: i32;
-    let mut lpath: [::core::ffi::c_char; 4097] = [0; 4097];
-    strcpy(&raw mut lpath as *mut ::core::ffi::c_char, name);
+    use crate::fs::OsStrExt;
+    use ::std::io::ErrorKind;
+
+    let max_len = usize::try_from(GET_PATH_MAX).unwrap_or(usize::MAX);
+    let mut lpath: Vec<u8> = name.as_os_str().as_bytes().to_vec();
     loop {
-        let ltime: uintmax_t;
-        let mut lbuf: [::core::ffi::c_char; 4097] = [0; 4097];
-        let mut llen: ::core::ffi::c_long;
-        let p: *mut ::core::ffi::c_char;
-        loop {
-            e = lstat(&raw mut lpath as *mut ::core::ffi::c_char, &raw mut st);
-            if !(e == -1_i32 && *__errno_location() == EINTR) {
+        // Only needed to hand the name to the C-style diagnostics.
+        let lpath_c = ::std::ffi::CString::new(lpath.as_slice())
+            .expect("a path or symlink target never contains a NUL byte");
+        let path = crate::fs::path(&lpath);
+        let meta = match crate::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                // A dangling link (or a component that is not a directory)
+                // simply ends the chain; anything else is worth reporting.
+                if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
+                    perror_with_name(ctx, c"lstat: ".as_ptr(), lpath_c.as_ptr());
+                }
                 break;
             }
-        }
-        if e != 0 {
-            if *__errno_location() != ENOENT && *__errno_location() != ENOTDIR {
-                perror_with_name(
-                    ctx,
-                    b"lstat: \0" as *const u8 as *const ::core::ffi::c_char,
-                    &raw mut lpath as *mut ::core::ffi::c_char,
-                );
-            }
+        };
+        if !meta.is_symlink() {
             break;
-        } else {
-            if !(st.st_mode & __S_IFMT as __mode_t == 0o120000 as __mode_t) {
-                break;
-            }
-            ltime = file_timestamp_cons(
+        }
+        if let Some(t) = meta.modified() {
+            let ltime = file_timestamp_cons(
                 ctx,
-                &raw mut lpath as *mut ::core::ffi::c_char,
-                system_time_from_unix(st.st_mtim.tv_sec, st.st_mtim.tv_nsec as u32),
+                lpath_c.as_ptr(),
+                system_time_from_unix(t.secs, t.nanos),
             );
-            if ltime > mtime {
-                mtime = ltime;
-            }
-            loop {
-                llen = readlink(
-                    &raw mut lpath as *mut ::core::ffi::c_char,
-                    &raw mut lbuf as *mut ::core::ffi::c_char,
-                    (4096_i32 - 1) as size_t,
-                ) as ::core::ffi::c_long;
-                if !(llen == -1_i32 as ::core::ffi::c_long && *__errno_location() == EINTR) {
+            mtime = mtime.max(ltime);
+        }
+        let Ok(target) = crate::fs::read_link(path) else {
+            perror_with_name(ctx, c"readlink: ".as_ptr(), lpath_c.as_ptr());
+            break;
+        };
+        // A relative target resolves against the directory holding the link.
+        match lpath.iter().rposition(|&b| b == b'/') {
+            Some(slash) if target.first() != Some(&b'/') => {
+                if slash + target.len() + 2 > max_len {
                     break;
                 }
+                lpath.truncate(slash + 1);
+                lpath.extend_from_slice(&target);
             }
-            if llen < 0 {
-                perror_with_name(
-                    ctx,
-                    b"readlink: \0" as *const u8 as *const ::core::ffi::c_char,
-                    &raw mut lpath as *mut ::core::ffi::c_char,
-                );
-                break;
-            } else {
-                lbuf[llen as usize] = 0;
-                if lbuf[0_i32 as usize] as i32 == '/' as i32 || {
-                    p = strrchr(&raw mut lpath as *mut ::core::ffi::c_char, '/' as i32);
-                    p.is_null()
-                } {
-                    strcpy(
-                        &raw mut lpath as *mut ::core::ffi::c_char,
-                        &raw mut lbuf as *mut ::core::ffi::c_char,
-                    );
-                } else {
-                    if p.offset_from(&raw mut lpath as *mut ::core::ffi::c_char)
-                        as ::core::ffi::c_long
-                        + llen
-                        + 2
-                        > GET_PATH_MAX as ::core::ffi::c_long
-                    {
-                        break;
-                    }
-                    strcpy(
-                        p.offset(1_i32 as isize),
-                        &raw mut lbuf as *mut ::core::ffi::c_char,
-                    );
-                }
-            }
+            _ => lpath = target,
         }
     }
     mtime
@@ -2846,6 +2815,198 @@ mod f_mtime_tests {
             c_new = nn;
             c_ora = on;
         }
+    }
+}
+
+#[cfg(test)]
+mod follow_symlink_mtime_tests {
+    //! Differential tests for the std-based [`super::follow_symlink_mtime`]
+    //! against the c2rust `lstat`/`readlink`/`strcpy` walk it replaced,
+    //! preserved below as `follow_symlink_mtime_unsafe_oracle`.
+
+    use {
+        super::{
+            __errno_location, EINTR, ENOENT, ENOTDIR, GET_PATH_MAX, file_timestamp_cons,
+            follow_symlink_mtime, perror_with_name, system_time_from_unix, uintmax_t,
+        },
+        crate::fs::OsStrExt,
+        libc::{lstat, readlink, size_t, stat, strcpy, strrchr},
+        std::{ffi::CString, os::unix::fs::symlink, path::Path},
+    };
+
+    /// The pre-cleanup c2rust body, kept verbatim apart from using `libc`'s
+    /// `stat`/`lstat`/`readlink` now that the module no longer declares them.
+    unsafe fn follow_symlink_mtime_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: *const ::core::ffi::c_char,
+        mut mtime: uintmax_t,
+    ) -> uintmax_t {
+        let mut st: stat = ::core::mem::zeroed();
+        let mut e: i32;
+        let mut lpath: [::core::ffi::c_char; 4097] = [0; 4097];
+        strcpy(&raw mut lpath as *mut ::core::ffi::c_char, name);
+        loop {
+            let ltime: uintmax_t;
+            let mut lbuf: [::core::ffi::c_char; 4097] = [0; 4097];
+            let mut llen: ::core::ffi::c_long;
+            let p: *mut ::core::ffi::c_char;
+            loop {
+                e = lstat(&raw mut lpath as *mut ::core::ffi::c_char, &raw mut st);
+                if !(e == -1_i32 && *__errno_location() == EINTR) {
+                    break;
+                }
+            }
+            if e != 0 {
+                if *__errno_location() != ENOENT && *__errno_location() != ENOTDIR {
+                    perror_with_name(
+                        ctx,
+                        b"lstat: \0" as *const u8 as *const ::core::ffi::c_char,
+                        &raw mut lpath as *mut ::core::ffi::c_char,
+                    );
+                }
+                break;
+            } else {
+                if !(st.st_mode & libc::S_IFMT == libc::S_IFLNK) {
+                    break;
+                }
+                ltime = file_timestamp_cons(
+                    ctx,
+                    &raw mut lpath as *mut ::core::ffi::c_char,
+                    system_time_from_unix(st.st_mtime, st.st_mtime_nsec as u32),
+                );
+                if ltime > mtime {
+                    mtime = ltime;
+                }
+                loop {
+                    llen = readlink(
+                        &raw mut lpath as *mut ::core::ffi::c_char,
+                        &raw mut lbuf as *mut ::core::ffi::c_char,
+                        (4096_i32 - 1) as size_t,
+                    ) as ::core::ffi::c_long;
+                    if !(llen == -1_i32 as ::core::ffi::c_long && *__errno_location() == EINTR) {
+                        break;
+                    }
+                }
+                if llen < 0 {
+                    perror_with_name(
+                        ctx,
+                        b"readlink: \0" as *const u8 as *const ::core::ffi::c_char,
+                        &raw mut lpath as *mut ::core::ffi::c_char,
+                    );
+                    break;
+                } else {
+                    lbuf[llen as usize] = 0;
+                    if lbuf[0_i32 as usize] as i32 == '/' as i32 || {
+                        p = strrchr(&raw mut lpath as *mut ::core::ffi::c_char, '/' as i32);
+                        p.is_null()
+                    } {
+                        strcpy(
+                            &raw mut lpath as *mut ::core::ffi::c_char,
+                            &raw mut lbuf as *mut ::core::ffi::c_char,
+                        );
+                    } else {
+                        if p.offset_from(&raw mut lpath as *mut ::core::ffi::c_char)
+                            as ::core::ffi::c_long
+                            + llen
+                            + 2
+                            > GET_PATH_MAX as ::core::ffi::c_long
+                        {
+                            break;
+                        }
+                        strcpy(
+                            p.offset(1_i32 as isize),
+                            &raw mut lbuf as *mut ::core::ffi::c_char,
+                        );
+                    }
+                }
+            }
+        }
+        mtime
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "follow-symlink-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Run both implementations from `start` with each seed mtime and assert
+    /// they agree; returns the new implementation's result for the first seed.
+    fn assert_same(start: &Path) -> uintmax_t {
+        let ctx = crate::execctx::ExecContext::default();
+        let c_start = CString::new(start.as_os_str().as_bytes()).unwrap();
+        let mut first = None;
+        for seed in [0, 1, uintmax_t::MAX / 2, uintmax_t::MAX] {
+            // SAFETY: `ctx` is live and `c_start` is a NUL-terminated path
+            // shorter than `GET_PATH_MAX`.
+            let (new, old) = unsafe {
+                (
+                    follow_symlink_mtime(&ctx, start, seed),
+                    follow_symlink_mtime_unsafe_oracle(&ctx, c_start.as_ptr(), seed),
+                )
+            };
+            assert_eq!(new, old, "start {start:?}, seed {seed}");
+            first.get_or_insert(new);
+        }
+        first.unwrap()
+    }
+
+    #[test]
+    fn plain_file_and_missing_path_leave_mtime_alone() {
+        let dir = scratch_dir("plain");
+        let file = dir.join("real");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(assert_same(&file), 0, "a regular file is not a link");
+        assert_eq!(assert_same(&dir.join("missing")), 0);
+        assert_eq!(
+            assert_same(&file.join("under-a-file")),
+            0,
+            "ENOTDIR is silent"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn relative_and_absolute_chains_fold_link_mtimes() {
+        let dir = scratch_dir("chain");
+        let file = dir.join("real");
+        std::fs::write(&file, b"x").unwrap();
+        symlink("real", dir.join("rel")).unwrap();
+        symlink(dir.join("rel"), dir.join("abs")).unwrap();
+        symlink("sub/../abs", dir.join("dotted")).unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        symlink("nowhere", dir.join("dangling")).unwrap();
+        for link in ["rel", "abs", "dotted", "dangling"] {
+            assert_ne!(assert_same(&dir.join(link)), 0, "{link} has its own mtime");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn relative_target_past_path_max_stops_the_walk() {
+        let dir = scratch_dir("long");
+        let len = usize::try_from(GET_PATH_MAX).unwrap() - 2;
+        symlink("a".repeat(len), dir.join("long")).unwrap();
+        assert_ne!(assert_same(&dir.join("long")), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn symlink_loop_terminates_via_eloop() {
+        let dir = scratch_dir("loop");
+        symlink("b", dir.join("a")).unwrap();
+        symlink("a", dir.join("b")).unwrap();
+        // A direct `a -> b -> a` cycle never fails `lstat`, so both versions
+        // would walk it forever (as GNU make does). Resolving a *component*
+        // through the cycle fails with ELOOP, which is reported and ends it.
+        symlink("a/x", dir.join("c")).unwrap();
+        assert_ne!(assert_same(&dir.join("c")), 0);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

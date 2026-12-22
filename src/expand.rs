@@ -849,46 +849,66 @@ unsafe fn owned_nul_bytes(produced: *mut ::core::ffi::c_char) -> Vec<u8> {
     free(produced as *mut ::core::ffi::c_void);
     v
 }
-/// Walk the variable-set chain outward, concatenating every `+=`-style
-/// definition of `name` (oldest first) into the variable buffer.
+/// Walk the variable-set chain outward from `set`, concatenating every
+/// `+=`-style definition of `name` (outermost first) into the variable buffer,
+/// and return the output cursor just past what was written.
+///
+/// `local` is true while `set` is still the requesting target's own scope;
+/// private definitions are only visible there.
+///
+/// # Safety
+///
+/// Every `next` link reachable from `set` must be null or point to a live
+/// variable-set list whose `set` is a live variable set, and every definition
+/// of `name` found along the way must hold a NUL-terminated `value`.
 unsafe fn variable_append(
     ctx: &crate::execctx::ExecContext,
-    name: *const ::core::ffi::c_char,
-    length: size_t,
-    set: *const variable_set_list,
-    local: i32,
+    name: &[u8],
+    set: Option<&variable_set_list>,
+    local: bool,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    if set.is_null() {
+    let Some(set) = set else {
         return Ok(initialize_variable_output(ctx));
-    }
-    let nextlocal = (local != 0 && (*set).next_is_parent == 0) as i32;
-    let v: *const variable = lookup_variable_in_set(ctx, name, length, (*set).set)?;
-    if v.is_null() || (local == 0 && (*v).private_var() != 0) {
-        return variable_append(ctx, name, length, (*set).next, nextlocal);
-    }
+    };
+    // If this set is local and the next is not a parent, the next is local.
+    let nextlocal = local && set.next_is_parent == 0;
+    // A private definition is invisible from any scope but its own.
+    let own = lookup_variable_in_set(ctx, name.as_ptr().cast(), name.len(), set.set)?
+        .as_ref()
+        .filter(|v| local || v.private_var() == 0);
 
-    // An appending definition stacks on whatever the outer sets produce.
-    let mut buf = if (*v).append() != 0 {
-        variable_append(ctx, name, length, (*set).next, nextlocal)?
+    // With no definition here, or an appending one, the value stacks on
+    // whatever the outer sets produce.
+    let mut buf = if own.is_none_or(|v| v.append() != 0) {
+        variable_append(ctx, name, set.next.as_ref(), nextlocal)?
     } else {
         initialize_variable_output(ctx)
+    };
+    let Some(v) = own else {
+        return Ok(buf);
     };
     if buf > ctx.variable_buffer.ptr() {
         buf = variable_buffer_output(ctx, buf, c" ".as_ptr(), 1);
     }
-    if (*v).recursive() == 0 {
+    let value = ::core::ffi::CStr::from_ptr(v.value);
+    if v.recursive() == 0 {
         return Ok(variable_buffer_output(
             ctx,
             buf,
-            (*v).value,
-            strlen((*v).value),
+            value.as_ptr(),
+            value.count_bytes(),
         ));
     }
     // A malformed reference inside an appended definition — say
     // `FOO += $(word 1)` — now travels out through the recursion and through
     // `allocated_variable_append` instead of ending the process (#442).
-    buf = expand_string_buf(ctx, buf, (*v).value, strlen((*v).value))?;
-    Ok(buf.add(strlen(buf) as usize))
+    buf = expand_string_buf(ctx, buf, value.as_ptr(), value.count_bytes())?;
+    // Leave the cursor on the expansion's terminating NUL.
+    let mut end = buf.addr() - ctx.variable_buffer.ptr().addr();
+    while ctx.variable_buffer.byte_at(end) != 0 {
+        end += 1;
+    }
+    Ok(ctx.variable_buffer.ptr().wrapping_add(end))
 }
 /// # Safety
 ///
@@ -904,17 +924,184 @@ pub unsafe fn allocated_variable_append(
     // Held rather than `?`-ed on the spot: the swap has to run on the error
     // path too, or a failed append would leave the caller's variable buffer
     // swapped out (the cleanup-paths contract from #561).
-    let name = (*v).name;
+    let name = ::core::ffi::CStr::from_ptr((*v).name).to_bytes();
     let appended = variable_append(
         ctx,
         name,
-        strlen(name),
-        ctx.variable_globals.current_variable_set_list.get(),
-        1,
+        ctx.variable_globals
+            .current_variable_set_list
+            .get()
+            .as_ref(),
+        true,
     );
     // On error the partial expansion handed out by the swap is owned by
     // nobody, so `claim_expansion` releases it rather than leaking it.
     claim_expansion(appended.map(|_| ()), swap_variable_buffer(ctx, obuf, olen))
+}
+
+#[cfg(test)]
+mod variable_append_unsafe_oracle {
+    use {
+        super::{
+            VARIABLE_BUFFER_TEST_LOCK, expand_string_buf, initialize_variable_output,
+            install_variable_buffer, lookup_variable_in_set, strlen, swap_variable_buffer,
+            variable_buffer_output,
+        },
+        crate::{
+            ffi_types::size_t,
+            variable::{
+                create_new_variable_set, define_variable_in_set, o_file, variable,
+                variable_set_list,
+            },
+        },
+        std::ffi::{CStr, CString},
+    };
+
+    /// Original c2rust pointer-based implementation, preserved verbatim as a
+    /// differential-test oracle for the reference-based
+    /// [`super::variable_append`].
+    unsafe fn variable_append(
+        ctx: &crate::execctx::ExecContext,
+        name: *const ::core::ffi::c_char,
+        length: size_t,
+        set: *const variable_set_list,
+        local: i32,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        if set.is_null() {
+            return Ok(initialize_variable_output(ctx));
+        }
+        let nextlocal = (local != 0 && (*set).next_is_parent == 0) as i32;
+        let v: *const variable = lookup_variable_in_set(ctx, name, length, (*set).set)?;
+        if v.is_null() || (local == 0 && (*v).private_var() != 0) {
+            return variable_append(ctx, name, length, (*set).next, nextlocal);
+        }
+
+        // An appending definition stacks on whatever the outer sets produce.
+        let mut buf = if (*v).append() != 0 {
+            variable_append(ctx, name, length, (*set).next, nextlocal)?
+        } else {
+            initialize_variable_output(ctx)
+        };
+        if buf > ctx.variable_buffer.ptr() {
+            buf = variable_buffer_output(ctx, buf, c" ".as_ptr(), 1);
+        }
+        if (*v).recursive() == 0 {
+            return Ok(variable_buffer_output(
+                ctx,
+                buf,
+                (*v).value,
+                strlen((*v).value),
+            ));
+        }
+        buf = expand_string_buf(ctx, buf, (*v).value, strlen((*v).value))?;
+        Ok(buf.add(strlen(buf) as usize))
+    }
+
+    /// Run one append walk inside a fresh variable buffer and return the
+    /// finished value together with where the returned cursor landed, or
+    /// `None` if the walk was refused.
+    unsafe fn collect(
+        ctx: &crate::execctx::ExecContext,
+        walk: impl FnOnce() -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError>,
+    ) -> Option<(Vec<u8>, usize)> {
+        let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut();
+        let mut olen: size_t = 0;
+        install_variable_buffer(ctx, &raw mut obuf, &raw mut olen);
+        let outcome = walk().map(|end| end.addr() - ctx.variable_buffer.ptr().addr());
+        let p = swap_variable_buffer(ctx, obuf, olen);
+        let out = outcome
+            .ok()
+            .map(|cursor| (CStr::from_ptr(p).to_bytes().to_vec(), cursor));
+        libc::free(p.cast());
+        out
+    }
+
+    #[test]
+    fn safe_variable_append_matches_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: single-threaded under the shared variable-buffer lock; every
+        // set list is built by `create_new_variable_set` and lives in `ctx`'s
+        // scope chain for the rest of the test, and every string is a
+        // NUL-terminated `CString`.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            let global = ctx.variable_globals.current_variable_set_list.get();
+            let local = create_new_variable_set(&ctx);
+
+            let define = |set: *mut variable_set_list,
+                          name: &str,
+                          value: &str,
+                          recursive: bool,
+                          append: bool,
+                          private: bool| {
+                let cname = CString::new(name).unwrap();
+                let cvalue = CString::new(value).unwrap();
+                let v = define_variable_in_set(
+                    &ctx,
+                    cname.as_ptr(),
+                    cname.as_bytes().len(),
+                    cvalue.as_ptr(),
+                    o_file,
+                    i32::from(recursive),
+                    (*set).set,
+                    ::core::ptr::null::<crate::floc::Floc>(),
+                ).expect("well-formed name");
+                (*v).set_append(u32::from(append));
+                (*v).set_private_var(u32::from(private));
+            };
+            define(global, "B", "bee", true, false, false);
+            define(global, "STACK", "base", false, false, false);
+            define(local, "STACK", "$(B) more", true, true, false);
+            define(global, "PRIV", "hidden", false, false, true);
+            define(local, "PRIV", "seen", false, true, false);
+            define(local, "LOCALPRIV", "mine", false, true, true);
+            define(global, "RESET", "outer", false, false, false);
+            define(local, "RESET", "inner $(B)", true, false, false);
+            define(global, "ONLYOUTER", "x $(B)", true, true, false);
+            define(local, "EMPTY", "", false, true, false);
+            define(local, "BAD", "$(word 1)", true, true, false);
+
+            for name in [
+                "STACK",
+                "PRIV",
+                "LOCALPRIV",
+                "RESET",
+                "ONLYOUTER",
+                "EMPTY",
+                "MISSING",
+                "BAD",
+            ] {
+                for (set, local_flag) in [(local, true), (local, false), (global, true)] {
+                    let cname = CString::new(name).unwrap();
+                    let safe = collect(&ctx, || {
+                        super::variable_append(&ctx, cname.as_bytes(), set.as_ref(), local_flag)
+                    });
+                    let oracle = collect(&ctx, || {
+                        variable_append(
+                            &ctx,
+                            cname.as_ptr(),
+                            cname.as_bytes().len(),
+                            set,
+                            i32::from(local_flag),
+                        )
+                    });
+                    assert_eq!(safe, oracle, "{name} (local = {local_flag})");
+                }
+            }
+            let stack = CString::new("STACK").unwrap();
+            assert_eq!(
+                collect(&ctx, || {
+                    super::variable_append(&ctx, stack.as_bytes(), local.as_ref(), true)
+                }).map(|(v, _)| v),
+                Some(b"base bee more".to_vec())
+            );
+        }
+    }
 }
 
 #[cfg(test)]

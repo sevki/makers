@@ -11,9 +11,9 @@ use ::core::{
     ptr::null_mut,
 };
 
-use libc::{exit, free};
+use libc::free;
 
-use crate::{ffi_types::size_t, misc::xcalloc};
+use crate::misc::xcalloc;
 
 pub type __compar_fn_t = Option<unsafe extern "C" fn(*const c_void, *const c_void) -> i32>;
 pub type hash_func_t = Option<unsafe fn(*const c_void) -> u64>;
@@ -98,29 +98,25 @@ pub unsafe fn hash_init(
     hash_2: hash_func_t,
     hash_cmp: hash_cmp_func_t,
 ) {
-    (*ht).ht_size = round_up_2(size);
-    (*ht).ht_empty_slots = (*ht).ht_size;
-    (*ht).ht_vec = xcalloc(::core::mem::size_of::<*mut c_void>() * (*ht).ht_size as size_t)
-        as *mut *mut c_void;
-    if (*ht).ht_vec.is_null() {
-        use std::io::Write;
-        let _ = write!(
-            std::io::stderr(),
-            "can't allocate {} bytes for hash table: memory exhausted",
-            (*ht).ht_size * ::core::mem::size_of::<*mut c_void>() as u64,
-        );
-        exit(MAKE_TROUBLE);
-    }
-
-    (*ht).ht_capacity = (*ht).ht_size - (*ht).ht_size / 16;
-    (*ht).ht_fill = 0;
-    (*ht).ht_collisions = 0;
-    (*ht).ht_lookups = 0;
-    (*ht).ht_rehashes = 0;
-    (*ht).set_ht_in_map(0);
-    (*ht).ht_hash_1 = hash_1;
-    (*ht).ht_hash_2 = hash_2;
-    (*ht).ht_compare = hash_cmp;
+    let ht_size = round_up_2(size);
+    let slots = usize::try_from(ht_size).expect("hash table size exceeds the address space");
+    // `xcalloc` never returns null (it exits on exhaustion), and the zeroed
+    // block means every slot starts out empty.
+    let ht_vec = xcalloc(::core::mem::size_of::<*mut c_void>() * slots).cast::<*mut c_void>();
+    ht.write(HashTable {
+        ht_vec,
+        ht_hash_1: hash_1,
+        ht_hash_2: hash_2,
+        ht_compare: hash_cmp,
+        ht_size,
+        ht_capacity: ht_size - ht_size / 16,
+        ht_fill: 0,
+        ht_empty_slots: ht_size,
+        ht_collisions: 0,
+        ht_lookups: 0,
+        ht_rehashes: 0,
+        ht_in_map: 0,
+    });
 }
 
 /// Load an array of `cardinality` items, each `size` bytes apart, into the
@@ -154,73 +150,46 @@ pub unsafe fn hash_load(
 /// # Safety
 /// `ht` must be initialized and `key` valid for its callbacks.
 pub unsafe fn hash_find_slot(ht: *mut HashTable, key: *const c_void) -> *mut *mut c_void {
-    // Index of the first deleted slot seen, reused for insertion. Tracking it
-    // as an `Option<usize>` rather than a nullable raw pointer keeps the
-    // returned slot pointer always valid (never a null sentinel).
+    let slots = table_slots_mut(ht);
+    let ht = ht.as_mut().expect("hash table pointer is null");
+    let hash_1 = ht.ht_hash_1.expect("hash table without ht_hash_1");
+    let hash_2 = ht.ht_hash_2.expect("hash table without ht_hash_2");
+    let compare = ht.ht_compare.expect("hash table without ht_compare");
+    // `ht_size` is a power of two, so masking is "% size". C keeps the probe
+    // in an `unsigned int`; because the mask never exceeds 32 bits, wrapping
+    // in `u64` and masking selects exactly the same slots.
+    let mask = ht.ht_size - 1;
+
+    // Index of the first deleted slot seen, reused for insertion.
     let mut deleted_idx: Option<usize> = None;
-    let mut hash_2: c_uint = 0;
-    let mut hash_1 = ht
-        .as_ref()
-        .expect("hash table pointer is null")
-        .ht_hash_1
-        .expect("hash table without ht_hash_1")(key) as c_uint;
-
-    ht.as_mut().expect("hash table pointer is null").ht_lookups = ht
-        .as_ref()
-        .expect("hash table pointer is null")
-        .ht_lookups
-        .wrapping_add(1);
+    // Secondary hash, computed lazily on the first collision.
+    let mut step: Option<u64> = None;
+    let mut probe = hash_1(key);
+    ht.ht_lookups = ht.ht_lookups.wrapping_add(1);
     loop {
-        // ht_size is a power of two, so this is "hash_1 % size".
-        hash_1 = (hash_1 as u64 & (ht.as_ref().expect("hash table pointer is null").ht_size - 1))
-            as c_uint;
-        let idx = hash_1 as usize;
-        let slot_val = *table_slots_mut(ht)
-            .get(idx)
-            .expect("hash index within table size");
+        let idx = usize::try_from(probe & mask).expect("hash index within table size");
+        let item = slots[idx];
 
-        if slot_val.is_null() {
+        if item.is_null() {
             // Empty slot: insert here, or reuse an earlier deleted slot.
-            let target = deleted_idx.unwrap_or(idx);
-            return &raw mut table_slots_mut(ht)[target];
+            return &raw mut slots[deleted_idx.unwrap_or(idx)];
         }
-        if ::core::ptr::eq(slot_val, hash_deleted_item as *mut c_void) {
-            if deleted_idx.is_none() {
-                deleted_idx = Some(idx);
-            }
+        if ::core::ptr::eq(item, hash_deleted_item) {
+            deleted_idx.get_or_insert(idx);
         } else {
-            if ::core::ptr::eq(key, slot_val) {
-                return &raw mut table_slots_mut(ht)[idx];
+            if ::core::ptr::eq(key, item) || compare(key, item) == 0 {
+                return &raw mut slots[idx];
             }
-            if ht
-                .as_ref()
-                .expect("hash table pointer is null")
-                .ht_compare
-                .expect("hash table without ht_compare")(key, slot_val)
-                == 0
-            {
-                return &raw mut table_slots_mut(ht)[idx];
-            }
-            ht.as_mut()
-                .expect("hash table pointer is null")
-                .ht_collisions = ht
-                .as_ref()
-                .expect("hash table pointer is null")
-                .ht_collisions
-                .wrapping_add(1);
+            ht.ht_collisions = ht.ht_collisions.wrapping_add(1);
         }
 
-        // Probe again with the secondary hash (forced odd, so it is
-        // coprime with the power-of-two size).
-        if hash_2 == 0 {
-            hash_2 = (ht
-                .as_ref()
-                .expect("hash table pointer is null")
-                .ht_hash_2
-                .expect("hash table without ht_hash_2")(key)
-                | 1) as c_uint;
-        }
-        hash_1 = hash_1.wrapping_add(hash_2);
+        // Probe again with the secondary hash (forced odd, so it is coprime
+        // with the power-of-two size).
+        let stride = match step {
+            Some(stride) => stride,
+            None => *step.insert(hash_2(key) | 1),
+        };
+        probe = (probe & mask).wrapping_add(stride);
     }
 }
 
@@ -641,7 +610,10 @@ pub fn jhash_string(bytes: &[u8]) -> c_uint {
 
 #[cfg(test)]
 mod tests {
+    use libc::exit;
+
     use super::*;
+    use crate::ffi_types::size_t;
 
     #[test]
     fn is_real_item_classifies_null_sentinel_and_real() {
@@ -686,6 +658,83 @@ mod tests {
             hash_init(&raw mut ht, 4, None, None, None);
             hash_print_stats(&raw mut ht);
             hash_free(&raw mut ht, 0);
+        }
+    }
+
+    /// The pre-cleanup `hash_init`, kept verbatim as a differential oracle.
+    unsafe fn hash_init_unsafe_oracle(
+        ht: *mut HashTable,
+        size: u64,
+        hash_1: hash_func_t,
+        hash_2: hash_func_t,
+        hash_cmp: hash_cmp_func_t,
+    ) {
+        (*ht).ht_size = round_up_2(size);
+        (*ht).ht_empty_slots = (*ht).ht_size;
+        (*ht).ht_vec = xcalloc(::core::mem::size_of::<*mut c_void>() * (*ht).ht_size as size_t)
+            as *mut *mut c_void;
+        if (*ht).ht_vec.is_null() {
+            use std::io::Write;
+            let _ = write!(
+                std::io::stderr(),
+                "can't allocate {} bytes for hash table: memory exhausted",
+                (*ht).ht_size * ::core::mem::size_of::<*mut c_void>() as u64,
+            );
+            exit(MAKE_TROUBLE);
+        }
+
+        (*ht).ht_capacity = (*ht).ht_size - (*ht).ht_size / 16;
+        (*ht).ht_fill = 0;
+        (*ht).ht_collisions = 0;
+        (*ht).ht_lookups = 0;
+        (*ht).ht_rehashes = 0;
+        (*ht).set_ht_in_map(0);
+        (*ht).ht_hash_1 = hash_1;
+        (*ht).ht_hash_2 = hash_2;
+        (*ht).ht_compare = hash_cmp;
+    }
+
+    #[test]
+    fn hash_init_matches_unsafe_oracle() {
+        for size in [0u64, 1, 4, 7, 8, 500, 1000, 8000] {
+            // Start from garbage counters so every field must be overwritten.
+            let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+            for ht in &mut tables {
+                ht.ht_fill = 99;
+                ht.ht_collisions = 7;
+                ht.ht_lookups = 11;
+                ht.ht_rehashes = 3;
+                ht.ht_in_map = 1;
+            }
+            let [a, b] = &mut tables;
+            unsafe {
+                hash_init(
+                    a,
+                    size,
+                    Some(test_hash_1),
+                    Some(test_hash_2),
+                    Some(test_cmp),
+                );
+                hash_init_unsafe_oracle(
+                    b,
+                    size,
+                    Some(test_hash_1),
+                    Some(test_hash_2),
+                    Some(test_cmp),
+                );
+            }
+            assert_eq!(
+                table_snapshot(a, &[]),
+                table_snapshot(b, &[]),
+                "size={size}"
+            );
+            assert_eq!(a.ht_in_map(), b.ht_in_map(), "size={size}");
+            assert_eq!(a.ht_hash_1, b.ht_hash_1);
+            assert_eq!(a.ht_hash_2, b.ht_hash_2);
+            assert_eq!(a.ht_compare, b.ht_compare);
+            for ht in &mut tables {
+                unsafe { hash_free(ht, 0) };
+            }
         }
     }
 
@@ -794,6 +843,130 @@ mod tests {
             );
             for ht in &mut tables {
                 unsafe { hash_free(ht, 0) };
+            }
+        }
+    }
+
+    /// The pre-cleanup `hash_find_slot`, kept verbatim as a differential oracle.
+    unsafe fn hash_find_slot_unsafe_oracle(
+        ht: *mut HashTable,
+        key: *const c_void,
+    ) -> *mut *mut c_void {
+        let mut deleted_idx: Option<usize> = None;
+        let mut hash_2: c_uint = 0;
+        let mut hash_1 = ht
+            .as_ref()
+            .expect("hash table pointer is null")
+            .ht_hash_1
+            .expect("hash table without ht_hash_1")(key) as c_uint;
+
+        ht.as_mut().expect("hash table pointer is null").ht_lookups = ht
+            .as_ref()
+            .expect("hash table pointer is null")
+            .ht_lookups
+            .wrapping_add(1);
+        loop {
+            hash_1 = (hash_1 as u64
+                & (ht.as_ref().expect("hash table pointer is null").ht_size - 1)) as c_uint;
+            let idx = hash_1 as usize;
+            let slot_val = *table_slots_mut(ht)
+                .get(idx)
+                .expect("hash index within table size");
+
+            if slot_val.is_null() {
+                let target = deleted_idx.unwrap_or(idx);
+                return &raw mut table_slots_mut(ht)[target];
+            }
+            if ::core::ptr::eq(slot_val, hash_deleted_item as *mut c_void) {
+                if deleted_idx.is_none() {
+                    deleted_idx = Some(idx);
+                }
+            } else {
+                if ::core::ptr::eq(key, slot_val) {
+                    return &raw mut table_slots_mut(ht)[idx];
+                }
+                if ht
+                    .as_ref()
+                    .expect("hash table pointer is null")
+                    .ht_compare
+                    .expect("hash table without ht_compare")(key, slot_val)
+                    == 0
+                {
+                    return &raw mut table_slots_mut(ht)[idx];
+                }
+                ht.as_mut()
+                    .expect("hash table pointer is null")
+                    .ht_collisions = ht
+                    .as_ref()
+                    .expect("hash table pointer is null")
+                    .ht_collisions
+                    .wrapping_add(1);
+            }
+
+            if hash_2 == 0 {
+                hash_2 = (ht
+                    .as_ref()
+                    .expect("hash table pointer is null")
+                    .ht_hash_2
+                    .expect("hash table without ht_hash_2")(key)
+                    | 1) as c_uint;
+            }
+            hash_1 = hash_1.wrapping_add(hash_2);
+        }
+    }
+
+    /// Hash whose secondary value exceeds 32 bits, to exercise the C
+    /// `unsigned int` truncation of the probe.
+    unsafe fn test_wide_hash_2(key: *const c_void) -> u64 {
+        (*key.cast::<u64>()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    #[test]
+    fn hash_find_slot_matches_unsafe_oracle() {
+        let keys: Vec<u64> = (0..64u64).map(|i| i * 13 + 5).collect();
+        let probes: Vec<u64> = keys.iter().copied().chain([1, 2, 1000, 7, 99]).collect();
+        for hash_2 in [
+            test_hash_2 as unsafe fn(*const c_void) -> u64,
+            test_wide_hash_2,
+        ] {
+            for (size, insert, delete)
+                in [(8u64, 0usize, 0usize), (8, 6, 2), (16, 14, 5), (64, 50, 20)]
+            {
+                let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+                for ht in &mut tables {
+                    unsafe {
+                        hash_init(ht, size, Some(test_hash_1), Some(hash_2), Some(test_cmp));
+                        // Populate through the oracle on both tables so the
+                        // layouts are identical before comparing lookups.
+                        for key in &keys[..insert] {
+                            let p = ::core::ptr::from_ref(key).cast::<c_void>();
+                            *hash_find_slot_unsafe_oracle(ht, p) = p.cast_mut();
+                        }
+                        for key in &keys[..delete] {
+                            let p = ::core::ptr::from_ref(key).cast::<c_void>();
+                            *hash_find_slot_unsafe_oracle(ht, p) = hash_deleted_item.cast_mut();
+                        }
+                    }
+                }
+                let [a, b] = &mut tables;
+                for probe in &probes {
+                    // Look up both by the stored pointer (identity hit) and by
+                    // an equal copy (comparator hit).
+                    let copy = *probe;
+                    for key in [::core::ptr::from_ref(probe), &raw const copy] {
+                        let key = key.cast::<c_void>();
+                        let (got, want) = unsafe {
+                            (hash_find_slot(a, key), hash_find_slot_unsafe_oracle(b, key))
+                        };
+                        let got_idx = got.addr() - a.ht_vec.addr();
+                        let want_idx = want.addr() - b.ht_vec.addr();
+                        assert_eq!(got_idx, want_idx, "size={size} probe={probe}");
+                    }
+                }
+                assert_eq!(table_snapshot(a, &keys), table_snapshot(b, &keys));
+                for ht in &mut tables {
+                    unsafe { hash_free(ht, 0) };
+                }
             }
         }
     }
