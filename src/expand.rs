@@ -805,9 +805,9 @@ pub unsafe fn allocated_expand_string_for_file(
 /// release it when the expansion that filled it was rejected.
 ///
 /// The swap transfers ownership of the buffer out unconditionally, so on the
-/// error path nobody would claim it — the free belongs here. Shared by the two
-/// entry points that swap a buffer in, so neither of them grows a branch for
-/// the seam (#432 Phase B, #442).
+/// error path nobody would claim it — the free belongs here. Shared by the
+/// entry points that swap a buffer in, so none of them grows a branch for the
+/// seam (#432 Phase B, #442).
 ///
 /// # Safety
 ///
@@ -899,21 +899,17 @@ pub unsafe fn allocated_variable_append(
     // Held rather than `?`-ed on the spot: the swap has to run on the error
     // path too, or a failed append would leave the caller's variable buffer
     // swapped out (the cleanup-paths contract from #561).
+    let name = (*v).name;
     let appended = variable_append(
         ctx,
-        (*v).name,
-        strlen((*v).name) as size_t,
+        name,
+        strlen(name),
         ctx.variable_globals.current_variable_set_list.get(),
         1,
     );
-    let produced = swap_variable_buffer(ctx, obuf, olen);
-    if let Err(e) = appended {
-        // Ownership of the partial expansion transferred out with the swap and
-        // no caller will claim it, so it is released here rather than leaked.
-        free(produced as *mut ::core::ffi::c_void);
-        return Err(e);
-    }
-    Ok(produced)
+    // On error the partial expansion handed out by the swap is owned by
+    // nobody, so `claim_expansion` releases it rather than leaking it.
+    claim_expansion(appended.map(|_| ()), swap_variable_buffer(ctx, obuf, olen))
 }
 
 #[cfg(test)]
@@ -1339,6 +1335,58 @@ mod expander_cleanup_path_tests {
             ).expect("well-formed");
             assert_eq!(::std::ffi::CStr::from_ptr(p).to_bytes(), b"plain");
             libc::free(p as *mut ::core::ffi::c_void);
+        }
+    }
+
+    /// `allocated_variable_append` swaps a buffer in the same way: a rejected
+    /// appending definition must still swap the caller's buffer back, and a
+    /// well-formed one yields the concatenated value.
+    #[test]
+    fn allocated_append_rejects_and_restores_the_buffer() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ctx = fresh_ctx();
+        // SAFETY: NUL-terminated name/value; the variable lives in the global
+        // set owned by `ctx` for the rest of the test.
+        unsafe {
+            let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut();
+            let mut olen: size_t = 0;
+            install_variable_buffer(&ctx, &raw mut obuf, &raw mut olen);
+            let outer = ctx.variable_buffer.ptr();
+
+            let define = |name: &str, value: &str| {
+                let cname = CString::new(name).unwrap();
+                let cvalue = CString::new(value).unwrap();
+                let v = crate::variable::define_variable_in_set(
+                    &ctx,
+                    cname.as_ptr(),
+                    cname.as_bytes().len(),
+                    cvalue.as_ptr(),
+                    crate::variable::o_file,
+                    1,
+                    ctx.variable_globals.global_variable_set.as_ptr(),
+                    ::core::ptr::null::<crate::floc::Floc>(),
+                ).expect("well-formed name");
+                (*v).set_append(1);
+                v
+            };
+
+            let bad = define("APPBAD", BAD);
+            assert!(matches!(
+                super::allocated_variable_append(&ctx, bad),
+                Err(BuildError::Failure)
+            ));
+            assert_eq!(
+                ctx.variable_buffer.ptr(),
+                outer,
+                "the caller's variable buffer must be swapped back in"
+            );
+
+            let good = define("APPGOOD", "plain");
+            let p = super::allocated_variable_append(&ctx, good).expect("well-formed");
+            assert_eq!(::std::ffi::CStr::from_ptr(p).to_bytes(), b"plain");
+            libc::free(p.cast::<::core::ffi::c_void>());
         }
     }
 
