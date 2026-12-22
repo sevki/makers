@@ -259,7 +259,7 @@ pub fn read_link(p: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Metadata for an already-open file (`fstat`).
-fn metadata_of(f: &fs::File) -> io::Result<Metadata> {
+pub fn metadata_of(f: &fs::File) -> io::Result<Metadata> {
     f.metadata().map(|m| Metadata::from_std(&m))
 }
 

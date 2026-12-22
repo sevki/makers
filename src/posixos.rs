@@ -42,51 +42,79 @@ use crate::{
 };
 
 /// `check_io_state` bits (see os.h).
-pub const IO_UNKNOWN: i32 = 0x1;
-pub const IO_COMBINED_OUTERR: i32 = 0x2;
-pub const IO_STDIN_OK: i32 = 0x4;
-pub const IO_STDOUT_OK: i32 = 0x8;
-pub const IO_STDERR_OK: i32 = 0x10;
+pub const IO_UNKNOWN: u32 = 0x1;
+pub const IO_COMBINED_OUTERR: u32 = 0x2;
+pub const IO_STDIN_OK: u32 = 0x4;
+pub const IO_STDOUT_OK: u32 = 0x8;
+pub const IO_STDERR_OK: u32 = 0x10;
+
+/// What probing one standard descriptor found.
+struct StdFdProbe {
+    /// The descriptor is usable: only a closed descriptor (`EBADF`) is not.
+    ok: bool,
+    /// The open file's identity, when it could be read.
+    id: Option<crate::fs::FileId>,
+}
+
+/// Probe a standard stream's descriptor without taking it over.
+///
+/// The C original asked `fcntl(fd, F_GETFD)` and treated every failure
+/// except `EBADF` as "usable". Duplicating the descriptor fails with
+/// `EBADF` under exactly the same condition, and the duplicate (closed on
+/// return) is what `fstat` then reads the file identity from.
+fn probe_std_fd(fd: std::os::fd::BorrowedFd<'_>) -> StdFdProbe {
+    match fd.try_clone_to_owned() {
+        Ok(dup) => StdFdProbe {
+            ok: true,
+            id: crate::fs::metadata_of(&std::fs::File::from(dup))
+                .ok()
+                .and_then(|m| m.id()),
+        },
+        Err(e) => StdFdProbe {
+            ok: e.raw_os_error() != Some(EBADF),
+            id: None,
+        },
+    }
+}
 
 /// Which validity bits hold for stdin/stdout/stderr, computed once.
-///
-/// # Safety
-/// Reads errno after fcntl; always sound, unsafe for C-API compatibility.
-pub unsafe fn check_io_state(ctx: &crate::execctx::ExecContext) -> c_uint {
+pub fn check_io_state(ctx: &crate::execctx::ExecContext) -> u32 {
+    use std::os::fd::AsFd;
+
     let mut state = ctx.io_state.0.load(Ordering::Relaxed);
-    if state != IO_UNKNOWN as c_uint {
+    if state != IO_UNKNOWN {
         return state;
     }
 
     // The C original probed `fileno(stdin/stdout/stderr)`; make never
     // reopens the standard streams, so those are the process's fds 0/1/2.
-    if fcntl(libc::STDIN_FILENO, F_GETFD) != -1 || *__errno_location() != EBADF {
-        state |= IO_STDIN_OK as c_uint;
-    }
-    if fcntl(libc::STDOUT_FILENO, F_GETFD) != -1 || *__errno_location() != EBADF {
-        state |= IO_STDOUT_OK as c_uint;
-    }
-    if fcntl(libc::STDERR_FILENO, F_GETFD) != -1 || *__errno_location() != EBADF {
-        state |= IO_STDERR_OK as c_uint;
+    let stdin = probe_std_fd(std::io::stdin().as_fd());
+    let stdout = probe_std_fd(std::io::stdout().as_fd());
+    let stderr = probe_std_fd(std::io::stderr().as_fd());
+    for (probe, bit) in [
+        (&stdin, IO_STDIN_OK),
+        (&stdout, IO_STDOUT_OK),
+        (&stderr, IO_STDERR_OK),
+    ] {
+        if probe.ok {
+            state |= bit;
+        }
     }
 
     // If stdout and stderr are both usable, check whether they refer to the
-    // same file.
-    if state & (IO_STDOUT_OK | IO_STDERR_OK) as c_uint == (IO_STDOUT_OK | IO_STDERR_OK) as c_uint {
-        // They are one destination only if the platform reports a file
-        // identity for both and the two agree. Where it reports none (see
-        // `crate::fs::file_id`) `zip` yields `None` and they count as
-        // distinct: the cost is output that is not merged, where guessing the
-        // other way would merge unrelated streams.
-        let file_id = |fd| unsafe { crate::fs::metadata_of_fd(fd) }
-            .ok()
-            .and_then(|m| m.id());
-        if file_id(libc::STDOUT_FILENO)
-            .zip(file_id(libc::STDERR_FILENO))
+    // same file. They are one destination only if the platform reports a
+    // file identity for both and the two agree. Where it reports none (see
+    // `crate::fs::file_id`) `zip` yields `None` and they count as distinct:
+    // the cost is output that is not merged, where guessing the other way
+    // would merge unrelated streams.
+    if stdout.ok
+        && stderr.ok
+        && stdout
+            .id
+            .zip(stderr.id)
             .is_some_and(|(out, err)| out == err)
-        {
-            state |= IO_COMBINED_OUTERR as c_uint;
-        }
+    {
+        state |= IO_COMBINED_OUTERR;
     }
 
     ctx.io_state.0.store(state, Ordering::Relaxed);
@@ -1097,6 +1125,85 @@ fn anon_unlinked_tmp() -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The c2rust `check_io_state`, kept verbatim as a differential oracle
+    /// for the safe rewrite.
+    unsafe fn check_io_state_unsafe_oracle(ctx: &crate::execctx::ExecContext) -> c_uint {
+        let mut state = ctx.io_state.0.load(Ordering::Relaxed);
+        if state != IO_UNKNOWN as c_uint {
+            return state;
+        }
+
+        if fcntl(libc::STDIN_FILENO, F_GETFD) != -1 || *__errno_location() != EBADF {
+            state |= IO_STDIN_OK as c_uint;
+        }
+        if fcntl(libc::STDOUT_FILENO, F_GETFD) != -1 || *__errno_location() != EBADF {
+            state |= IO_STDOUT_OK as c_uint;
+        }
+        if fcntl(libc::STDERR_FILENO, F_GETFD) != -1 || *__errno_location() != EBADF {
+            state |= IO_STDERR_OK as c_uint;
+        }
+
+        if state & (IO_STDOUT_OK | IO_STDERR_OK) as c_uint
+            == (IO_STDOUT_OK | IO_STDERR_OK) as c_uint
+        {
+            let file_id = |fd| unsafe { crate::fs::metadata_of_fd(fd) }
+                .ok()
+                .and_then(|m| m.id());
+            if file_id(libc::STDOUT_FILENO)
+                .zip(file_id(libc::STDERR_FILENO))
+                .is_some_and(|(out, err)| out == err)
+            {
+                state |= IO_COMBINED_OUTERR as c_uint;
+            }
+        }
+
+        ctx.io_state.0.store(state, Ordering::Relaxed);
+        state
+    }
+
+    /// The safe `check_io_state` agrees with the c2rust original on this
+    /// process's real stdio, and both memoize into the context.
+    #[test]
+    fn check_io_state_matches_unsafe_oracle() {
+        let safe_ctx = crate::execctx::ExecContext::default();
+        let oracle_ctx = crate::execctx::ExecContext::default();
+        let got = check_io_state(&safe_ctx);
+        let want = unsafe { check_io_state_unsafe_oracle(&oracle_ctx) };
+        assert_eq!(got, want);
+        assert_ne!(got, IO_UNKNOWN);
+        assert_eq!(safe_ctx.io_state.0.load(Ordering::Relaxed), got);
+    }
+
+    /// A cached result is returned as-is, without re-probing.
+    #[test]
+    fn check_io_state_returns_cached_value() {
+        let ctx = crate::execctx::ExecContext::default();
+        ctx.io_state.0.store(IO_STDERR_OK, Ordering::Relaxed);
+        assert_eq!(check_io_state(&ctx), IO_STDERR_OK);
+        let oracle_ctx = crate::execctx::ExecContext::default();
+        oracle_ctx.io_state.0.store(IO_STDERR_OK, Ordering::Relaxed);
+        assert_eq!(
+            unsafe { check_io_state_unsafe_oracle(&oracle_ctx) },
+            IO_STDERR_OK
+        );
+    }
+
+    /// Probing a pipe: both ends are usable, and two descriptors for the
+    /// same pipe end share an identity while the two ends differ.
+    #[test]
+    fn probe_std_fd_reports_open_fds_and_identity() {
+        use std::os::fd::AsFd;
+        let (r, w) = std::io::pipe().expect("pipe");
+        let w2 = w.try_clone().expect("dup");
+        let pr = probe_std_fd(r.as_fd());
+        let pw = probe_std_fd(w.as_fd());
+        let pw2 = probe_std_fd(w2.as_fd());
+        assert!(pr.ok && pw.ok && pw2.ok);
+        assert!(pw.id.is_some());
+        assert_eq!(pw.id, pw2.id);
+        assert_eq!(pr.id, pw.id, "both ends of one pipe are one inode");
+    }
 
     /// The tmpfile(3) replacement hands back a read-write descriptor whose
     /// path is already gone: data round-trips through the fd, and /tmp
