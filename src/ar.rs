@@ -27,24 +27,10 @@ pub const us_success: update_status_0 = 0;
 pub type dep = Dep;
 use crate::floc::Floc;
 
-pub type ar_member_func_t = Option<
-    unsafe fn(
-        i32,
-        *const ::core::ffi::c_char,
-        i32,
-        ::core::ffi::c_long,
-        ::core::ffi::c_long,
-        ::core::ffi::c_long,
-        intmax_t,
-        i32,
-        i32,
-        ::core::ffi::c_uint,
-        *const ::core::ffi::c_void,
-    ) -> intmax_t,
->;
+pub use crate::arscan::ar_member_func_t;
 pub use crate::file::nameseq;
 use crate::{
-    arscan::{ar_member_touch, ar_name_equal, ar_scan},
+    arscan::{ArMember, ar_member_touch, ar_name_equal, ar_scan},
     dir::file_exists_p,
     file::{enter_file, lookup_file},
     misc::{alpha_cmp, concat, cstr_bytes_or_empty},
@@ -140,27 +126,13 @@ pub fn ar_name_err(
     }
 }
 
-// The argument list is the fixed ar_scan callback protocol.
-#[allow(clippy::too_many_arguments)]
-unsafe fn ar_member_date_1(
-    mut _desc: i32,
-    mem: *const ::core::ffi::c_char,
-    truncated: i32,
-    mut _hdrpos: ::core::ffi::c_long,
-    mut _datapos: ::core::ffi::c_long,
-    mut _size: ::core::ffi::c_long,
-    date: intmax_t,
-    mut _uid: i32,
-    mut _gid: i32,
-    mut _mode: ::core::ffi::c_uint,
-    name: *const ::core::ffi::c_void,
-) -> intmax_t {
+unsafe fn ar_member_date_1(member: &ArMember<'_>, name: *const ::core::ffi::c_void) -> intmax_t {
     if ar_name_equal(
         ::core::ffi::CStr::from_ptr(name as *const ::core::ffi::c_char),
-        ::core::ffi::CStr::from_ptr(mem),
-        truncated != 0,
+        member.name,
+        member.truncated,
     ) {
-        date
+        member.date
     } else {
         0 as intmax_t
     }
@@ -345,25 +317,19 @@ pub unsafe fn ar_touch(
     }
     Ok(val)
 }
-// The argument list is the fixed ar_scan callback protocol.
-#[allow(clippy::too_many_arguments)]
 unsafe fn ar_glob_match<T: SeqNode>(
-    mut _desc: i32,
-    mem: *const ::core::ffi::c_char,
-    mut _truncated: i32,
-    mut _hdrpos: ::core::ffi::c_long,
-    mut _datapos: ::core::ffi::c_long,
-    mut _size: ::core::ffi::c_long,
-    mut _date: intmax_t,
-    mut _uid: i32,
-    mut _gid: i32,
-    mut _mode: ::core::ffi::c_uint,
+    member: &ArMember<'_>,
     arg: *const ::core::ffi::c_void,
 ) -> intmax_t {
     let state: *mut ArGlobState<T> = arg as *mut ArGlobState<T>;
     // SAFETY: set by `ar_glob` from its borrowed context; live for the scan.
     let ctx = &*(*state).ctx;
-    if fnmatch((*state).pattern, mem, FNM_PATHNAME | FNM_PERIOD) == 0 {
+    if fnmatch(
+        (*state).pattern,
+        member.name.as_ptr(),
+        FNM_PATHNAME | FNM_PERIOD,
+    ) == 0
+    {
         let new: *mut T = T::alloc();
         T::set_name(
             new,
@@ -372,7 +338,7 @@ unsafe fn ar_glob_match<T: SeqNode>(
                 concat(&[
                     cstr_bytes_or_empty((*state).arname),
                     b"(",
-                    cstr_bytes_or_empty(mem),
+                    member.name.to_bytes(),
                     b")",
                 ]).as_ptr() as *const ::core::ffi::c_char,
             ),

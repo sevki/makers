@@ -35,21 +35,35 @@ unsafe fn lseek(_fd: i32, _offset: __off_t, _whence: i32) -> __off_t {
 pub use crate::sys_stat::stat;
 pub use crate::sys_stat::timespec;
 
-pub type ar_member_func_t = Option<
-    unsafe fn(
-        i32,
-        *const ::core::ffi::c_char,
-        i32,
-        ::core::ffi::c_long,
-        ::core::ffi::c_long,
-        ::core::ffi::c_long,
-        intmax_t,
-        i32,
-        i32,
-        ::core::ffi::c_uint,
-        *const ::core::ffi::c_void,
-    ) -> intmax_t,
->;
+/// One archive member, as decoded by [`ar_scan`] and handed to its callback.
+///
+/// Bundles what the C `ar_member_func_t` protocol passed as ten positional
+/// arguments (everything but the callback's opaque `arg`).
+pub struct ArMember<'a> {
+    /// The open archive's file descriptor.
+    pub desc: i32,
+    /// The member's name (resolved through the long-name table if needed).
+    pub name: &'a ::core::ffi::CStr,
+    /// Whether the archive format may have truncated `name`.
+    pub truncated: bool,
+    /// File offset of the member's header.
+    pub hdrpos: ::core::ffi::c_long,
+    /// File offset of the member's data.
+    pub datapos: ::core::ffi::c_long,
+    /// Size of the member's data.
+    pub size: ::core::ffi::c_long,
+    /// Modification date from the header.
+    pub date: intmax_t,
+    /// Owner uid from the header.
+    pub uid: i32,
+    /// Owner gid from the header.
+    pub gid: i32,
+    /// File mode from the header.
+    pub mode: ::core::ffi::c_uint,
+}
+
+pub type ar_member_func_t =
+    Option<unsafe fn(&ArMember<'_>, *const ::core::ffi::c_void) -> intmax_t>;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct ArHdr {
@@ -273,7 +287,8 @@ pub unsafe fn ar_scan(
             // by the caller / by the long-name buffer above; both outlive the
             // five `parse_int` calls below.
             let archive_str = ::core::ffi::CStr::from_ptr(archive).to_string_lossy();
-            let name_str = ::core::ffi::CStr::from_ptr(name).to_string_lossy();
+            let name_cstr = ::core::ffi::CStr::from_ptr(name);
+            let name_str = name_cstr.to_string_lossy();
             // SAFETY: `member_header` is initialized above; reading the fixed
             // ASCII byte fields as `&[u8]` is valid (c_char and u8 share size
             // and alignment).
@@ -315,20 +330,19 @@ pub unsafe fn ar_scan(
             let eltdate = parse_field(date_field, 10, intmax_t::MAX as u64, "date") as intmax_t;
             let eltuid = parse_field(uid_field, 10, i32::MAX as u64, "uid") as i32;
             let eltgid = parse_field(gid_field, 10, i32::MAX as u64, "gid") as i32;
-            fnval = Some(function.expect("non-null function pointer"))
-                .expect("non-null function pointer")(
-                    desc,
-                    name,
-                    (long_name == 0) as i32,
-                    member_offset,
-                    (member_offset as usize).wrapping_add(AR_HDR_SIZE) as ::core::ffi::c_long,
-                    eltsize,
-                    eltdate,
-                    eltuid,
-                    eltgid,
-                    eltmode,
-                    arg,
-                );
+            let member = ArMember {
+                desc,
+                name: name_cstr,
+                truncated: long_name == 0,
+                hdrpos: member_offset,
+                datapos: (member_offset as usize).wrapping_add(AR_HDR_SIZE) as ::core::ffi::c_long,
+                size: eltsize,
+                date: eltdate,
+                uid: eltuid,
+                gid: eltgid,
+                mode: eltmode,
+            };
+            fnval = function.expect("non-null function pointer")(&member, arg);
             if fnval != 0 {
                 close(desc);
                 return fnval;
@@ -418,29 +432,15 @@ fn strncmp_eq(a: &[u8], b: &[u8], n: usize) -> bool {
     }
     true
 }
-// The argument list is the fixed ar_scan callback protocol.
-#[allow(clippy::too_many_arguments)]
-unsafe fn ar_member_pos(
-    mut _desc: i32,
-    mem: *const ::core::ffi::c_char,
-    truncated: i32,
-    hdrpos: ::core::ffi::c_long,
-    mut _datapos: ::core::ffi::c_long,
-    mut _size: ::core::ffi::c_long,
-    mut _date: intmax_t,
-    mut _uid: i32,
-    mut _gid: i32,
-    mut _mode: ::core::ffi::c_uint,
-    name: *const ::core::ffi::c_void,
-) -> intmax_t {
+unsafe fn ar_member_pos(member: &ArMember<'_>, name: *const ::core::ffi::c_void) -> intmax_t {
     if !ar_name_equal(
         ::core::ffi::CStr::from_ptr(name as *const ::core::ffi::c_char),
-        ::core::ffi::CStr::from_ptr(mem),
-        truncated != 0,
+        member.name,
+        member.truncated,
     ) {
         return 0 as intmax_t;
     }
-    hdrpos as intmax_t
+    member.hdrpos as intmax_t
 }
 /// # Safety
 ///
@@ -590,6 +590,49 @@ mod ar_name_equal_tests {
         // Shorter-but-equal names match under truncation too.
         assert!(ar_name_equal_bytes(b"short.o", b"short.o", true));
         assert!(!ar_name_equal_bytes(b"short.o", b"shorter.o", true));
+    }
+}
+
+#[cfg(test)]
+mod ar_member_pos_tests {
+    use super::{ArMember, ar_member_pos};
+
+    fn member(name: &::core::ffi::CStr, truncated: bool) -> ArMember<'_> {
+        ArMember {
+            desc: -1,
+            name,
+            truncated,
+            hdrpos: 68,
+            datapos: 128,
+            size: 4,
+            date: 0,
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+        }
+    }
+
+    fn pos(m: &ArMember<'_>, wanted: &::core::ffi::CStr) -> i64 {
+        // SAFETY: `wanted` is a valid NUL-terminated C string for the call.
+        unsafe { ar_member_pos(m, wanted.as_ptr().cast()) }
+    }
+
+    #[test]
+    fn returns_header_offset_on_match() {
+        assert_eq!(pos(&member(c"foo.o", false), c"dir/foo.o"), 68);
+    }
+
+    #[test]
+    fn returns_zero_on_mismatch() {
+        assert_eq!(pos(&member(c"bar.o", false), c"foo.o"), 0);
+    }
+
+    #[test]
+    fn truncated_flag_is_honoured() {
+        let m = member(c"abcdefghijklmno2", true);
+        assert_eq!(pos(&m, c"abcdefghijklmno1"), 68);
+        let m = member(c"abcdefghijklmno2", false);
+        assert_eq!(pos(&m, c"abcdefghijklmno1"), 0);
     }
 }
 
