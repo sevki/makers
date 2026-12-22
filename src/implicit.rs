@@ -603,17 +603,14 @@ pub fn pattern_search(
                         ctx,
                         file,
                         dep,
-                        &name,
-                        stem_off,
-                        stemlen,
-                        check_lastslash,
-                        pathlen,
                         &stem_str,
-                        &pathdir,
+                        check_lastslash.then_some(pathdir.as_slice()),
                         &mut order_only,
-                        &mut deps_found,
                         &mut file_vars_initialized,
                     )?;
+                    for _ in &expanded {
+                        deps_found = deps_found.wrapping_add(1);
+                    }
                 }
                 if deps_found > max_deps {
                     let new_max = ctx.max_pattern_deps.get().max(deps_found);
@@ -1050,20 +1047,18 @@ fn finish_no_rule(
 /// legacy `*mut File`-based (owned by commands.rs/variable.rs). The calls below
 /// are shaped per the pinned FileId-based signatures and will not type-check
 /// until those callees are converted.
-#[allow(clippy::too_many_arguments)]
+///
+/// `dir_prefix` is the NUL-terminated directory part of the target name when
+/// the rule matched with the directory stripped (C `check_lastslash`): `%`
+/// then becomes `$(*F)` and the prefix is re-applied to each parsed name.
+/// Every returned node counts towards the caller's `deps_found`.
 fn second_expansion_deps(
     ctx: &crate::execctx::ExecContext,
     file: FileId,
     dep: &DepNode,
-    _name: &[u8],
-    stem_off: usize,
-    stemlen: usize,
-    check_lastslash: bool,
-    pathlen: usize,
     stem_str: &[u8],
-    pathdir: &[u8],
+    dir_prefix: Option<&[u8]>,
     order_only: &mut bool,
-    deps_found: &mut u32,
     file_vars_initialized: &mut bool,
 ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
     let mut out: Vec<DepNode> = Vec::new();
@@ -1095,7 +1090,7 @@ fn second_expansion_deps(
                 let mut start = 0usize;
                 loop {
                     depname.extend_from_slice(&word[start..percent]);
-                    if check_lastslash {
+                    if dir_prefix.is_some() {
                         add_dir = true;
                         depname.extend_from_slice(b"$(*F)");
                     } else {
@@ -1147,10 +1142,9 @@ fn second_expansion_deps(
         if parsed_buf.last() != Some(&0) {
             parsed_buf.push(0);
         }
-        let prefix: *const ::core::ffi::c_char = if add_dir {
-            pathdir.as_ptr().cast()
-        } else {
-            ::core::ptr::null()
+        let prefix: *const ::core::ffi::c_char = match dir_prefix {
+            Some(dir) if add_dir => dir.as_ptr().cast(),
+            _ => ::core::ptr::null(),
         };
         let stopmap = if *order_only { MAP_NUL } else { MAP_PIPE };
         let mut p: *mut ::core::ffi::c_char = parsed_buf.as_mut_ptr().cast();
@@ -1161,14 +1155,12 @@ fn second_expansion_deps(
         for pn in parsed {
             let mut d = dep_with_name(pn.name);
             d.wait_here = pn.wait;
-            *deps_found = deps_found.wrapping_add(1);
             if *order_only {
                 d.ignore_mtime = true;
             }
             d.is_explicit = is_explicit;
             out.push(d);
         }
-        let _ = (stem_off, stemlen, pathlen);
     }
     Ok(out)
 }
