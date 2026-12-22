@@ -451,14 +451,36 @@ pub unsafe fn patsubst_expand_pat(
     );
     append_bytes(ctx, o, &out)
 }
+/// Look up the builtin function whose name starts `s`.
+///
+/// The name is the leading run of `MAP_USERFUNC` bytes; it must be non-empty
+/// and be followed by a NUL, blank or newline, otherwise `s` does not name a
+/// builtin and null is returned. Returns null as well when no builtin has
+/// that name.
+///
+/// # Safety
+///
+/// `s` must point to a valid NUL-terminated string, and `ctx.function_table`
+/// must have been initialised by [`hash_init_function_table`].
 unsafe fn lookup_function(
     ctx: &crate::execctx::ExecContext,
     s: *const ::core::ffi::c_char,
 ) -> *const FunctionTableEntry {
-    let mut function_table_entry_key: FunctionTableEntry = FunctionTableEntry {
+    let bytes = ::core::ffi::CStr::from_ptr(s).to_bytes_with_nul();
+    // The trailing NUL is never `MAP_USERFUNC`, so the run always ends in
+    // bounds and `bytes[len]` is the delimiter.
+    let len = bytes
+        .iter()
+        .position(|&c| !stop_set(c, crate::entry::MAP_USERFUNC))
+        .unwrap_or(bytes.len() - 1);
+    if len == 0 || !stop_set(bytes[len], MAP_NUL | MAP_BLANK | MAP_NEWLINE) {
+        return ::core::ptr::null();
+    }
+    let key = FunctionTableEntry {
         fptr: C2RustUnnamed { func_ptr: None },
-        name: ::core::ptr::null::<::core::ffi::c_char>(),
-        len: 0,
+        name: s,
+        // C stores `(unsigned char) (e - s)`: keep the mod-256 wrap.
+        len: u8::try_from(len % 256).unwrap_or_default(),
         minimum_args: 0,
         maximum_args: 0,
         expand_args: 0,
@@ -466,28 +488,99 @@ unsafe fn lookup_function(
         adds_command: 0,
         safe_fn: 0,
     };
-    let mut e: *const ::core::ffi::c_char = s;
-    while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-        .offset(*e as ::core::ffi::c_uchar as isize) as i32
-        & 0x2000_i32
-        != 0
-    {
-        e = e.offset(1_i32 as isize);
-    }
-    if e == s
-        || !(*(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
+    hash_find_item(ctx.function_table.0.as_ptr(), (&raw const key).cast())
+        .cast_const()
+        .cast()
+}
+#[cfg(test)]
+mod lookup_function_tests {
+    use super::*;
+
+    /// The pre-cleanup c2rust body, kept verbatim as a differential oracle.
+    unsafe fn lookup_function_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        s: *const ::core::ffi::c_char,
+    ) -> *const FunctionTableEntry {
+        let mut function_table_entry_key: FunctionTableEntry = FunctionTableEntry {
+            fptr: C2RustUnnamed { func_ptr: None },
+            name: ::core::ptr::null::<::core::ffi::c_char>(),
+            len: 0,
+            minimum_args: 0,
+            maximum_args: 0,
+            expand_args: 0,
+            alloc_fn: 0,
+            adds_command: 0,
+            safe_fn: 0,
+        };
+        let mut e: *const ::core::ffi::c_char = s;
+        while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
             .offset(*e as ::core::ffi::c_uchar as isize) as i32
-            & (0x1_i32 | (0x2_i32 | 0x4_i32))
-            != 0)
-    {
-        return ::core::ptr::null::<FunctionTableEntry>();
+            & 0x2000_i32
+            != 0
+        {
+            e = e.offset(1_i32 as isize);
+        }
+        if e == s
+            || !(*(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
+                .offset(*e as ::core::ffi::c_uchar as isize) as i32
+                & (0x1_i32 | (0x2_i32 | 0x4_i32))
+                != 0)
+        {
+            return ::core::ptr::null::<FunctionTableEntry>();
+        }
+        function_table_entry_key.name = s;
+        function_table_entry_key.len =
+            e.offset_from(s) as ::core::ffi::c_long as ::core::ffi::c_uchar;
+        hash_find_item(
+            ctx.function_table.0.as_ptr(),
+            &raw mut function_table_entry_key as *const ::core::ffi::c_void,
+        ) as *const FunctionTableEntry
     }
-    function_table_entry_key.name = s;
-    function_table_entry_key.len = e.offset_from(s) as ::core::ffi::c_long as ::core::ffi::c_uchar;
-    hash_find_item(
-        ctx.function_table.0.as_ptr(),
-        &raw mut function_table_entry_key as *const ::core::ffi::c_void,
-    ) as *const FunctionTableEntry
+
+    #[test]
+    fn lookup_function_matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        unsafe { hash_init_function_table(&ctx) };
+        let long_and = {
+            // 256 + 3 bytes: the C `(unsigned char)` length wraps to 3, so this
+            // resolves to `and` in both versions.
+            let mut v = b"and".to_vec();
+            v.extend(std::iter::repeat_n(b'x', 256));
+            v.extend_from_slice(b" a\0");
+            v
+        };
+        let inputs: Vec<&[u8]> = vec![
+            b"and a,b\0",
+            b"subst a,b,c\0",
+            b"word\0",
+            b"words\tx\0",
+            b"foreach\nx\0",
+            b"eval\0",
+            b"call f\0",
+            b"nosuchfn x\0",
+            b"subst,a\0",
+            b"subst)\0",
+            b" subst x\0",
+            b"\0",
+            b"$(x)\0",
+            b"or x\0",
+            b"orx\0",
+            &long_and,
+        ];
+        let mut found = 0;
+        for input in inputs {
+            let p = input.as_ptr().cast::<::core::ffi::c_char>();
+            let (new, old) = unsafe {
+                (
+                    lookup_function(&ctx, p),
+                    lookup_function_unsafe_oracle(&ctx, p),
+                )
+            };
+            assert_eq!(new, old, "input {:?}", String::from_utf8_lossy(input));
+            found += usize::from(!new.is_null());
+        }
+        assert_eq!(found, 9);
+    }
 }
 /// Does `s` match a `%`-pattern whose literal text before the `%` is
 /// `prefix` and whose literal text after it is `suffix`? The `%` stands for
