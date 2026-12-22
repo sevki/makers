@@ -2254,55 +2254,39 @@ pub unsafe fn target_environment(
         None => Ok(result_0),
     }
 }
+/// Apply the side effect of assigning one of the special variables
+/// (`MAKEFLAGS`, `.RECIPEPREFIX`, `.WARNINGS`); any other name is a no-op.
+///
+/// # Safety
+///
+/// `var.name` and `var.value` must point to valid NUL-terminated strings, as
+/// they do for every variable stored in a variable set.
 unsafe fn set_special_var(
     ctx: &crate::execctx::ExecContext,
-    var: *mut variable,
+    var: &variable,
     origin: variable_origin,
-) -> Result<*mut variable, crate::build_result::BuildError> {
-    let Some(varr) = var.as_ref() else {
-        return Ok(var);
-    };
-    let vname: *const ::core::ffi::c_char = varr.name;
-    let vn0: i32 = vname.as_ref().map_or(-1, |c| *c as i32);
-    if vn0 == *(b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char) as i32
-        && (vn0 == 0
-            || strcmp(
-                vname.offset(1_i32 as isize),
-                (b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char).offset(1_i32 as isize),
-            ) == 0)
-    {
-        crate::entry::reset_makeflags(ctx, &ctx.options, origin)?;
-    } else if vn0 == *(b".RECIPEPREFIX\0" as *const u8 as *const ::core::ffi::c_char) as i32
-        && (vn0 == 0
-            || strcmp(
-                vname.offset(1_i32 as isize),
-                (b".RECIPEPREFIX\0" as *const u8 as *const ::core::ffi::c_char)
-                    .offset(1_i32 as isize),
-            ) == 0)
-    {
-        let new_prefix = (if *varr.value.offset(0_i32 as isize) as i32 == 0 {
-            RECIPEPREFIX_DEFAULT
-        } else {
-            *varr.value.offset(0_i32 as isize) as i32
-        }) as ::core::ffi::c_char;
-        crate::entry::with_options(ctx, |o| o.cmd_prefix.set(new_prefix));
-    } else if vn0 == *(b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char) as i32
-        && (vn0 == 0
-            || strcmp(
-                vname.offset(1_i32 as isize),
-                (b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char).offset(1_i32 as isize),
-            ) == 0)
-    {
-        let actions: *mut ::core::ffi::c_char = allocated_expand_variable(
-            ctx,
-            b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char,
-            (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t).wrapping_sub(1),
-        )?;
-        let arg = ::core::ffi::CStr::from_ptr(actions).to_str().unwrap_or("");
-        warning::decode_actions(ctx, arg, Some(&varr.fileinfo));
-        free(actions as *mut ::core::ffi::c_void);
+) -> Result<(), crate::build_result::BuildError> {
+    const WARNINGS: &::core::ffi::CStr = c".WARNINGS";
+    match ::core::ffi::CStr::from_ptr(var.name).to_bytes() {
+        b"MAKEFLAGS" => crate::entry::reset_makeflags(ctx, &ctx.options, origin)?,
+        b".RECIPEPREFIX" => {
+            // An empty value restores the default prefix (a tab).
+            let new_prefix = match *var.value {
+                0 => ::core::ffi::c_char::from_ne_bytes([crate::rule::RECIPEPREFIX_DEFAULT]),
+                first => first,
+            };
+            crate::entry::with_options(ctx, |o| o.cmd_prefix.set(new_prefix));
+        }
+        b".WARNINGS" => {
+            let actions =
+                allocated_expand_variable(ctx, WARNINGS.as_ptr(), WARNINGS.count_bytes())?;
+            let arg = ::core::ffi::CStr::from_ptr(actions).to_str().unwrap_or("");
+            warning::decode_actions(ctx, arg, Some(&var.fileinfo));
+            free(actions.cast());
+        }
+        _ => {}
     }
-    Ok(var)
+    Ok(())
 }
 /// # Safety
 ///
@@ -2556,10 +2540,10 @@ pub unsafe fn do_variable_definition(
         vr.set_conditional(u32::from(conditional));
     }
     free(alloc_value as *mut ::core::ffi::c_void);
-    Ok(match v.as_mut() {
-        Some(vr) if vr.special() as i32 != 0 => set_special_var(ctx, vr as *mut variable, origin)?,
-        _ => v,
-    })
+    if let Some(vr) = v.as_ref().filter(|vr| vr.special() != 0) {
+        set_special_var(ctx, vr, origin)?;
+    }
+    Ok(v)
 }
 /// # Safety
 ///
@@ -4279,7 +4263,8 @@ mod special_var_rejection_tests {
             ctx.variable_globals.global_variable_set.as_ptr(),
             ::core::ptr::null::<crate::floc::Floc>(),
         )?;
-        set_special_var(ctx, v, super::o_file)
+        set_special_var(ctx, &*v, super::o_file)?;
+        Ok(v)
     }
 
     /// A switch that cannot be decoded is refused rather than exiting.
@@ -4305,6 +4290,154 @@ mod special_var_rejection_tests {
             let v = assign_makeflags(&ctx, "-k").expect("well-formed switch");
             assert!(!v.is_null());
         }
+    }
+}
+
+#[cfg(test)]
+mod set_special_var_oracle_tests {
+    //! Differential test for the slice/`match` rewrite of `set_special_var`
+    //! against the c2rust `strcmp`/`.offset()` original, kept verbatim below.
+
+    use {
+        super::{
+            RECIPEPREFIX_DEFAULT, allocated_expand_variable, free, o_file, set_special_var, size_t,
+            strcmp, variable, variable_origin, warning,
+        },
+        std::ffi::CString,
+    };
+
+    unsafe fn set_special_var_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        var: *mut variable,
+        origin: variable_origin,
+    ) -> Result<*mut variable, crate::build_result::BuildError> {
+        let Some(varr) = var.as_ref() else {
+            return Ok(var);
+        };
+        let vname: *const ::core::ffi::c_char = varr.name;
+        let vn0: i32 = vname.as_ref().map_or(-1, |c| *c as i32);
+        if vn0 == *(b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char) as i32
+            && (vn0 == 0
+                || strcmp(
+                    vname.offset(1_i32 as isize),
+                    (b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char)
+                        .offset(1_i32 as isize),
+                ) == 0)
+        {
+            crate::entry::reset_makeflags(ctx, &ctx.options, origin)?;
+        } else if vn0 == *(b".RECIPEPREFIX\0" as *const u8 as *const ::core::ffi::c_char) as i32
+            && (vn0 == 0
+                || strcmp(
+                    vname.offset(1_i32 as isize),
+                    (b".RECIPEPREFIX\0" as *const u8 as *const ::core::ffi::c_char)
+                        .offset(1_i32 as isize),
+                ) == 0)
+        {
+            let new_prefix = (if *varr.value.offset(0_i32 as isize) as i32 == 0 {
+                RECIPEPREFIX_DEFAULT
+            } else {
+                *varr.value.offset(0_i32 as isize) as i32
+            }) as ::core::ffi::c_char;
+            crate::entry::with_options(ctx, |o| o.cmd_prefix.set(new_prefix));
+        } else if vn0 == *(b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char) as i32
+            && (vn0 == 0
+                || strcmp(
+                    vname.offset(1_i32 as isize),
+                    (b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char)
+                        .offset(1_i32 as isize),
+                ) == 0)
+        {
+            let actions: *mut ::core::ffi::c_char = allocated_expand_variable(
+                ctx,
+                b".WARNINGS\0" as *const u8 as *const ::core::ffi::c_char,
+                (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t).wrapping_sub(1),
+            )?;
+            let arg = ::core::ffi::CStr::from_ptr(actions).to_str().unwrap_or("");
+            warning::decode_actions(ctx, arg, Some(&varr.fileinfo));
+            free(actions as *mut ::core::ffi::c_void);
+        }
+        Ok(var)
+    }
+
+    fn fresh_ctx() -> crate::execctx::ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// Observable state after an assignment: did it succeed, and the recipe
+    /// prefix it left behind.
+    type Outcome = (bool, ::core::ffi::c_char);
+
+    /// Define `name = value` globally in a fresh context and run either the
+    /// rewrite or the oracle on it.
+    fn run(name: &str, value: &str, oracle: bool) -> Outcome {
+        let ctx = fresh_ctx();
+        let cname = CString::new(name).unwrap();
+        let cvalue = CString::new(value).unwrap();
+        // SAFETY: `ctx` has its global set initialized; the strings outlive the
+        // call and `define_variable_in_set` returns a valid non-null variable.
+        unsafe {
+            let v = super::define_variable_in_set(
+                &ctx,
+                cname.as_ptr(),
+                name.len(),
+                cvalue.as_ptr(),
+                o_file,
+                0,
+                ctx.variable_globals.global_variable_set.as_ptr(),
+                ::core::ptr::null::<crate::floc::Floc>(),
+            ).expect("define");
+            let ok = if oracle {
+                set_special_var_unsafe_oracle(&ctx, v, o_file).is_ok_and(|r| r == v)
+            } else {
+                set_special_var(&ctx, &*v, o_file).is_ok()
+            };
+            (ok, crate::entry::opt_cmd_prefix(&ctx))
+        }
+    }
+
+    #[test]
+    fn rewrite_matches_oracle() {
+        let cases = [
+            ("MAKEFLAGS", "-k"),
+            ("MAKEFLAGS", "--output-sync=bogus"),
+            ("MAKEFLAGS", ""),
+            (".RECIPEPREFIX", ">"),
+            (".RECIPEPREFIX", ">>"),
+            (".RECIPEPREFIX", ""),
+            (".WARNINGS", "error"),
+            (".WARNINGS", ""),
+            ("MAKEFLAGSX", "--output-sync=bogus"),
+            (".RECIPEPREFI", ">"),
+            ("FOO", "bar"),
+            ("M", "x"),
+        ];
+        for (name, value) in cases {
+            assert_eq!(
+                run(name, value, false),
+                run(name, value, true),
+                "{name} = {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recipeprefix_sets_and_resets() {
+        assert_eq!(
+            run(".RECIPEPREFIX", ">", false),
+            (true, b'>' as ::core::ffi::c_char)
+        );
+        assert_eq!(
+            run(".RECIPEPREFIX", "", false),
+            (true, b'\t' as ::core::ffi::c_char)
+        );
     }
 }
 
