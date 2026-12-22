@@ -2311,21 +2311,25 @@ pub fn f_mtime(
     Ok(mtime)
 }
 
-/// # Safety
+/// Return the packed modification timestamp of the file `name`, or
+/// `NONEXISTENT_MTIME` when it does not exist (or cannot be `stat`ed, which is
+/// reported). With `-L`, symlinks along the chain contribute their own mtimes.
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// # Safety
+/// `name` must be a valid NUL-terminated C string; it is only read for the
+/// duration of the call (and handed to the C-style diagnostics).
 pub unsafe fn name_mtime(
     ctx: &crate::execctx::ExecContext,
     name: *const ::core::ffi::c_char,
 ) -> uintmax_t {
+    let nonexistent = uintmax_t::from(NONEXISTENT_MTIME.unsigned_abs());
     let path = crate::fs::path_from_c(name);
-    let mut mtime: uintmax_t = match crate::fs::metadata(path) {
+    let mtime = match crate::fs::metadata(path) {
         Ok(m) => match m.modified() {
             Some(t) => file_timestamp_cons(ctx, name, system_time_from_unix(t.secs, t.nanos)),
             // The file is there but carries no timestamp; treat it as
             // existing-but-unknown rather than missing.
-            None => UNKNOWN_MTIME as uintmax_t,
+            None => uintmax_t::from(UNKNOWN_MTIME.unsigned_abs()),
         },
         // Simply not there: the ordinary case for a target yet to be built,
         // and not something to report. `NotADirectory` covers a path whose
@@ -2336,21 +2340,21 @@ pub unsafe fn name_mtime(
                 ::std::io::ErrorKind::NotFound | ::std::io::ErrorKind::NotADirectory
             ) =>
         {
-            NONEXISTENT_MTIME as uintmax_t
+            nonexistent
         }
         Err(_) => {
-            perror_with_name(
-                ctx,
-                b"stat: \0" as *const u8 as *const ::core::ffi::c_char,
-                name,
-            );
-            return NONEXISTENT_MTIME as uintmax_t;
+            perror_with_name(ctx, c"stat: ".as_ptr(), name);
+            return nonexistent;
         }
     };
-    if crate::entry::opt_check_symlink(ctx) && strlen(name) <= GET_PATH_MAX as size_t {
-        mtime = follow_symlink_mtime(ctx, path, mtime);
+    // `path` borrows exactly the bytes of `name`, so its length is `strlen(name)`.
+    let within_path_max =
+        usize::try_from(GET_PATH_MAX).is_ok_and(|max| path.as_os_str().len() <= max);
+    if crate::entry::opt_check_symlink(ctx) && within_path_max {
+        follow_symlink_mtime(ctx, path, mtime)
+    } else {
+        mtime
     }
-    mtime
 }
 
 /// `-L`/`--check-symlink-times` support for [`name_mtime`]: walk the symlink
@@ -2669,6 +2673,34 @@ mod f_mtime_tests {
             mtime, NONEXISTENT_MTIME as uintmax_t,
             "a missing file with no search reports nonexistent"
         );
+    }
+
+    /// `name_mtime` directly: an existing file gets an ordinary timestamp, while
+    /// a missing name and a name "inside" a regular file (`ENOTDIR`) are both
+    /// silently nonexistent.
+    #[test]
+    fn name_mtime_existing_missing_and_notdir() {
+        let (path, name) = make_temp_file();
+        let ctx = crate::execctx::ExecContext::default();
+        let existing = std::ffi::CString::new(name.clone()).unwrap();
+        // SAFETY: `existing` is a live NUL-terminated string.
+        let mtime = unsafe { name_mtime(&ctx, existing.as_ptr()) };
+        assert!(mtime > ORDINARY_MTIME_MIN as uintmax_t);
+
+        let mut missing = name.clone();
+        missing.extend_from_slice(b".does-not-exist");
+        let missing = std::ffi::CString::new(missing).unwrap();
+        // SAFETY: `missing` is a live NUL-terminated string.
+        let mtime = unsafe { name_mtime(&ctx, missing.as_ptr()) };
+        assert_eq!(mtime, NONEXISTENT_MTIME as uintmax_t);
+
+        let mut notdir = name;
+        notdir.extend_from_slice(b"/child");
+        let notdir = std::ffi::CString::new(notdir).unwrap();
+        // SAFETY: `notdir` is a live NUL-terminated string.
+        let mtime = unsafe { name_mtime(&ctx, notdir.as_ptr()) };
+        assert_eq!(mtime, NONEXISTENT_MTIME as uintmax_t);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Same plain-file path but with `updated` unset, so `f_mtime` runs the
