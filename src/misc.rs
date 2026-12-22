@@ -612,7 +612,7 @@ enum TmpdirCandidate {
 
 /// The bare `strerror` text for an I/O error, without std's
 /// ` (os error N)` suffix, so messages match the C `strerror(errno)` output.
-fn strerror_text(e: &::std::io::Error) -> String {
+pub(crate) fn strerror_text(e: &::std::io::Error) -> String {
     let text = e.to_string();
     e.raw_os_error()
         .and_then(|code| text.strip_suffix(&format!(" (os error {code})")))

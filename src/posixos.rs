@@ -15,8 +15,8 @@ use std::sync::atomic::Ordering;
 
 use libc::{
     __errno_location, EAGAIN, EBADF, EINTR, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, FD_SET,
-    O_APPEND, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, SEEK_SET, close, fcntl, free, open,
-    perror, read, sigset_t, sprintf, sscanf, strcmp, strerror, strncmp, timespec, write,
+    O_APPEND, O_EXCL, O_NONBLOCK, O_RDWR, O_WRONLY, SEEK_SET, close, fcntl, free, open, perror,
+    read, sigset_t, sprintf, strcmp, strerror, timespec, write,
 };
 // `flock`/`mkfifo`/`pipe`/`pselect`/`sigemptyset` and the `F_SETLKW`/
 // `F_UNLCK`/`F_WRLCK`/`O_TMPFILE` constants are part of the jobserver/
@@ -351,101 +351,131 @@ pub unsafe fn jobserver_setup(
     Ok(1)
 }
 
+/// Skip the leading whitespace `scanf`'s `%d` skips (C `isspace`).
+fn skip_c_space(s: &[u8]) -> &[u8] {
+    let start = s
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
+        .unwrap_or(s.len());
+    &s[start..]
+}
+
+/// One `scanf("%d")` conversion: optional whitespace, optional sign, at least
+/// one decimal digit. Returns the value and the unconsumed rest. Like glibc,
+/// an out-of-range value clamps to the `long` range (`strtol`) and is then
+/// truncated to `int`.
+fn scan_c_int(s: &[u8]) -> Option<(i32, &[u8])> {
+    let s = skip_c_space(s);
+    let sign_len = usize::from(matches!(s.first(), Some(b'+' | b'-')));
+    let digits_len = s[sign_len..]
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(s.len() - sign_len);
+    if digits_len == 0 {
+        return None;
+    }
+    let (number, rest) = s.split_at(sign_len + digits_len);
+    let negative = number.first() == Some(&b'-');
+    // Only a sign and ASCII digits, so the sole parse failure is overflow.
+    let wide = std::str::from_utf8(number)
+        .ok()
+        .and_then(|n| n.parse::<i64>().ok())
+        .unwrap_or(if negative { i64::MIN } else { i64::MAX });
+    let low = wide.to_le_bytes();
+    let value = i32::from_le_bytes([low[0], low[1], low[2], low[3]]);
+    Some((value, rest))
+}
+
+/// Parse the `<rfd>,<wfd>` form exactly as `sscanf(auth, "%d,%d")` matches
+/// it: the comma must follow the first number directly, and anything after
+/// the second number is ignored.
+fn parse_pipe_auth(auth: &[u8]) -> Option<(i32, i32)> {
+    let (rfd, rest) = scan_c_int(auth)?;
+    let rest = rest.strip_prefix(b",")?;
+    let (wfd, _) = scan_c_int(rest)?;
+    Some((rfd, wfd))
+}
+
+/// Open the inherited jobserver fifo at `path` for reading or writing,
+/// returning the raw descriptor the jobserver keeps for its lifetime.
+fn open_fifo_end(path: &CStr, write: bool) -> ::std::io::Result<i32> {
+    use crate::fs::OsStrExt;
+    use std::os::fd::IntoRawFd;
+
+    let file = ::std::fs::OpenOptions::new()
+        .read(!write)
+        .write(write)
+        .open(::std::ffi::OsStr::from_bytes(path.to_bytes()))?;
+    Ok(file.into_raw_fd())
+}
+
 /// Adopt the jobserver described by an inherited `--jobserver-auth` value
-/// (`fifo:<path>` or `<rfd>,<wfd>`). Returns 1 on success, 0 if the
-/// jobserver is unusable.
+/// (`fifo:<path>` or `<rfd>,<wfd>`). Returns `true` on success, `false` if
+/// the jobserver is unusable.
 ///
 /// # Safety
-/// `auth` must be a valid NUL-terminated string; must run single-threaded
-/// during startup.
+/// The descriptors named by a `<rfd>,<wfd>` value are adopted (made
+/// non-blocking and close-on-exec) as the jobserver's own; must run
+/// single-threaded during startup.
 pub unsafe fn jobserver_parse_auth(
     ctx: &crate::execctx::ExecContext,
-    auth: *const c_char,
-) -> Result<c_uint, crate::build_result::BuildError> {
-    let mut rfd: i32 = 0;
-    let mut wfd: i32 = 0;
+    auth: &CStr,
+) -> Result<bool, crate::build_result::BuildError> {
+    let auth_bytes = auth.to_bytes();
+    let fifo_path = auth
+        .to_bytes_with_nul()
+        .strip_prefix(FIFO_PREFIX.to_bytes())
+        .and_then(|rest| CStr::from_bytes_with_nul(rest).ok());
 
-    if strncmp(auth, FIFO_PREFIX.as_ptr(), FIFO_PREFIX.to_bytes().len()) == 0 {
-        let fifo_path = CStr::from_ptr(auth.add(FIFO_PREFIX.to_bytes().len())).to_owned();
-        // The raw pointer the libc calls below take; `fifo_path` owns it.
-        let fifo_name = fifo_path.as_ptr();
-        ctx.fifo_name.set(Some(fifo_path.clone()));
+    if let Some(fifo_path) = fifo_path {
+        let path = fifo_path.to_bytes();
+        ctx.fifo_name.set(Some(fifo_path.to_owned()));
+        // Read end first, then write end; a failed open records -1 in its
+        // slot, as the C original's `fds[i] = open(..)` did.
         let mut fds = ctx.job_fds.0.get();
-        loop {
-            fds[0] = open(fifo_name, O_RDONLY);
-            if !(fds[0] == -1 && *__errno_location() == EINTR) {
-                break;
+        for (end, write) in [(0, false), (1, true)] {
+            let opened = open_fifo_end(fifo_path, write);
+            fds[end] = *opened.as_ref().unwrap_or(&-1);
+            ctx.job_fds.0.set(fds);
+            if let Err(e) = opened {
+                crate::error!(
+                    ctx,
+                    None,
+                    "cannot open jobserver {}: {}",
+                    String::from_utf8_lossy(path),
+                    crate::misc::strerror_text(&e)
+                );
+                return Ok(false);
             }
-        }
-        ctx.job_fds.0.set(fds);
-        if fds[0] < 0 {
-            error(
-                ctx,
-                null::<Floc>(),
-                0,
-                c"cannot open jobserver %s: %s".as_ptr(),
-                &[
-                    FmtArg::Str(fifo_name),
-                    FmtArg::Str(strerror(*__errno_location())),
-                ],
-            );
-            return Ok(0);
-        }
-        loop {
-            fds[1] = open(fifo_name, O_WRONLY);
-            if !(fds[1] == -1 && *__errno_location() == EINTR) {
-                break;
-            }
-        }
-        ctx.job_fds.0.set(fds);
-        if fds[1] < 0 {
-            error(
-                ctx,
-                null::<Floc>(),
-                0,
-                c"cannot open jobserver %s: %s".as_ptr(),
-                &[
-                    FmtArg::Str(fifo_name),
-                    FmtArg::Str(strerror(*__errno_location())),
-                ],
-            );
-            return Ok(0);
         }
         js_type_set(ctx, JsType::Fifo);
-    } else if sscanf(auth, c"%d,%d".as_ptr(), &mut rfd, &mut wfd) == 2 {
+    } else if let Some((rfd, wfd)) = parse_pipe_auth(auth_bytes) {
         // A simple pipe; reject the "invalid" marker and dead descriptors.
         if rfd == -2 || wfd == -2 {
-            return Ok(0);
+            return Ok(false);
         }
         if fcntl(rfd, F_GETFD) == -1 || fcntl(wfd, F_GETFD) == -1 {
-            return Ok(0);
+            return Ok(false);
         }
         ctx.job_fds.0.set([rfd, wfd]);
         js_type_set(ctx, JsType::Pipe);
     } else {
-        error(
+        crate::error!(
             ctx,
-            null::<Floc>(),
-            0,
-            c"invalid --jobserver-auth string '%s'".as_ptr(),
-            &[FmtArg::Str(auth)],
+            None,
+            "invalid --jobserver-auth string '{}'",
+            String::from_utf8_lossy(auth_bytes)
         );
-        return Ok(0);
+        return Ok(false);
     }
 
-    if make_job_rfd() < 0 {
-        if *__errno_location() != EBADF {
-            return Err(pfatal_with_name_err(ctx, c"jobserver readfd".as_ptr()));
-        }
-        jobserver_clear();
-        return Ok(0);
-    }
-
+    // The C original re-checks `make_job_rfd()` here; on POSIX with pselect
+    // it always succeeds (see `make_job_rfd`), so there is no failure path.
     let fds = ctx.job_fds.0.get();
     set_blocking(ctx, fds[0], false)?;
     fd_noinherit(fds[0]);
     fd_noinherit(fds[1]);
-    Ok(1)
+    Ok(true)
 }
 
 /// Return an `xmalloc`'d `--jobserver-auth` value describing this
@@ -1125,6 +1155,7 @@ fn anon_unlinked_tmp() -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libc::{O_RDONLY, sscanf, strncmp};
 
     /// The c2rust `check_io_state`, kept verbatim as a differential oracle
     /// for the safe rewrite.
@@ -1667,49 +1698,46 @@ mod tests {
     }
 
     /// A value that's neither `fifo:<path>` nor `<rfd>,<wfd>` is a malformed
-    /// `--jobserver-auth` string, not a fatal condition: `Ok(0)`.
+    /// `--jobserver-auth` string, not a fatal condition: `Ok(false)`.
     #[test]
     fn jobserver_parse_auth_rejects_malformed_string() {
         let ctx = crate::execctx::ExecContext::default();
-        let result = unsafe { jobserver_parse_auth(&ctx, c"not-an-auth-string".as_ptr()) };
-        assert_eq!(result, Ok(0));
+        let result = unsafe { jobserver_parse_auth(&ctx, c"not-an-auth-string") };
+        assert_eq!(result, Ok(false));
     }
 
     /// `-2,-2` is the sentinel a parent make uses to say "no usable
-    /// jobserver was inherited" — rejected without touching fds, `Ok(0)`.
+    /// jobserver was inherited" — rejected without touching fds, `Ok(false)`.
     #[test]
     fn jobserver_parse_auth_rejects_invalid_marker() {
         let ctx = crate::execctx::ExecContext::default();
-        let result = unsafe { jobserver_parse_auth(&ctx, c"-2,-2".as_ptr()) };
-        assert_eq!(result, Ok(0));
+        let result = unsafe { jobserver_parse_auth(&ctx, c"-2,-2") };
+        assert_eq!(result, Ok(false));
     }
 
     /// A syntactically valid `<rfd>,<wfd>` pair naming closed/nonexistent
-    /// descriptors fails the `fcntl(F_GETFD)` liveness check, `Ok(0)`.
+    /// descriptors fails the `fcntl(F_GETFD)` liveness check, `Ok(false)`.
     #[test]
     fn jobserver_parse_auth_rejects_dead_descriptors() {
         let ctx = crate::execctx::ExecContext::default();
-        let result = unsafe { jobserver_parse_auth(&ctx, c"12345,12346".as_ptr()) };
-        assert_eq!(result, Ok(0));
+        let result = unsafe { jobserver_parse_auth(&ctx, c"12345,12346") };
+        assert_eq!(result, Ok(false));
     }
 
     /// A `fifo:<path>` value naming a path that can't be opened hits the
-    /// "cannot open jobserver" `error()`-then-`Ok(0)` path (not fatal —
+    /// "cannot open jobserver" `error()`-then-`Ok(false)` path (not fatal —
     /// only fcntl-after-open failures reach `pfatal_with_name_err`).
     #[test]
     fn jobserver_parse_auth_reports_unopenable_fifo() {
         let ctx = crate::execctx::ExecContext::default();
-        let result = unsafe {
-            jobserver_parse_auth(
-                &ctx,
-                c"fifo:/nonexistent-dir-for-jobserver-test/fifo".as_ptr(),
-            )
-        };
-        assert_eq!(result, Ok(0));
+        let result =
+            unsafe { jobserver_parse_auth(&ctx, c"fifo:/nonexistent-dir-for-jobserver-test/fifo") };
+        assert_eq!(result, Ok(false));
+        assert_eq!(ctx.job_fds.0.get()[0], -1);
     }
 
     /// A live `<rfd>,<wfd>` pair (a real pipe) is adopted successfully:
-    /// `Ok(1)`, `job_fds` set to the pair, and the read side left
+    /// `Ok(true)`, `job_fds` set to the pair, and the read side left
     /// non-blocking (exercises the success path through `set_blocking`/
     /// `fd_noinherit`).
     #[test]
@@ -1719,15 +1747,190 @@ mod tests {
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
 
         let auth = std::ffi::CString::new(format!("{},{}", fds[0], fds[1])).unwrap();
-        let result = unsafe { jobserver_parse_auth(&ctx, auth.as_ptr()) };
+        let result = unsafe { jobserver_parse_auth(&ctx, &auth) };
 
-        assert_eq!(result, Ok(1));
+        assert_eq!(result, Ok(true));
         assert_eq!(ctx.job_fds.0.get(), fds);
         assert!(js_type_get(&ctx) == JsType::Pipe);
 
         unsafe {
             close(fds[0]);
             close(fds[1]);
+        }
+    }
+
+    /// `parse_pipe_auth` accepts exactly what `sscanf("%d,%d")` converts.
+    #[test]
+    fn parse_pipe_auth_matches_sscanf() {
+        let cases: &[&CStr] = &[
+            c"3,4",
+            c" 3, 4",
+            c"+3,-4",
+            c"3 ,4",
+            c"3,4junk",
+            c"3,",
+            c",4",
+            c"-,4",
+            c"3,x",
+            c"",
+            c"\t\n7,\x0b8",
+            c"99999999999999999999,1",
+            c"-99999999999999999999,1",
+            c"4294967299,1",
+        ];
+        for auth in cases {
+            let (mut r, mut w) = (0i32, 0i32);
+            let n = unsafe { sscanf(auth.as_ptr(), c"%d,%d".as_ptr(), &mut r, &mut w) };
+            let expected = (n == 2).then_some((r, w));
+            assert_eq!(parse_pipe_auth(auth.to_bytes()), expected, "{auth:?}");
+        }
+    }
+
+    /// The pre-cleanup `jobserver_parse_auth`, kept verbatim as a
+    /// differential oracle for the safe-parsing rewrite.
+    unsafe fn jobserver_parse_auth_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        auth: *const c_char,
+    ) -> Result<c_uint, crate::build_result::BuildError> {
+        let mut rfd: i32 = 0;
+        let mut wfd: i32 = 0;
+
+        if strncmp(auth, FIFO_PREFIX.as_ptr(), FIFO_PREFIX.to_bytes().len()) == 0 {
+            let fifo_path = CStr::from_ptr(auth.add(FIFO_PREFIX.to_bytes().len())).to_owned();
+            // The raw pointer the libc calls below take; `fifo_path` owns it.
+            let fifo_name = fifo_path.as_ptr();
+            ctx.fifo_name.set(Some(fifo_path.clone()));
+            let mut fds = ctx.job_fds.0.get();
+            loop {
+                fds[0] = open(fifo_name, O_RDONLY);
+                if !(fds[0] == -1 && *__errno_location() == EINTR) {
+                    break;
+                }
+            }
+            ctx.job_fds.0.set(fds);
+            if fds[0] < 0 {
+                error(
+                    ctx,
+                    null::<Floc>(),
+                    0,
+                    c"cannot open jobserver %s: %s".as_ptr(),
+                    &[
+                        FmtArg::Str(fifo_name),
+                        FmtArg::Str(strerror(*__errno_location())),
+                    ],
+                );
+                return Ok(0);
+            }
+            loop {
+                fds[1] = open(fifo_name, O_WRONLY);
+                if !(fds[1] == -1 && *__errno_location() == EINTR) {
+                    break;
+                }
+            }
+            ctx.job_fds.0.set(fds);
+            if fds[1] < 0 {
+                error(
+                    ctx,
+                    null::<Floc>(),
+                    0,
+                    c"cannot open jobserver %s: %s".as_ptr(),
+                    &[
+                        FmtArg::Str(fifo_name),
+                        FmtArg::Str(strerror(*__errno_location())),
+                    ],
+                );
+                return Ok(0);
+            }
+            js_type_set(ctx, JsType::Fifo);
+        } else if sscanf(auth, c"%d,%d".as_ptr(), &mut rfd, &mut wfd) == 2 {
+            // A simple pipe; reject the "invalid" marker and dead descriptors.
+            if rfd == -2 || wfd == -2 {
+                return Ok(0);
+            }
+            if fcntl(rfd, F_GETFD) == -1 || fcntl(wfd, F_GETFD) == -1 {
+                return Ok(0);
+            }
+            ctx.job_fds.0.set([rfd, wfd]);
+            js_type_set(ctx, JsType::Pipe);
+        } else {
+            error(
+                ctx,
+                null::<Floc>(),
+                0,
+                c"invalid --jobserver-auth string '%s'".as_ptr(),
+                &[FmtArg::Str(auth)],
+            );
+            return Ok(0);
+        }
+
+        if make_job_rfd() < 0 {
+            if *__errno_location() != EBADF {
+                return Err(pfatal_with_name_err(ctx, c"jobserver readfd".as_ptr()));
+            }
+            jobserver_clear();
+            return Ok(0);
+        }
+
+        let fds = ctx.job_fds.0.get();
+        set_blocking(ctx, fds[0], false)?;
+        fd_noinherit(fds[0]);
+        fd_noinherit(fds[1]);
+        Ok(1)
+    }
+
+    /// Drive the safe `jobserver_parse_auth` and the preserved oracle over
+    /// the same inputs on fresh contexts and require identical outcomes:
+    /// result, jobserver type, recorded fifo name, and adopted pipe fds.
+    #[test]
+    fn jobserver_parse_auth_matches_unsafe_oracle() {
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let fifo = std::env::temp_dir().join(format!("makers_parse_auth_{}", std::process::id()));
+        let _ = std::fs::remove_file(&fifo);
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        // Hold both ends so the blocking `O_RDONLY`/`O_WRONLY` opens return,
+        // as they do when a parent make holds the jobserver fifo open.
+        let holder = unsafe { open(fifo_c.as_ptr(), O_RDWR) };
+        assert!(holder >= 0);
+
+        let cases = [
+            "not-an-auth-string".to_owned(),
+            "-2,-2".to_owned(),
+            "12345,12346".to_owned(),
+            "fifo:/nonexistent-dir-for-jobserver-test/fifo".to_owned(),
+            "fifo:".to_owned(),
+            "fif".to_owned(),
+            format!("{},{}", pipe_fds[0], pipe_fds[1]),
+            format!(" {}, {}trailing", pipe_fds[0], pipe_fds[1]),
+            format!("{} ,{}", pipe_fds[0], pipe_fds[1]),
+            format!("fifo:{}", fifo.display()),
+        ];
+        for case in &cases {
+            let auth = std::ffi::CString::new(case.as_str()).unwrap();
+            let new_ctx = crate::execctx::ExecContext::default();
+            let old_ctx = crate::execctx::ExecContext::default();
+            let new = unsafe { jobserver_parse_auth(&new_ctx, &auth) };
+            let old = unsafe { jobserver_parse_auth_unsafe_oracle(&old_ctx, auth.as_ptr()) };
+            assert_eq!(new, old.map(|r| r != 0), "{case}");
+            assert!(js_type_get(&new_ctx) == js_type_get(&old_ctx), "{case}");
+            assert_eq!(new_ctx.fifo_name.get(), old_ctx.fifo_name.get(), "{case}");
+            if js_type_get(&new_ctx) == JsType::Fifo {
+                for ctx in [&new_ctx, &old_ctx] {
+                    for fd in ctx.job_fds.0.get() {
+                        unsafe { close(fd) };
+                    }
+                }
+            } else {
+                assert_eq!(new_ctx.job_fds.0.get(), old_ctx.job_fds.0.get(), "{case}");
+            }
+        }
+
+        let _ = std::fs::remove_file(&fifo);
+        unsafe {
+            close(holder);
+            close(pipe_fds[0]);
+            close(pipe_fds[1]);
         }
     }
 
