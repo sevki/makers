@@ -421,45 +421,53 @@ pub fn define_target_variable(
     }
 }
 
+/// Allocates a zeroed pattern variable for `target` (whose `%` is at
+/// `suffix`) and links it into `ctx.pattern_vars`, which is kept sorted by
+/// target length. A new entry goes after every existing entry of the same or
+/// shorter length; `ctx.last_pattern_vars` remembers the most recent entry per
+/// length (below 256) so repeated lengths skip the scan.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `target` must be a NUL-terminated string and `suffix` must point into it;
+/// both must outlive the returned entry, which stores them. Every node already
+/// reachable from `ctx.pattern_vars` / `ctx.last_pattern_vars` must be a live
+/// `PatternVar` allocated by this function.
 pub unsafe fn create_pattern_var(
     ctx: &ExecContext,
     target: *const ::core::ffi::c_char,
     suffix: *const ::core::ffi::c_char,
 ) -> *mut PatternVar {
-    let len: size_t = strlen(target) as size_t;
-    let p: *mut PatternVar =
-        xcalloc(::core::mem::size_of::<PatternVar>() as size_t) as *mut PatternVar;
-    let last_pattern_vars = ctx.last_pattern_vars.0.as_ptr();
-    if !ctx.pattern_vars.0.get().is_null() {
-        if len < 256 && !(*last_pattern_vars)[len as usize].is_null() {
-            (*p).next = (*(*last_pattern_vars)[len as usize]).next;
-            (*(*last_pattern_vars)[len as usize]).next = p;
-        } else {
-            let mut v: *mut *mut PatternVar;
-            v = ctx.pattern_vars.0.as_ptr();
-            loop {
-                if (*v).is_null() || (**v).len > len {
-                    (*p).next = *v;
-                    *v = p;
-                    break;
-                } else {
-                    v = &raw mut (**v).next;
-                }
+    let len: size_t = strlen(target);
+    let p = xcalloc(::core::mem::size_of::<PatternVar>()).cast::<PatternVar>();
+    let cache = ::core::cell::Cell::as_slice_of_cells(&ctx.last_pattern_vars.0);
+    let slot = cache.get(len);
+    // Splice point: `prev` (null means the list head) and the node after it.
+    // A cached entry of this length is only ever set once the list is
+    // non-empty, so a hit always has a live `next` link to splice into.
+    let (prev, next) = match slot.map(::core::cell::Cell::get).filter(|c| !c.is_null()) {
+        Some(last) => (last, (*last).next),
+        None => {
+            let mut prev = ::core::ptr::null_mut::<PatternVar>();
+            let mut next = ctx.pattern_vars.0.get();
+            while let Some(node) = next.as_ref().filter(|n| n.len <= len) {
+                prev = next;
+                next = node.next;
             }
+            (prev, next)
         }
-    } else {
-        ctx.pattern_vars.0.set(p);
-        (*p).next = ::core::ptr::null_mut::<PatternVar>();
+    };
+    match prev.as_mut() {
+        Some(prev) => prev.next = p,
+        None => ctx.pattern_vars.0.set(p),
     }
-    (*p).target = target;
-    (*p).len = len;
-    (*p).suffix = suffix.offset(1_i32 as isize);
-    if len < 256 {
-        (*last_pattern_vars)[len as usize] = p;
+    let pv = &mut *p;
+    pv.next = next;
+    pv.target = target;
+    pv.len = len;
+    pv.suffix = suffix.wrapping_add(1);
+    if let Some(slot) = slot {
+        slot.set(p);
     }
     p
 }
@@ -3216,6 +3224,131 @@ mod should_export_tests {
         let o_file = 2; // some non-command/env origin
         assert!(!should_export_decision(v_default, o_file, true, false));
         assert!(should_export_decision(v_default, o_file, true, true));
+    }
+}
+
+/// Differential test: the rewritten [`create_pattern_var`] must build the same
+/// pattern-variable list (order, lengths, target/suffix pointers) and the same
+/// per-length cache as the original c2rust implementation, preserved verbatim.
+#[cfg(test)]
+mod create_pattern_var_unsafe_oracle {
+    use {
+        super::{PatternVar, create_pattern_var, size_t, strlen},
+        crate::{execctx::ExecContext, misc::xcalloc},
+        ::std::ffi::CString,
+    };
+
+    unsafe fn create_pattern_var_unsafe_oracle(
+        ctx: &ExecContext,
+        target: *const ::core::ffi::c_char,
+        suffix: *const ::core::ffi::c_char,
+    ) -> *mut PatternVar {
+        let len: size_t = strlen(target) as size_t;
+        let p: *mut PatternVar =
+            xcalloc(::core::mem::size_of::<PatternVar>() as size_t) as *mut PatternVar;
+        let last_pattern_vars = ctx.last_pattern_vars.0.as_ptr();
+        if !ctx.pattern_vars.0.get().is_null() {
+            if len < 256 && !(*last_pattern_vars)[len as usize].is_null() {
+                (*p).next = (*(*last_pattern_vars)[len as usize]).next;
+                (*(*last_pattern_vars)[len as usize]).next = p;
+            } else {
+                let mut v: *mut *mut PatternVar;
+                v = ctx.pattern_vars.0.as_ptr();
+                loop {
+                    if (*v).is_null() || (**v).len > len {
+                        (*p).next = *v;
+                        *v = p;
+                        break;
+                    } else {
+                        v = &raw mut (**v).next;
+                    }
+                }
+            }
+        } else {
+            ctx.pattern_vars.0.set(p);
+            (*p).next = ::core::ptr::null_mut::<PatternVar>();
+        }
+        (*p).target = target;
+        (*p).len = len;
+        (*p).suffix = suffix.offset(1_i32 as isize);
+        if len < 256 {
+            (*last_pattern_vars)[len as usize] = p;
+        }
+        p
+    }
+
+    type Snapshot = Vec<(*const ::core::ffi::c_char, size_t, *const ::core::ffi::c_char)>;
+
+    /// Walks the list head-to-tail and records each node's identity fields,
+    /// plus which list position each cache slot points at.
+    unsafe fn snapshot(ctx: &ExecContext) -> (Snapshot, Vec<(usize, Option<usize>)>) {
+        let mut nodes = Vec::new();
+        let mut order = Vec::new();
+        let mut p = ctx.pattern_vars.0.get();
+        while let Some(node) = p.as_ref() {
+            nodes.push((node.target, node.len, node.suffix));
+            order.push(p);
+            p = node.next;
+        }
+        let cache = ctx
+            .last_pattern_vars
+            .0
+            .get()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.is_null())
+            .map(|(len, c)| (len, order.iter().position(|o| o == c)))
+            .collect();
+        (nodes, cache)
+    }
+
+    #[test]
+    fn rewritten_list_matches_oracle() {
+        // Mix of repeated, shorter, longer and >= 256-byte (uncached) targets,
+        // with the `%` at varying offsets.
+        let long_a = format!("{}%", "a".repeat(300));
+        let long_b = format!("%{}", "b".repeat(300));
+        let long_c = format!("{}%", "c".repeat(255));
+        let targets: Vec<CString> = [
+            "%.o",
+            "%.c",
+            "lib%.a",
+            "%",
+            "x%",
+            "%.o",
+            long_a.as_str(),
+            "a%b",
+            long_b.as_str(),
+            long_c.as_str(),
+            "%.oo",
+            "%",
+            "dir/%.o",
+            long_a.as_str(),
+            "%.h",
+        ]
+        .iter()
+        .map(|s| CString::new(*s).unwrap())
+        .collect();
+
+        let new_ctx = ExecContext::default();
+        let old_ctx = ExecContext::default();
+        // SAFETY: every target is a live NUL-terminated `CString` that
+        // outlives both contexts, `suffix` points at its `%`, and both
+        // contexts are fresh so their lists hold only entries made here.
+        unsafe {
+            for t in &targets {
+                let pct = t.as_bytes().iter().position(|&b| b == b'%').unwrap();
+                let suffix = t.as_ptr().add(pct);
+                let a = create_pattern_var(&new_ctx, t.as_ptr(), suffix);
+                let b = create_pattern_var_unsafe_oracle(&old_ctx, t.as_ptr(), suffix);
+                assert_eq!((*a).len, (*b).len);
+                assert_eq!((*a).suffix, (*b).suffix);
+                assert_eq!(snapshot(&new_ctx), snapshot(&old_ctx));
+            }
+            let (nodes, _) = snapshot(&new_ctx);
+            assert_eq!(nodes.len(), targets.len());
+            assert!(nodes.windows(2).all(|w| w[0].1 <= w[1].1));
+        }
     }
 }
 
