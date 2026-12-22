@@ -3071,28 +3071,23 @@ unsafe fn print_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi
         crate::output::trace_out(b"\n");
     };
 }
-unsafe fn print_auto_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi::c_void) {
-    let v: *const variable = item as *const variable;
-    if (*v).origin() as i32 == o_automatic as i32 {
-        print_variable(item, arg);
-    }
-}
-unsafe extern "C" fn print_variable_set(
-    set: *mut variable_set,
-    prefix: *const ::core::ffi::c_char,
-    pauto: i32,
-) {
-    hash_map_arg(
-        &raw mut (*set).table,
-        if pauto != 0 {
-            Some(print_auto_variable)
-        } else {
-            Some(print_variable)
-        },
-        prefix as *mut ::core::ffi::c_void,
-    );
+/// Print every variable in `set` (unprefixed), followed by the set's
+/// hash-table statistics.
+///
+/// The C original also took a line prefix and an "automatic variables only"
+/// flag, but its sole remaining caller ([`print_variable_data_base`]) always
+/// passed `""` and `0`; per-target sets are printed from
+/// [`FileNode::variables`] by [`print_file_variables`] instead.
+///
+/// # Safety
+///
+/// `set` must point at a live, initialised [`variable_set`] whose table
+/// holds valid `variable` records.
+unsafe fn print_variable_set(set: *mut variable_set) {
+    let table = &raw mut (*set).table;
+    hash_map_arg(table, Some(print_variable), c"".as_ptr().cast_mut().cast());
     crate::output::trace_out(b"# variable set hash-table stats:\n# ");
-    hash_print_stats(&raw mut (*set).table);
+    hash_print_stats(table);
     crate::output::trace_out(b"\n");
 }
 /// # Safety
@@ -3101,11 +3096,7 @@ unsafe extern "C" fn print_variable_set(
 /// translation; all pointer arguments must be valid for the call.
 pub unsafe fn print_variable_data_base(ctx: &ExecContext) {
     crate::output::trace_out(b"\n# Variables\n\n");
-    print_variable_set(
-        ctx.variable_globals.global_variable_set.as_ptr(),
-        b"\0" as *const u8 as *const ::core::ffi::c_char,
-        0,
-    );
+    print_variable_set(ctx.variable_globals.global_variable_set.as_ptr());
     crate::output::trace_out(b"\n# Pattern-specific Variable Values\n");
     let mut p: *mut PatternVar;
     let mut rules: ::core::ffi::c_uint = 0;
@@ -4133,6 +4124,31 @@ mod global_variables_tests {
 
     fn named<'a>(vars: &'a [TargetVariable], name: &str) -> Option<&'a TargetVariable> {
         vars.iter().find(|v| v.name == name.as_bytes())
+    }
+
+    /// `print_variable_set` walks the whole global table (printing each
+    /// variable and the table stats) without disturbing its contents.
+    #[test]
+    fn print_variable_set_leaves_the_table_intact() {
+        let ctx = ctx_with_globals();
+        let set = ctx.variable_globals.global_variable_set.as_ptr();
+        let before = ctx
+            .variable_globals
+            .global_variable_set
+            .0
+            .get()
+            .table
+            .ht_fill;
+        // SAFETY: `set` is the context's initialised global set, populated
+        // above through make's own definition path.
+        unsafe { super::print_variable_set(set) };
+        let after = ctx.variable_globals.global_variable_set.0.get().table;
+        assert_eq!(after.ht_fill, before);
+        assert_eq!(
+            after.ht_in_map(),
+            0,
+            "hash_map_arg must clear its in-map flag"
+        );
     }
 
     /// The safe slice walk and the preserved pointer-cursor oracle report the
