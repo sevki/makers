@@ -731,8 +731,9 @@ fn dead_children(ctx: &crate::execctx::ExecContext) -> u32 {
 /// `SIGCHLD` handler: record a reaped child and wake any blocked jobserver
 /// acquire. Async-signal-safe (an atomic increment plus `jobserver_signal`'s
 /// `close`). Reaches `ExecContext` through the `CTX_PTR` borrow channel since
-/// a real signal handler cannot carry an extra parameter.
-pub extern "C" fn child_handler(mut _sig: i32) {
+/// a real signal handler cannot carry an extra parameter. Stays `extern "C"`:
+/// it is installed with `sigaction` as the real `SIGCHLD` handler.
+pub extern "C" fn child_handler(_sig: i32) {
     crate::entry::try_with_exec_context(|ctx| {
         ctx.dead_children.0.fetch_add(1, Ordering::Relaxed);
     });
@@ -3567,6 +3568,22 @@ mod dead_children_tests {
 
         ctx.dead_children.0.fetch_sub(1, Ordering::Relaxed);
         assert_eq!(dead_children(&ctx), 1, "one processed");
+    }
+
+    /// `child_handler` bumps the installed context's `dead_children` by one
+    /// per delivery and leaves an unset jobserver read fd unset.
+    #[test]
+    fn child_handler_counts_reaped_child() {
+        let ctx = crate::entry::install_default_exec_context_for_test();
+        ctx.job_rfd.0.store(-1, Ordering::Relaxed);
+        let before = dead_children(ctx);
+
+        super::child_handler(libc::SIGCHLD);
+        assert_eq!(dead_children(ctx), before + 1, "one child recorded");
+
+        super::child_handler(libc::SIGCHLD);
+        assert_eq!(dead_children(ctx), before + 2, "each delivery counts");
+        assert_eq!(ctx.job_rfd.0.load(Ordering::Relaxed), -1, "no fd closed");
     }
 }
 
