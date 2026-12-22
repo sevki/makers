@@ -1908,7 +1908,7 @@ fn chdir_path(dir: &::std::path::Path) -> i32 {
 
 /// Store `code` in this thread's errno, for callers that report through
 /// perror-style paths.
-fn set_errno(code: i32) {
+pub(crate) fn set_errno(code: i32) {
     // SAFETY: `__errno_location` returns this thread's valid errno slot.
     unsafe { *__errno_location() = code };
 }
