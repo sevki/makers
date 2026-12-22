@@ -18,6 +18,7 @@ extern "C" {
         __s2: *const ::core::ffi::c_void,
         __n: size_t,
     ) -> i32;
+    #[cfg(test)]
     fn strncmp(
         __s1: *const ::core::ffi::c_char,
         __s2: *const ::core::ffi::c_char,
@@ -471,48 +472,46 @@ pub unsafe fn create_pattern_var(
     }
     p
 }
+/// Does the `%` pattern `pattern` (with its `%` at byte `percent`) match
+/// `target`?
+///
+/// A match needs the target to be at least as long as the pattern (so the stem
+/// is non-empty), to start with the text before the `%`, and to end with the
+/// text after it.
+fn pattern_var_matches(pattern: &[u8], percent: usize, target: &[u8]) -> bool {
+    let (prefix, suffix) = (&pattern[..percent], &pattern[percent + 1..]);
+    pattern.len() <= target.len() && target.starts_with(prefix) && target.ends_with(suffix)
+}
+
+/// Find the next pattern-specific variable whose pattern matches `target`,
+/// searching after `start`, or from the head of `ctx.pattern_vars` when
+/// `start` is null. Returns null when nothing further matches.
+///
+/// # Safety
+///
+/// `start` must be null or a live node of `ctx.pattern_vars`, and every node in
+/// that list must have `target` pointing at a NUL-terminated pattern with
+/// `suffix` pointing just past its `%` (as `create_pattern_var` builds them).
 unsafe fn lookup_pattern_var(
     ctx: &ExecContext,
     start: *mut PatternVar,
-    target: *const ::core::ffi::c_char,
-    targlen: size_t,
+    target: &[u8],
 ) -> *mut PatternVar {
-    let mut p: *mut PatternVar;
-    p = if !start.is_null() {
-        (*start).next
-    } else {
-        ctx.pattern_vars.0.get()
+    let mut p = match start.as_ref() {
+        Some(prev) => prev.next,
+        None => ctx.pattern_vars.0.get(),
     };
-    while !p.is_null() {
-        let stem: *const ::core::ffi::c_char;
-        let stemlen: size_t;
-        if !((*p).len > targlen) {
-            stem = target
-                .offset(((*p).suffix.offset_from((*p).target) as ::core::ffi::c_long - 1) as isize);
-            stemlen = targlen.wrapping_sub((*p).len).wrapping_add(1);
-            if !(stem > target
-                && !(strncmp(
-                    (*p).target,
-                    target,
-                    stem.offset_from(target) as ::core::ffi::c_long as size_t,
-                ) == 0))
-                && *(*p).suffix as i32 == *stem.offset(stemlen as isize) as i32
-                && (*(*p).suffix as i32 == 0
-                    || *(*p).suffix.offset(1_i32 as isize) as i32
-                        == *stem.offset(stemlen.wrapping_add(1) as isize) as i32
-                        && (*(*p).suffix.offset(1_i32 as isize) as i32 == 0
-                            || strcmp(
-                                ((*p).suffix.offset(1_i32 as isize) as *const ::core::ffi::c_char)
-                                    .offset(1_i32 as isize),
-                                (stem.offset(stemlen.wrapping_add(1) as isize)
-                                    as *const ::core::ffi::c_char)
-                                    .offset(1_i32 as isize),
-                            ) == 0))
-            {
-                break;
-            }
+    while let Some(pv) = p.as_ref() {
+        let pattern = ::core::ffi::CStr::from_ptr(pv.target).to_bytes();
+        let percent = pv
+            .suffix
+            .addr()
+            .wrapping_sub(pv.target.addr())
+            .wrapping_sub(1);
+        if pattern_var_matches(pattern, percent, target) {
+            break;
         }
-        p = (*p).next;
+        p = pv.next;
     }
     p
 }
@@ -1155,16 +1154,8 @@ pub fn initialize_file_variables(
     // the c2rust pointer-based machinery; only their inputs/outputs cross into
     // the idiomatic side here.
     unsafe {
-        let mut name_c = name.clone();
-        name_c.push(0);
-        let name_ptr = name_c.as_ptr() as *const ::core::ffi::c_char;
-        let targlen: size_t = name.len() as size_t;
-        let mut p: *mut PatternVar = lookup_pattern_var(
-            ctx,
-            ::core::ptr::null_mut::<PatternVar>(),
-            name_ptr,
-            targlen,
-        );
+        let mut p: *mut PatternVar =
+            lookup_pattern_var(ctx, ::core::ptr::null_mut::<PatternVar>(), &name);
         if !p.is_null() {
             // Expand the matched pattern values inside a throwaway scope so the
             // legacy expanders behave exactly as before, then snapshot each
@@ -1222,7 +1213,7 @@ pub fn initialize_file_variables(
                 v.set_export((*p).variable.export() as variable_export);
                 v.set_private_var((*p).variable.private_var() as ::core::ffi::c_uint);
                 collected.push(target_variable_from_c(v));
-                p = lookup_pattern_var(ctx, p, name_ptr, targlen);
+                p = lookup_pattern_var(ctx, p, &name);
                 if p.is_null() {
                     break;
                 }
@@ -3604,6 +3595,132 @@ mod initialize_file_variables_tests {
                 .pat_searched,
             "child's pattern search ran"
         );
+    }
+}
+
+#[cfg(test)]
+mod lookup_pattern_var_tests {
+    use {
+        super::{
+            PatternVar, create_pattern_var, lookup_pattern_var, pattern_var_matches, strcmp,
+            strncmp,
+        },
+        crate::{execctx::ExecContext, ffi_types::size_t},
+        ::std::ffi::CString,
+    };
+
+    /// The c2rust translation of `lookup_pattern_var`, kept verbatim as a
+    /// differential oracle for the slice-based rewrite.
+    unsafe fn lookup_pattern_var_unsafe_oracle(
+        ctx: &ExecContext,
+        start: *mut PatternVar,
+        target: *const ::core::ffi::c_char,
+        targlen: size_t,
+    ) -> *mut PatternVar {
+        let mut p: *mut PatternVar;
+        p = if !start.is_null() {
+            (*start).next
+        } else {
+            ctx.pattern_vars.0.get()
+        };
+        while !p.is_null() {
+            let stem: *const ::core::ffi::c_char;
+            let stemlen: size_t;
+            if !((*p).len > targlen) {
+                stem = target.offset(
+                    ((*p).suffix.offset_from((*p).target) as ::core::ffi::c_long - 1) as isize,
+                );
+                stemlen = targlen.wrapping_sub((*p).len).wrapping_add(1);
+                if !(stem > target
+                    && !(strncmp(
+                        (*p).target,
+                        target,
+                        stem.offset_from(target) as ::core::ffi::c_long as size_t,
+                    ) == 0))
+                    && *(*p).suffix as i32 == *stem.offset(stemlen as isize) as i32
+                    && (*(*p).suffix as i32 == 0
+                        || *(*p).suffix.offset(1_i32 as isize) as i32
+                            == *stem.offset(stemlen.wrapping_add(1) as isize) as i32
+                            && (*(*p).suffix.offset(1_i32 as isize) as i32 == 0
+                                || strcmp(
+                                    ((*p).suffix.offset(1_i32 as isize)
+                                        as *const ::core::ffi::c_char)
+                                        .offset(1_i32 as isize),
+                                    (stem.offset(stemlen.wrapping_add(1) as isize)
+                                        as *const ::core::ffi::c_char)
+                                        .offset(1_i32 as isize),
+                                ) == 0))
+                {
+                    break;
+                }
+            }
+            p = (*p).next;
+        }
+        p
+    }
+
+    #[test]
+    fn pattern_var_matches_prefix_and_suffix() {
+        assert!(pattern_var_matches(b"%.o", 0, b"foo.o"));
+        assert!(pattern_var_matches(b"%", 0, b"x"));
+        assert!(pattern_var_matches(b"lib%.a", 3, b"libfoo.a"));
+        assert!(pattern_var_matches(b"lib%.a", 3, b"libx.a"));
+        assert!(!pattern_var_matches(b"lib%.a", 3, b"lib.a"));
+        assert!(!pattern_var_matches(b"%.o", 0, b".o"));
+        assert!(!pattern_var_matches(b"%.o", 0, b"foo.c"));
+        assert!(!pattern_var_matches(b"a%", 1, b"ba"));
+    }
+
+    /// Every match the rewrite reports, in order, equals the oracle's.
+    #[test]
+    fn lookup_matches_unsafe_oracle() {
+        let ctx = ExecContext::default();
+        let patterns: Vec<(CString, usize)> = [
+            "%.o", "%", "lib%.a", "foo%", "%bar.o", "a%b", "x%", "%.oo", "f%.o", "%o",
+        ]
+        .iter()
+        .map(|s| {
+            let percent = s.find('%').unwrap();
+            (CString::new(*s).unwrap(), percent)
+        })
+        .collect();
+        // SAFETY: each pattern is a NUL-terminated `CString` outliving `ctx`'s
+        // use of it, and the suffix pointer is one past its `%`.
+        for (pat, percent) in &patterns {
+            unsafe {
+                create_pattern_var(&ctx, pat.as_ptr(), pat.as_ptr().add(*percent));
+            }
+        }
+        let targets: [&str; 12] = [
+            "foo.o", "libfoo.a", "lib.a", "foobar.o", "ab", "axb", "x", "o", "f.o", "", "bar.o",
+            "foo.oo",
+        ];
+        for t in targets {
+            let tc = CString::new(t).unwrap();
+            let mut got = Vec::new();
+            let mut want = Vec::new();
+            // SAFETY: the list was built by `create_pattern_var` above and the
+            // target is NUL-terminated with `t.len()` bytes before the NUL.
+            unsafe {
+                let mut p = lookup_pattern_var(&ctx, ::core::ptr::null_mut(), t.as_bytes());
+                while !p.is_null() {
+                    got.push(p);
+                    p = lookup_pattern_var(&ctx, p, t.as_bytes());
+                }
+                let len = t.len() as size_t;
+                let mut q = lookup_pattern_var_unsafe_oracle(
+                    &ctx,
+                    ::core::ptr::null_mut(),
+                    tc.as_ptr(),
+                    len,
+                );
+                while !q.is_null() {
+                    want.push(q);
+                    q = lookup_pattern_var_unsafe_oracle(&ctx, q, tc.as_ptr(), len);
+                }
+            }
+            assert_eq!(got, want, "target {t:?}");
+        }
     }
 }
 
