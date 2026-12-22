@@ -1040,7 +1040,7 @@ pub unsafe fn eval(
                 pattern = ::core::ptr::null::<::core::ffi::c_char>();
                 also_make_targets = 0;
                 if vmod.undefine_v() != 0 {
-                    do_undefine(ctx, p, origin, ebuf)?;
+                    do_undefine(ctx, p, origin, &(*ebuf).floc)?;
                 } else {
                     if vmod.define_v() != 0 {
                         v = do_define(ctx, p, origin, ebuf)?;
@@ -2046,40 +2046,44 @@ pub unsafe fn remove_comments(line: *mut ::core::ffi::c_char) {
         *comment = 0;
     }
 }
+/// Execute an `undefine` directive: expand `name`, isolate the variable name
+/// (leading and trailing blanks stripped) and remove it from the global set.
+/// An empty name is fatal, reported at `floc`.
+///
+/// # Safety
+///
+/// `name` must be a valid NUL-terminated string.
 unsafe fn do_undefine(
     ctx: &crate::execctx::ExecContext,
-    mut name: *mut ::core::ffi::c_char,
+    name: *const ::core::ffi::c_char,
     origin: variable_origin,
-    ebuf: *mut EBuffer,
+    floc: &Floc,
 ) -> Result<(), crate::build_result::BuildError> {
-    let var: *mut ::core::ffi::c_char =
-        allocated_expand_string_for_file(ctx, name, ::core::ptr::null_mut::<file>())?;
-    // Isolate the variable name (skip leading blanks, trim trailing blanks) via
-    // the typed AST layer; an empty name is fatal.
-    let span = match crate::parser::trimmed_token(::std::ffi::CStr::from_ptr(var).to_bytes()) {
-        Some(s) => s,
-        None => {
-            return Err(crate::output::fatal_err(
-                ctx,
-                &raw mut (*ebuf).floc,
-                0,
-                b"empty variable name\0" as *const u8 as *const ::core::ffi::c_char,
-                &[],
-            ));
-        }
+    let expanded = allocated_expand_string_for_file(ctx, name, ::core::ptr::null_mut::<file>())?;
+    // Take ownership of the expansion so the libc buffer is released at once.
+    let mut var = ::std::ffi::CStr::from_ptr(expanded).to_bytes().to_vec();
+    free(expanded.cast());
+    let Some(span) = crate::parser::trimmed_token(&var) else {
+        return Err(crate::output::fatal_err(
+            ctx,
+            floc,
+            0,
+            c"empty variable name".as_ptr(),
+            &[],
+        ));
     };
-    name = var.add(span.start);
-    *var.add(span.end) = 0;
+    // Keep the C contract of a NUL-terminated name right after the span.
+    var.truncate(span.end);
+    var.push(0);
+    let name = &var[span.start..];
     undefine_variable_in_set(
         ctx,
-        &raw mut (*ebuf).floc,
-        name,
-        (span.end - span.start) as size_t,
+        floc,
+        name.as_ptr().cast(),
+        span.len(),
         origin,
         ::core::ptr::null_mut::<variable_set>(),
-    )?;
-    free(var as *mut ::core::ffi::c_void);
-    Ok(())
+    )
 }
 unsafe fn do_define(
     ctx: &crate::execctx::ExecContext,
@@ -4118,5 +4122,139 @@ mod file_seq_rejection_tests {
             let names: Vec<&[u8]> = parsed.iter().map(|p| p.name.as_slice()).collect();
             assert_eq!(names, vec![&b"alpha"[..], &b"beta"[..]]);
         }
+    }
+}
+
+#[cfg(test)]
+mod do_undefine_tests {
+    //! `do_undefine` against its preserved c2rust form: both must remove the
+    //! same (blank-trimmed, expanded) name from the global set.
+
+    use {super::*, crate::expand::VARIABLE_BUFFER_TEST_LOCK, std::ffi::CString};
+
+    /// The pre-cleanup c2rust implementation, kept verbatim as an oracle.
+    unsafe fn do_undefine_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut name: *mut ::core::ffi::c_char,
+        origin: variable_origin,
+        ebuf: *mut EBuffer,
+    ) -> Result<(), crate::build_result::BuildError> {
+        let var: *mut ::core::ffi::c_char =
+            allocated_expand_string_for_file(ctx, name, ::core::ptr::null_mut::<file>())?;
+        let span = match crate::parser::trimmed_token(::std::ffi::CStr::from_ptr(var).to_bytes()) {
+            Some(s) => s,
+            None => {
+                return Err(crate::output::fatal_err(
+                    ctx,
+                    &raw mut (*ebuf).floc,
+                    0,
+                    b"empty variable name\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[],
+                ));
+            }
+        };
+        name = var.add(span.start);
+        *var.add(span.end) = 0;
+        undefine_variable_in_set(
+            ctx,
+            &raw mut (*ebuf).floc,
+            name,
+            (span.end - span.start) as size_t,
+            origin,
+            ::core::ptr::null_mut::<variable_set>(),
+        )?;
+        free(var as *mut ::core::ffi::c_void);
+        Ok(())
+    }
+
+    fn fresh_ctx() -> crate::execctx::ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// Define each `(name, value)` as a recursive global, run one `undefine`
+    /// of `arg` through the safe version or the oracle, and report which
+    /// names are still defined afterwards.
+    unsafe fn remaining_after(defs: &[(&str, &str)], arg: &str, safe: bool) -> Vec<bool> {
+        let ctx = fresh_ctx();
+        for (name, value) in defs {
+            let cname = CString::new(*name).unwrap();
+            let cvalue = CString::new(*value).unwrap();
+            crate::variable::define_variable_in_set(
+                &ctx,
+                cname.as_ptr(),
+                name.len(),
+                cvalue.as_ptr(),
+                crate::variable::o_file,
+                1,
+                ctx.variable_globals.global_variable_set.as_ptr(),
+                ::core::ptr::null::<Floc>(),
+            ).expect("well-formed fixture name");
+        }
+        let mut buf = CString::new(arg).unwrap().into_bytes_with_nul();
+        let mut ebuf = EBuffer {
+            buffer: ::core::ptr::null_mut(),
+            bufnext: ::core::ptr::null_mut(),
+            bufstart: ::core::ptr::null_mut(),
+            size: 0,
+            fp: ::core::ptr::null_mut(),
+            floc: Floc {
+                filenm: None,
+                lineno: 1,
+                offset: 0,
+            },
+        };
+        let r = if safe {
+            do_undefine(
+                &ctx,
+                buf.as_ptr().cast(),
+                crate::variable::o_file,
+                &ebuf.floc,
+            )
+        } else {
+            do_undefine_unsafe_oracle(
+                &ctx,
+                buf.as_mut_ptr().cast(),
+                crate::variable::o_file,
+                &raw mut ebuf,
+            )
+        };
+        r.expect("undefine succeeds");
+        defs.iter()
+            .map(|(name, _)| {
+                let cname = CString::new(*name).unwrap();
+                !crate::variable::lookup_variable(&ctx, cname.as_ptr(), name.len())
+                    .unwrap()
+                    .is_null()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let defs = [("FOO", "1"), ("BAR", "2"), ("WHICH", "FOO")];
+        for arg in ["FOO", "  BAR\t ", "$(WHICH)", "  $(WHICH)  ", "NOPE"] {
+            // SAFETY: single-threaded fresh contexts under the buffer lock.
+            let (safe, oracle) = unsafe {
+                (
+                    remaining_after(&defs, arg, true),
+                    remaining_after(&defs, arg, false),
+                )
+            };
+            assert_eq!(safe, oracle, "do_undefine mismatch for {arg:?}");
+        }
+        // SAFETY: as above.
+        let left = unsafe { remaining_after(&defs, " FOO ", true) };
+        assert_eq!(left, vec![false, true, true]);
     }
 }
