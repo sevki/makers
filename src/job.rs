@@ -10,8 +10,8 @@ use libc::{getloadavg, stpcpy, strsignal};
 use {
     crate::{
         file::{
-            CommandState, FileId, FileNode, UpdateStatus, VariableSet, VariableSetList, cs_finished,
-            cs_running, us_failed, us_question, us_success,
+            CommandState, FileId, FileNode, UpdateStatus, VariableSet, VariableSetList, cs_running,
+            us_failed, us_question, us_success,
         },
         misc::{xmalloc, xstrdup},
         recipe::RecipeLineFlags,
@@ -1549,75 +1549,77 @@ pub unsafe fn start_job_command(
     set_output_context(::core::ptr::null_mut::<output>());
     outcome
 }
+/// Try to start the job `c`. If the load is too high (and it is not a remote
+/// job) the child is pushed back onto `ctx.waiting_jobs` and `Ok(false)` is
+/// returned; otherwise its first command is started and `Ok(true)` returned.
+/// A job left running goes onto the `ctx.children` chain; a job that finished
+/// immediately has its target noticed and the child freed.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `c` must point to a valid, heap-allocated [`Child`] that is not on any job
+/// chain and is not otherwise borrowed; ownership passes to this function (it
+/// is linked into a chain or freed).
 pub unsafe fn start_waiting_job(
     ctx: &crate::execctx::ExecContext,
     c: *mut Child,
-) -> Result<i32, crate::build_result::BuildError> {
-    let f: FileId = (*c).file;
-    let e: usize = (*c).entry;
-    (*c).set_remote(ctx.remote_backend.0.can_start_job(true) as ::core::ffi::c_uint);
-    if (*c).remote() == 0 && (job_slots_used(ctx) > 0 && load_too_high(ctx) != 0) {
+) -> Result<bool, crate::build_result::BuildError> {
+    let child = &mut *c;
+    let (f, e) = (child.file, child.entry);
+    child.set_remote(u32::from(ctx.remote_backend.0.can_start_job(true)));
+    if child.remote() == 0 && job_slots_used(ctx) > 0 && load_too_high(ctx) != 0 {
         set_file_command_state_entry(ctx, f, e, cs_running);
-        (*c).next = ctx.waiting_jobs.0.get();
+        child.next = ctx.waiting_jobs.0.get();
         ctx.waiting_jobs.0.set(c);
-        return Ok(0);
+        return Ok(false);
     }
-    start_job_command(ctx, c)?;
+    start_job_command(ctx, ::core::ptr::from_mut(child))?;
     // Finished states (cs_not_started reset to success, cs_finished) need the
     // file noticed and the child freed; a still-running job does not.
-    let mut finish = false;
-    match file_command_state_entry(ctx, f, e) as i32 {
-        2 => {
-            (*c).next = ctx.children.0.get();
-            if (*c).pid > 0 {
-                if 0x4_i32 & db_level(ctx) != 0 {
-                    let fname = file_name_cstr(ctx, (*c).file);
+    let finish = match file_command_state_entry(ctx, f, e) {
+        CommandState::Running => {
+            child.next = ctx.children.0.get();
+            if child.pid > 0 {
+                if crate::entry::DB_JOBS & db_level(ctx) != 0 {
+                    let fname = file_name_cstr(ctx, child.file);
+                    let remote: &[u8] = if child.remote() != 0 {
+                        b" (remote)"
+                    } else {
+                        b""
+                    };
                     crate::output::trace_parts(&[
                         b"Putting child ",
                         &ptr_bytes(c),
                         b" (",
                         &fname[..fname.len() - 1],
                         b") PID ",
-                        &pid_bytes((*c).pid),
-                        if (*c).remote() as i32 != 0 {
-                            b" (remote)"
-                        } else {
-                            b""
-                        },
+                        &pid_bytes(child.pid),
+                        remote,
                         b" on the chain.\n",
                     ]);
                 }
                 ctx.job_slots_used.0.fetch_add(1, Ordering::Relaxed);
-                if (*c).jobslot() as i32 == 0 {} else {
-                    panic!("assertion failed: c->jobslot == 0");
-                };
-                (*c).set_jobslot(1 as ::core::ffi::c_uint as ::core::ffi::c_uint);
+                assert!(child.jobslot() == 0, "assertion failed: c->jobslot == 0");
+                child.set_jobslot(1);
             }
             ctx.children.0.set(c);
             unblock_sigs(ctx);
+            false
         }
-        0 => {
+        CommandState::NotStarted => {
             set_file_update_status_entry(ctx, f, e, UpdateStatus::Success);
-            finish = true;
+            true
         }
-        3 => {
-            finish = true;
+        CommandState::Finished => true,
+        CommandState::DepsRunning => {
+            panic!("assertion failed: f->command_state == cs_finished")
         }
-        _ => {
-            if file_command_state_entry(ctx, f, e) as i32 == cs_finished as i32 {} else {
-                panic!("assertion failed: f->command_state == cs_finished");
-            };
-        }
-    }
+    };
     if finish {
         notice_finished_file(ctx, f, e)?;
         free_child(ctx, c)?;
     }
-    Ok(1)
+    Ok(true)
 }
 /// Fold one unescaped backslash-newline (and the whitespace around it) inside a
 /// `$(...)`/`${...}` reference to a single space — or, when the backslash is
@@ -2343,7 +2345,7 @@ pub unsafe fn start_waiting_jobs(
         reap_children(ctx, 0, 0)?;
         job = ctx.waiting_jobs.0.get();
         ctx.waiting_jobs.0.set((*job).next);
-        if !(start_waiting_job(ctx, job)? != 0 && !ctx.waiting_jobs.0.get().is_null()) {
+        if !(start_waiting_job(ctx, job)? && !ctx.waiting_jobs.0.get().is_null()) {
             break;
         }
     }
@@ -4342,7 +4344,7 @@ mod start_waiting_jobs_tests {
 
     /// One pass of the drain loop: with a job already running and the load
     /// limit pinned at zero, `start_waiting_job` puts the job straight back on
-    /// the chain and returns 0, which ends the loop. The reap it does first
+    /// the chain and returns `false`, which ends the loop. The reap it does first
     /// finds no children, so the whole pass succeeds — the point being that
     /// success now travels back as `Ok(())` through the same `?` path a
     /// failure would take.
@@ -4369,6 +4371,34 @@ mod start_waiting_jobs_tests {
         // Reclaim it: the re-queue path deliberately does not free the child.
         // SAFETY: nothing else owns `c`, and the chain is dropped with the ctx.
         unsafe { drop(Box::from_raw(c)) };
+    }
+
+    /// Called directly, the load-limit path reports `false`, marks the target
+    /// running, clears the remote bit, and pushes the child onto the front of
+    /// the existing waiting chain (linking it to the previous head).
+    #[test]
+    fn start_waiting_job_requeues_in_front_of_existing_chain() {
+        let ctx = test_ctx();
+        let file = ctx.filenodes.intern(FileNode::new(b"postponed\0".to_vec()));
+        let earlier = boxed_child(file);
+        let c = boxed_child(file);
+        ctx.waiting_jobs.0.set(earlier);
+        ctx.job_slots_used.0.fetch_add(1, Ordering::Relaxed);
+        ctx.options.max_load_average.set(0.0);
+
+        // SAFETY: `c` is a live child owned by this test and on no chain yet.
+        let started = unsafe { super::start_waiting_job(&ctx, c) }.expect("re-queue cannot fail");
+
+        assert!(!started, "a load-limited job is not started");
+        assert_eq!(ctx.waiting_jobs.0.get(), c, "new head is the re-queued job");
+        // SAFETY: both children are still owned by this test; nothing freed them.
+        let (child, _earlier) = unsafe { (Box::from_raw(c), Box::from_raw(earlier)) };
+        assert_eq!(child.next, earlier, "re-queued job links to the old head");
+        assert_eq!(child.remote(), 0);
+        assert_eq!(
+            super::file_command_state_entry(&ctx, file, 0),
+            crate::file::CommandState::Running
+        );
     }
 }
 
