@@ -165,21 +165,16 @@ fn vpath_lookup(
     buf.push(0);
     // SAFETY: NUL-terminated name; the out-params are all null (we only want the
     // resolved name). `vpath_search` is name-based.
-    let p = unsafe {
+    let found = unsafe {
         vpath_search(
             ctx,
             buf.as_ptr().cast(),
-            ::core::ptr::null_mut::<uintmax_t>(),
-            ::core::ptr::null_mut::<::core::ffi::c_uint>(),
-            ::core::ptr::null_mut::<::core::ffi::c_uint>(),
+            ::core::ptr::null_mut(),
+            ::core::ptr::null_mut(),
+            ::core::ptr::null_mut(),
         )
     }?;
-    Ok(if p.is_null() {
-        None
-    } else {
-        // SAFETY: non-null NUL-terminated string from vpath_search.
-        Some(unsafe { ::core::ffi::CStr::from_ptr(p).to_bytes().to_vec() })
-    })
+    Ok(found.map(|name| name.to_bytes().to_vec()))
 }
 
 /// Search the implicit-rule database for a rule that can build `file`,
@@ -1176,6 +1171,77 @@ mod streq_tests {
         assert!(!streq(b"foo.o", b"bar.o"));
         assert!(!streq(b"foo", b"foobar"));
         assert!(!streq(b"", b"x"));
+    }
+}
+
+#[cfg(test)]
+mod vpath_lookup_unsafe_oracle {
+    use {super::*, std::ffi::CString};
+
+    /// Pre-conversion implementation, preserved as a differential oracle: it
+    /// reads the resolved name back through a raw `CStr::from_ptr`. Adapted
+    /// only to the new `Option<&CStr>` return of `vpath_search`, which it
+    /// lowers straight back to the nullable pointer the original consumed.
+    fn vpath_lookup_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: &[u8],
+    ) -> Result<Option<Vec<u8>>, crate::build_result::BuildError> {
+        let mut buf = name.to_vec();
+        buf.push(0);
+        let p = unsafe {
+            vpath_search(
+                ctx,
+                buf.as_ptr().cast(),
+                ::core::ptr::null_mut::<uintmax_t>(),
+                ::core::ptr::null_mut::<::core::ffi::c_uint>(),
+                ::core::ptr::null_mut::<::core::ffi::c_uint>(),
+            )
+        }?
+        .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
+        Ok(if p.is_null() {
+            None
+        } else {
+            Some(unsafe { ::core::ffi::CStr::from_ptr(p).to_bytes().to_vec() })
+        })
+    }
+
+    fn both(ctx: &crate::execctx::ExecContext, name: &[u8]) -> Option<Vec<u8>> {
+        let safe = vpath_lookup(ctx, name).expect("vpath_lookup failed");
+        let oracle = vpath_lookup_oracle(ctx, name).expect("oracle failed");
+        assert_eq!(safe, oracle, "name {:?}", String::from_utf8_lossy(name));
+        safe
+    }
+
+    /// With no vpaths configured nothing resolves, absolute or relative.
+    #[test]
+    fn no_vpaths_resolves_nothing() {
+        let ctx = crate::execctx::ExecContext::default();
+        assert_eq!(both(&ctx, b"foo.c"), None);
+        assert_eq!(both(&ctx, b"/abs/foo.c"), None);
+    }
+
+    /// A `vpath %.vlk <dir>` directive resolves an existing file into `<dir>`,
+    /// and leaves misses, non-matching patterns and absolute names alone.
+    #[test]
+    fn pattern_vpath_resolves_existing_file() {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let dir = std::env::temp_dir().join(format!("vpath_lookup_oracle_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hit.vlk"), b"").unwrap();
+        let pattern = CString::new("%.vlk").unwrap();
+        let dirpath = CString::new(dir.to_str().unwrap()).unwrap();
+        unsafe {
+            crate::vpath::construct_vpath_list(&ctx, pattern.into_raw(), dirpath.into_raw())
+                .unwrap();
+        }
+        let mut want = dir.to_str().unwrap().as_bytes().to_vec();
+        want.extend_from_slice(b"/hit.vlk");
+        assert_eq!(both(&ctx, b"hit.vlk"), Some(want));
+        assert_eq!(both(&ctx, b"miss.vlk"), None);
+        assert_eq!(both(&ctx, b"hit.other"), None);
+        assert_eq!(both(&ctx, b"/hit.vlk"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

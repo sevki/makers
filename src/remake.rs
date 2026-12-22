@@ -2177,7 +2177,8 @@ pub fn f_mtime(
                     ::core::ptr::null_mut::<::core::ffi::c_uint>(),
                     ::core::ptr::null_mut::<::core::ffi::c_uint>(),
                 )
-            }?;
+            }?
+            .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
             let is_lib = name.len() >= 2 && name[0] == b'-' && name[1] == b'l';
             if !name_0.is_null()
                 || is_lib && {
@@ -2541,7 +2542,8 @@ unsafe fn library_search(
                     },
                     &raw mut vpath_index,
                     &raw mut path_index,
-                )?;
+                )?
+                .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
                 if !f.is_null()
                     && (file.is_null()
                         || vpath_index < best_vpath
