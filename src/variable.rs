@@ -3552,6 +3552,7 @@ mod do_variable_definition_tests {
                 c"first".as_ptr(),
                 assignment(true),
             ).expect("first ?= rejected");
+            assert!(!first.is_null());
             assert_eq!(core::ffi::CStr::from_ptr((*first).value), c"first");
             assert_eq!((*first).conditional(), 1);
 
@@ -3562,6 +3563,7 @@ mod do_variable_definition_tests {
                 c"second".as_ptr(),
                 assignment(true),
             ).expect("second ?= rejected");
+            assert!(!second.is_null());
             assert_eq!(second, first, "?= hands back the existing variable");
             assert_eq!(core::ffi::CStr::from_ptr((*second).value), c"first");
 
@@ -3572,6 +3574,7 @@ mod do_variable_definition_tests {
                 c"third".as_ptr(),
                 assignment(false),
             ).expect("= rejected");
+            assert!(!third.is_null());
             assert_eq!(core::ffi::CStr::from_ptr((*third).value), c"third");
             assert_eq!((*third).conditional(), 0);
         }
