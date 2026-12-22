@@ -166,27 +166,21 @@ unsafe fn vpath_chain_from_expansion(
     // The expansion lives in a mutable buffer that construct_vpath_list may
     // overwrite in place; view it (plus its NUL) as a byte slice.
     let len = strlen(p);
-    let buf = ::core::slice::from_raw_parts_mut(p as *mut u8, len + 1);
+    let buf = ::core::slice::from_raw_parts_mut(p.cast::<u8>(), len + 1);
     // Skip leading whitespace; an all-whitespace (or empty) value is ignored.
-    let start = buf[..len]
-        .iter()
-        .position(|&c| !stop_set(c, MAP_SPACE))
-        .unwrap_or(len);
-    if start == len {
+    let Some(start) = buf[..len].iter().position(|&c| !stop_set(c, MAP_SPACE)) else {
         return Ok(None);
-    }
-    let saved = ctx.vpaths.0.get();
-    ctx.vpaths.0.set(null_mut());
+    };
+    let saved = ctx.vpaths.0.replace(null_mut());
     let mut pattern = *b"%\0";
     // The saved chain is restored before a rejection escapes, so a refused
     // `dir_name` never leaves the module's vpath list swapped out.
     let built = construct_vpath_list(
         ctx,
-        pattern.as_mut_ptr() as *mut c_char,
-        buf[start..].as_mut_ptr() as *mut c_char,
+        pattern.as_mut_ptr().cast::<c_char>(),
+        buf[start..].as_mut_ptr().cast::<c_char>(),
     );
-    let list = ctx.vpaths.0.get();
-    ctx.vpaths.0.set(saved);
+    let list = ctx.vpaths.0.replace(saved);
     built?;
     Ok(Some(list))
 }
@@ -825,5 +819,41 @@ mod vpath_variable_rejection_tests {
             );
             assert!(build_vpath_lists(&ctx).is_ok());
         }
+    }
+
+    /// `vpath_chain_from_expansion` skips leading whitespace, ignores blank
+    /// values, and always leaves the directive-built `vpaths` chain in place.
+    #[test]
+    fn chain_from_expansion_skips_blanks_and_restores_chain() {
+        let ctx = fresh_ctx();
+        let sentinel = ::core::ptr::NonNull::<super::Vpath>::dangling().as_ptr();
+        ctx.vpaths.0.set(sentinel);
+        let mut blank = *b" \t \0";
+        let mut empty = *b"\0";
+        let mut dirs = *b"  src:include/\0";
+        // SAFETY: NUL-terminated local buffers; single-threaded fresh context.
+        unsafe {
+            for buf in [&mut blank[..], &mut empty[..]] {
+                assert!(
+                    super::vpath_chain_from_expansion(&ctx, buf.as_mut_ptr().cast())
+                        .expect("well-formed")
+                        .is_none()
+                );
+                assert_eq!(ctx.vpaths.0.get(), sentinel);
+            }
+            let list = super::vpath_chain_from_expansion(&ctx, dirs.as_mut_ptr().cast())
+                .expect("well-formed")
+                .expect("a real search path yields a chain");
+            assert_eq!(ctx.vpaths.0.get(), sentinel, "saved chain restored");
+            assert_eq!((*list).npaths, 2);
+            assert_eq!((*list).maxlen, b"include".len());
+            assert!((*list).next.is_null());
+            assert_eq!(
+                ::core::ffi::CStr::from_ptr((*list).pattern).to_bytes(),
+                b"%"
+            );
+        }
+        // The sentinel is never dereferenced; drop it before `ctx` goes away.
+        ctx.vpaths.0.set(::core::ptr::null_mut());
     }
 }
