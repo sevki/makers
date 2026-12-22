@@ -1867,11 +1867,17 @@ fn chdir_path(dir: &::std::path::Path) -> i32 {
     match ::std::env::set_current_dir(dir) {
         Ok(()) => 0,
         Err(e) => {
-            // SAFETY: `__errno_location` returns this thread's valid errno slot.
-            unsafe { *__errno_location() = e.raw_os_error().unwrap_or(0) };
+            set_errno(e.raw_os_error().unwrap_or(0));
             -1
         }
     }
+}
+
+/// Store `code` in this thread's errno, for callers that report through
+/// perror-style paths.
+fn set_errno(code: i32) {
+    // SAFETY: `__errno_location` returns this thread's valid errno slot.
+    unsafe { *__errno_location() = code };
 }
 
 /// `basename(argv[0])` the way startup derives the program name: everything
@@ -1936,36 +1942,32 @@ mod cwd_buffer_path_tests {
     }
 }
 
-/// getcwd(3) via `std::env::current_dir`, copied into the fixed buffer the
-/// callers keep long-lived pointers into. Returns false with errno set on
-/// failure — including ERANGE when the path cannot fit, as getcwd did.
-/// # Safety
-/// `buf` must be valid for writes of `size` bytes.
-unsafe fn getcwd_into(buf: *mut ::core::ffi::c_char, size: usize) -> bool {
+/// getcwd(3) via `std::env::current_dir`, copied NUL-terminated into `buf`
+/// (the fixed buffer the callers keep long-lived pointers into). Returns
+/// false with errno set on failure — including ERANGE when the path plus its
+/// terminator cannot fit, as getcwd did; `buf` is left untouched then.
+fn getcwd_into(buf: &mut [::core::ffi::c_char]) -> bool {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
     #[cfg(target_os = "wasi")]
     use std::os::wasi::ffi::OsStrExt;
-    match ::std::env::current_dir() {
+    let errno = match ::std::env::current_dir() {
         Ok(p) => {
-            let b = p.as_os_str().as_bytes();
-            if b.len() + 1 > size {
-                *__errno_location() = libc::ERANGE;
-                return false;
+            let path = p.as_os_str().as_bytes();
+            match buf.get_mut(..=path.len()) {
+                Some(dst) => {
+                    for (d, &s) in dst.iter_mut().zip(path.iter().chain(&[0])) {
+                        *d = ::core::ffi::c_char::from_ne_bytes([s]);
+                    }
+                    return true;
+                }
+                None => libc::ERANGE,
             }
-            ::core::ptr::copy_nonoverlapping(
-                b.as_ptr() as *const ::core::ffi::c_char,
-                buf,
-                b.len(),
-            );
-            *buf.add(b.len()) = 0;
-            true
         }
-        Err(e) => {
-            *__errno_location() = e.raw_os_error().unwrap_or(0);
-            false
-        }
-    }
+        Err(e) => e.raw_os_error().unwrap_or(0),
+    };
+    set_errno(errno);
+    false
 }
 
 /// # Safety
@@ -2062,10 +2064,7 @@ pub unsafe fn main_0(
     }
     initialize_global_hash_tables(&ctx);
     get_tmpdir(&ctx);
-    if !getcwd_into(
-        &raw mut current_directory as *mut ::core::ffi::c_char,
-        GET_PATH_MAX as usize,
-    ) {
+    if !getcwd_into(&mut current_directory[..GET_PATH_MAX as usize]) {
         perror_with_name(
             &ctx,
             b"getcwd\0" as *const u8 as *const ::core::ffi::c_char,
@@ -2419,10 +2418,7 @@ pub unsafe fn main_0(
         }
     }
     if !options.directories.borrow().is_empty() {
-        if !getcwd_into(
-            &raw mut current_directory as *mut ::core::ffi::c_char,
-            GET_PATH_MAX as usize,
-        ) {
+        if !getcwd_into(&mut current_directory[..GET_PATH_MAX as usize]) {
             perror_with_name(
                 &ctx,
                 b"getcwd\0" as *const u8 as *const ::core::ffi::c_char,
@@ -6225,6 +6221,72 @@ mod program_basename_tests {
         }
         assert_eq!(program_basename(b"/usr/bin/make"), b"make");
         assert_eq!(program_basename(b"dir/"), b"");
+    }
+}
+
+/// `getcwd_into` against the raw-pointer implementation it replaced, kept
+/// here verbatim as the oracle.
+#[cfg(test)]
+mod getcwd_into_tests {
+    use super::{__errno_location, cwd_buffer_path, getcwd_into};
+    use ::core::ffi::c_char;
+
+    /// # Safety
+    /// `buf` must be valid for writes of `size` bytes.
+    unsafe fn getcwd_into_unsafe_oracle(buf: *mut c_char, size: usize) -> bool {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(target_os = "wasi")]
+        use std::os::wasi::ffi::OsStrExt;
+        match ::std::env::current_dir() {
+            Ok(p) => {
+                let b = p.as_os_str().as_bytes();
+                if b.len() + 1 > size {
+                    *__errno_location() = libc::ERANGE;
+                    return false;
+                }
+                ::core::ptr::copy_nonoverlapping(b.as_ptr() as *const c_char, buf, b.len());
+                *buf.add(b.len()) = 0;
+                true
+            }
+            Err(e) => {
+                *__errno_location() = e.raw_os_error().unwrap_or(0);
+                false
+            }
+        }
+    }
+
+    fn errno() -> i32 {
+        // SAFETY: `__errno_location` returns this thread's valid errno slot.
+        unsafe { *__errno_location() }
+    }
+
+    #[test]
+    fn matches_the_raw_pointer_oracle() {
+        let cwd_len = std::env::current_dir().unwrap().as_os_str().len();
+        // Too small, exactly fitting (path + NUL), one short, and roomy.
+        for size in [0, 1, cwd_len, cwd_len + 1, cwd_len + 2, 4096] {
+            let mut new = vec![0x55 as c_char; size];
+            let mut old = vec![0x55 as c_char; size];
+            // SAFETY: `__errno_location` returns this thread's valid errno slot.
+            unsafe { *__errno_location() = 0 };
+            let new_ok = getcwd_into(&mut new);
+            let new_errno = errno();
+            // SAFETY: `__errno_location` returns this thread's valid errno slot.
+            unsafe { *__errno_location() = 0 };
+            // SAFETY: `old` is valid for writes of `size` bytes.
+            let old_ok = unsafe { getcwd_into_unsafe_oracle(old.as_mut_ptr(), size) };
+            let old_errno = errno();
+            assert_eq!(new_ok, old_ok, "size = {size}");
+            assert_eq!(new_errno, old_errno, "size = {size}");
+            assert_eq!(new, old, "size = {size}");
+            assert_eq!(new_ok, size > cwd_len, "size = {size}");
+            if new_ok {
+                assert_eq!(cwd_buffer_path(&new), std::env::current_dir().unwrap());
+            } else {
+                assert_eq!(new_errno, libc::ERANGE);
+            }
+        }
     }
 }
 
