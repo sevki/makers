@@ -1621,54 +1621,47 @@ pub unsafe fn start_waiting_job(
 }
 /// Fold one unescaped backslash-newline (and the whitespace around it) inside a
 /// `$(...)`/`${...}` reference to a single space — or, when the backslash is
-/// itself escaped, copy it through verbatim. `ref_0` marks the start of the
-/// reference body and `outref` its first written byte (bounding the trailing-
-/// whitespace rewind). Returns the advanced `(out, in_0)` write/read cursors.
+/// itself escaped, copy it through verbatim.
 ///
-/// # Safety
-///
-/// Cursors must point within one writable, NUL-terminated recipe-line buffer,
-/// with `in_0` at a `\`-`\n` pair; `ref_0`/`outref` bound the current reference.
-unsafe fn fold_ref_continuation(
-    mut out: *mut ::core::ffi::c_char,
-    mut in_0: *mut ::core::ffi::c_char,
-    ref_0: *mut ::core::ffi::c_char,
-    outref: *mut ::core::ffi::c_char,
-) -> (*mut ::core::ffi::c_char, *mut ::core::ffi::c_char) {
-    let mut quoted: i32 = 0;
-    let mut p: *mut ::core::ffi::c_char = in_0.offset(-(1_i32 as isize));
-    while p > ref_0 && *p as i32 == '\\' as i32 {
-        quoted = (quoted == 0) as i32;
-        p = p.offset(-1_i32 as isize);
-    }
-    if quoted != 0 {
-        let fresh2 = in_0;
-        in_0 = in_0.offset(1_i32 as isize);
-        let fresh3 = out;
-        out = out.offset(1_i32 as isize);
-        *fresh3 = *fresh2;
+/// `line` starts at the reference's first written byte (so the trailing-
+/// whitespace rewind of `out` stops at index 0) and runs through the line's
+/// NUL terminator. `body_start` is the index of the first byte of the reference
+/// body, bounding the backward scan for escaping backslashes; `in_0` is the
+/// index of the `\` of a `\`-`\n` pair and `out` the write cursor (`out <=
+/// in_0`). Returns the advanced `(out, in_0)` write/read indices.
+fn fold_ref_continuation(
+    line: &mut [u8],
+    mut out: usize,
+    mut in_0: usize,
+    body_start: usize,
+) -> (usize, usize) {
+    const MAP_BLANK: u16 = 0x2;
+    const MAP_NEWLINE: u16 = 0x4;
+    let has_class = |b: u8, mask: u16| stopchar_map()[usize::from(b)] & mask != 0;
+
+    // The backslash at `in_0` is escaped when an odd number of further
+    // backslashes immediately precede it inside the reference body.
+    let preceding = line[body_start..in_0]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    if preceding % 2 == 1 {
+        line[out] = line[in_0];
+        (out + 1, in_0 + 1)
     } else {
-        in_0 = in_0.offset(2_i32 as isize);
-        while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-            .offset(*in_0 as ::core::ffi::c_uchar as isize) as i32
-            & (0x2_i32 | 0x4_i32)
-            != 0
-        {
-            in_0 = in_0.offset(1_i32 as isize);
+        in_0 += 2;
+        // The NUL terminator is neither blank nor newline, so this stops
+        // inside `line`.
+        while has_class(line[in_0], MAP_BLANK | MAP_NEWLINE) {
+            in_0 += 1;
         }
-        while out > outref
-            && *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-                .offset(*out.offset(-1_i32 as isize) as ::core::ffi::c_uchar as isize) as i32
-                & 0x2_i32
-                != 0
-        {
-            out = out.offset(-1_i32 as isize);
+        while out > 0 && has_class(line[out - 1], MAP_BLANK) {
+            out -= 1;
         }
-        let fresh4 = out;
-        out = out.offset(1_i32 as isize);
-        *fresh4 = ' ' as i32 as ::core::ffi::c_char;
+        line[out] = b' ';
+        (out + 1, in_0)
     }
-    (out, in_0)
 }
 
 /// Collapse one `$(...)`/`${...}` reference body in place. `ref_0` points just
@@ -1700,7 +1693,19 @@ unsafe fn collapse_one_ref(
     let mut count: i32 = 0;
     while *in_0 as i32 != 0 {
         if *in_0 as i32 == '\\' as i32 && *in_0.offset(1_i32 as isize) as i32 == '\n' as i32 {
-            (out, in_0) = fold_ref_continuation(out, in_0, ref_0, outref);
+            // `outref..=NUL` is one writable, NUL-terminated span: every byte
+            // before the line's terminator is non-NUL (copies and folds only
+            // ever write non-NUL bytes), and `outref <= ref_0 + 1 <= in_0`.
+            let len = ::core::ffi::CStr::from_ptr(outref).count_bytes() + 1;
+            let line = std::slice::from_raw_parts_mut(outref.cast::<u8>(), len);
+            let (o, i) = fold_ref_continuation(
+                line,
+                out.addr() - outref.addr(),
+                in_0.addr() - outref.addr(),
+                ref_0.addr() + 1 - outref.addr(),
+            );
+            out = outref.wrapping_add(o);
+            in_0 = outref.wrapping_add(i);
         } else {
             if *in_0 as i32 == closeparen as i32 && {
                 count -= 1;
@@ -3770,6 +3775,101 @@ mod collapse_dollar_refs_tests {
     #[test]
     fn reference_without_continuation_unchanged() {
         assert_eq!(collapse("$(subst a,b,$(x))"), "$(subst a,b,$(x))");
+    }
+
+    /// Original c2rust raw-pointer implementation of `fold_ref_continuation`,
+    /// preserved verbatim as a differential oracle.
+    unsafe fn fold_ref_continuation_unsafe_oracle(
+        mut out: *mut ::core::ffi::c_char,
+        mut in_0: *mut ::core::ffi::c_char,
+        ref_0: *mut ::core::ffi::c_char,
+        outref: *mut ::core::ffi::c_char,
+    ) -> (*mut ::core::ffi::c_char, *mut ::core::ffi::c_char) {
+        let mut quoted: i32 = 0;
+        let mut p: *mut ::core::ffi::c_char = in_0.offset(-(1_i32 as isize));
+        while p > ref_0 && *p as i32 == '\\' as i32 {
+            quoted = (quoted == 0) as i32;
+            p = p.offset(-1_i32 as isize);
+        }
+        if quoted != 0 {
+            let fresh2 = in_0;
+            in_0 = in_0.offset(1_i32 as isize);
+            let fresh3 = out;
+            out = out.offset(1_i32 as isize);
+            *fresh3 = *fresh2;
+        } else {
+            in_0 = in_0.offset(2_i32 as isize);
+            while *(crate::entry::stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
+                .offset(*in_0 as ::core::ffi::c_uchar as isize) as i32
+                & (0x2_i32 | 0x4_i32)
+                != 0
+            {
+                in_0 = in_0.offset(1_i32 as isize);
+            }
+            while out > outref
+                && *(crate::entry::stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
+                    .offset(*out.offset(-1_i32 as isize) as ::core::ffi::c_uchar as isize) as i32
+                    & 0x2_i32
+                    != 0
+            {
+                out = out.offset(-1_i32 as isize);
+            }
+            let fresh4 = out;
+            out = out.offset(1_i32 as isize);
+            *fresh4 = ' ' as i32 as ::core::ffi::c_char;
+        }
+        (out, in_0)
+    }
+
+    /// Drive the safe `fold_ref_continuation` and the preserved oracle over the
+    /// same buffer state and assert identical bytes and cursors. Indices are
+    /// absolute into `input`: `ref_0` is the opening paren, `outref` the
+    /// reference's first written byte, `out` the write cursor and `in_0` the
+    /// `\` of the `\`-`\n` pair.
+    fn check_fold(input: &str, ref_0: usize, outref: usize, out: usize, in_0: usize) {
+        let mut safe: Vec<u8> = input.bytes().chain(std::iter::once(0)).collect();
+        let mut oracle = safe.clone();
+        let (o, i) = super::fold_ref_continuation(
+            &mut safe[outref..],
+            out - outref,
+            in_0 - outref,
+            ref_0 + 1 - outref,
+        );
+        let base = oracle.as_mut_ptr().cast::<::core::ffi::c_char>();
+        let (oo, oi) = unsafe {
+            let (po, pi) = fold_ref_continuation_unsafe_oracle(
+                base.add(out),
+                base.add(in_0),
+                base.add(ref_0),
+                base.add(outref),
+            );
+            (po.offset_from(base), pi.offset_from(base))
+        };
+        assert_eq!(safe, oracle, "buffer mismatch for {input:?}");
+        assert_eq!(
+            (o + outref, i + outref),
+            (usize::try_from(oo).unwrap(), usize::try_from(oi).unwrap()),
+            "cursor mismatch for {input:?}"
+        );
+    }
+
+    #[test]
+    fn fold_ref_continuation_matches_oracle() {
+        crate::entry::initialize_stopchar_map();
+        // Plain fold, no compaction gap (out == in).
+        check_fold("$(foo \\\n   bar)", 1, 2, 6, 6);
+        // Fold with trailing blanks before the backslash rewound.
+        check_fold("$(foo   \\\n\t bar)", 1, 2, 8, 8);
+        // Escaped backslash (one preceding `\`) is copied through.
+        check_fold("$(a\\\\\nb)", 1, 2, 4, 4);
+        // Two preceding backslashes: the continuation is live again.
+        check_fold("$(a\\\\\\\nb)", 1, 2, 5, 5);
+        // Backslash run reaching the body start stops at `ref_0`.
+        check_fold("$(\\\\\nx)", 1, 2, 3, 3);
+        // Compaction gap: out lags in, rewind stops at outref.
+        check_fold("xx$(  \\\n y)", 3, 2, 3, 6);
+        // Continuation followed directly by the terminator.
+        check_fold("$(a \\\n", 1, 2, 4, 4);
     }
 }
 
