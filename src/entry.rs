@@ -24,7 +24,7 @@ use {
     },
     libc::{
         self, __errno_location, _exit, atof, free, isatty, putenv, setlocale, sprintf, strchr,
-        strcmp, strerror, tolower,
+        strcmp, strerror,
     },
     std::sync::atomic::Ordering,
 };
@@ -1659,11 +1659,13 @@ pub extern "C" fn debug_signal_handler(_sig: i32) {
         set_db_level(ctx, next);
     });
 }
-/// # Safety
+/// Fold the `-d`/`--trace`/`--debug=SPEC` options into the context's debug
+/// level.
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn decode_debug_flags(
+/// Each `--debug` spec is a comma/space separated list of words; only the
+/// first letter of each word (case-insensitive) is significant. An unknown
+/// letter is a fatal error reporting the rest of the spec from that word on.
+pub fn decode_debug_flags(
     ctx: &crate::execctx::ExecContext,
     options: &Options,
 ) -> Result<(), crate::build_result::BuildError> {
@@ -1673,64 +1675,39 @@ pub unsafe fn decode_debug_flags(
     if options.trace.get() {
         set_db_level(ctx, db_level(ctx) | DB_PRINT | DB_WHY);
     }
-    {
-        let db_flags = options.db_flags.borrow();
-        for entry in db_flags.iter() {
-            let mut p: *const ::core::ffi::c_char = entry.as_ptr();
-            loop {
-                match tolower(*p.offset(0_i32 as isize) as i32) {
-                    97 => {
-                        set_db_level(ctx, db_level(ctx) | DB_ALL);
-                    }
-                    98 => {
-                        set_db_level(ctx, db_level(ctx) | DB_BASIC);
-                    }
-                    105 => {
-                        set_db_level(ctx, db_level(ctx) | DB_BASIC | DB_IMPLICIT);
-                    }
-                    106 => {
-                        set_db_level(ctx, db_level(ctx) | DB_JOBS);
-                    }
-                    109 => {
-                        set_db_level(ctx, db_level(ctx) | DB_BASIC | DB_MAKEFILES);
-                    }
-                    110 => {
-                        set_db_level(ctx, 0);
-                    }
-                    112 => {
-                        set_db_level(ctx, db_level(ctx) | DB_PRINT);
-                    }
-                    118 => {
-                        set_db_level(ctx, db_level(ctx) | DB_BASIC | DB_VERBOSE);
-                    }
-                    119 => {
-                        set_db_level(ctx, db_level(ctx) | DB_WHY);
-                    }
-                    _ => {
-                        return Err(fatal_err(
-                            ctx,
-                            ::core::ptr::null_mut::<Floc>(),
-                            strlen(p) as size_t,
-                            b"unknown debug level specification '%s'\0"
-                                as *const u8 as *const ::core::ffi::c_char,
-                            &[FmtArg::Str((p) as *const ::core::ffi::c_char)],
-                        ));
-                    }
+    for entry in options.db_flags.borrow().iter() {
+        let spec = entry.as_bytes();
+        let mut pos = 0;
+        loop {
+            // An empty spec has no first word; `0` matches nothing below.
+            let level = match spec.get(pos).map_or(0, u8::to_ascii_lowercase) {
+                b'a' => db_level(ctx) | DB_ALL,
+                b'b' => db_level(ctx) | DB_BASIC,
+                b'i' => db_level(ctx) | DB_BASIC | DB_IMPLICIT,
+                b'j' => db_level(ctx) | DB_JOBS,
+                b'm' => db_level(ctx) | DB_BASIC | DB_MAKEFILES,
+                b'n' => DB_NONE,
+                b'p' => db_level(ctx) | DB_PRINT,
+                b'v' => db_level(ctx) | DB_BASIC | DB_VERBOSE,
+                b'w' => db_level(ctx) | DB_WHY,
+                _ => {
+                    let rest = String::from_utf8_lossy(spec.get(pos..).unwrap_or_default());
+                    return Err(crate::output::msg::fatal_err(
+                        ctx,
+                        None,
+                        &format!("unknown debug level specification '{rest}'"),
+                    ));
                 }
-                loop {
-                    p = p.offset(1_i32 as isize);
-                    if !(*p as i32 != 0) {
-                        break;
-                    }
-                    if !(*p as i32 == ',' as i32 || *p as i32 == ' ' as i32) {
-                        continue;
-                    }
-                    p = p.offset(1_i32 as isize);
-                    break;
-                }
-                if *p as i32 == 0 {
-                    break;
-                }
+            };
+            set_db_level(ctx, level);
+            // Skip the rest of this word and the single separator after it.
+            let after_letter = spec.get(pos + 1..).unwrap_or_default();
+            match after_letter.iter().position(|&b| b == b',' || b == b' ') {
+                Some(sep) => pos += sep + 2,
+                None => break,
+            }
+            if pos >= spec.len() {
+                break;
             }
         }
     }
@@ -7455,6 +7432,159 @@ mod decode_switches_clap_vs_getopt_tests {
     }
 }
 
+/// The pre-cleanup raw-pointer `decode_debug_flags`, kept verbatim as a
+/// differential oracle for the safe slice-based rewrite.
+#[cfg(test)]
+mod decode_debug_flags_oracle {
+    use {
+        super::*,
+        crate::{build_result::BuildError, execctx::ExecContext},
+        libc::tolower,
+    };
+
+    unsafe fn decode_debug_flags_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        options: &Options,
+    ) -> Result<(), crate::build_result::BuildError> {
+        if options.debug_flag.get() {
+            set_db_level(ctx, DB_ALL);
+        }
+        if options.trace.get() {
+            set_db_level(ctx, db_level(ctx) | DB_PRINT | DB_WHY);
+        }
+        {
+            let db_flags = options.db_flags.borrow();
+            for entry in db_flags.iter() {
+                let mut p: *const ::core::ffi::c_char = entry.as_ptr();
+                loop {
+                    match tolower(*p.offset(0_i32 as isize) as i32) {
+                        97 => {
+                            set_db_level(ctx, db_level(ctx) | DB_ALL);
+                        }
+                        98 => {
+                            set_db_level(ctx, db_level(ctx) | DB_BASIC);
+                        }
+                        105 => {
+                            set_db_level(ctx, db_level(ctx) | DB_BASIC | DB_IMPLICIT);
+                        }
+                        106 => {
+                            set_db_level(ctx, db_level(ctx) | DB_JOBS);
+                        }
+                        109 => {
+                            set_db_level(ctx, db_level(ctx) | DB_BASIC | DB_MAKEFILES);
+                        }
+                        110 => {
+                            set_db_level(ctx, 0);
+                        }
+                        112 => {
+                            set_db_level(ctx, db_level(ctx) | DB_PRINT);
+                        }
+                        118 => {
+                            set_db_level(ctx, db_level(ctx) | DB_BASIC | DB_VERBOSE);
+                        }
+                        119 => {
+                            set_db_level(ctx, db_level(ctx) | DB_WHY);
+                        }
+                        _ => {
+                            return Err(fatal_err(
+                                ctx,
+                                ::core::ptr::null_mut::<Floc>(),
+                                strlen(p) as size_t,
+                                b"unknown debug level specification '%s'\0"
+                                    as *const u8 as *const ::core::ffi::c_char,
+                                &[FmtArg::Str((p) as *const ::core::ffi::c_char)],
+                            ));
+                        }
+                    }
+                    loop {
+                        p = p.offset(1_i32 as isize);
+                        if !(*p as i32 != 0) {
+                            break;
+                        }
+                        if !(*p as i32 == ',' as i32 || *p as i32 == ' ' as i32) {
+                            continue;
+                        }
+                        p = p.offset(1_i32 as isize);
+                        break;
+                    }
+                    if *p as i32 == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if db_level(ctx) != 0 {
+            options.verify.set(true);
+        }
+        if db_level(ctx) == 0 {
+            options.debug_flag.set(false);
+        }
+        Ok(())
+    }
+
+    type Outcome = (Result<(), BuildError>, i32, bool, bool);
+
+    fn run(specs: &[&str], debug: bool, trace: bool, oracle: bool) -> Outcome {
+        let _ctx = install_default_exec_context_for_test();
+        let ctx = ExecContext::default();
+        let options = Options::new();
+        options.debug_flag.set(debug);
+        options.trace.set(trace);
+        for s in specs {
+            options
+                .db_flags
+                .borrow_mut()
+                .push(::std::ffi::CString::new(*s).unwrap());
+        }
+        let r = if oracle {
+            // SAFETY: every `db_flags` entry is a live NUL-terminated
+            // `CString`, and `ctx` is a valid context.
+            unsafe { decode_debug_flags_unsafe_oracle(&ctx, &options) }
+        } else {
+            decode_debug_flags(&ctx, &options)
+        };
+        (
+            r,
+            db_level(&ctx),
+            options.verify.get(),
+            options.debug_flag.get(),
+        )
+    }
+
+    #[test]
+    fn safe_matches_unsafe_oracle() {
+        let cases: &[&[&str]] = &[
+            &[],
+            &[""],
+            &["a"],
+            &["basic"],
+            &["B,I"],
+            &["j m"],
+            &["jobs,makefiles verbose"],
+            &["v,n"],
+            &["n,w"],
+            &["p,"],
+            &["b,,i"],
+            &["b, i"],
+            &["b,zzz"],
+            &["why", "print"],
+            &["a", "none"],
+            &["x"],
+            &["implicit,"],
+            &[",b"],
+        ];
+        for specs in cases {
+            for (debug, trace) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(
+                    run(specs, debug, trace, false),
+                    run(specs, debug, trace, true),
+                    "specs {specs:?} debug={debug} trace={trace}"
+                );
+            }
+        }
+    }
+}
+
 /// The switch-decoding fatals that used to end the process now come back as
 /// [`BuildError`](crate::build_result::BuildError), so they are reachable from
 /// a unit test for the first time (#432 Phase B, #442). Each case asserts both
@@ -7479,9 +7609,7 @@ mod decode_switches_error_paths {
             .db_flags
             .borrow_mut()
             .push(::std::ffi::CString::new("zzz").unwrap());
-        // SAFETY: `decode_debug_flags` reads `options.db_flags`, whose entries
-        // are live NUL-terminated `CString`s, and needs a valid `&ExecContext`.
-        let r = unsafe { decode_debug_flags(&ctx, &options) };
+        let r = decode_debug_flags(&ctx, &options);
         assert_eq!(r, Err(BuildError::Failure));
     }
 
@@ -7495,8 +7623,7 @@ mod decode_switches_error_paths {
                 .db_flags
                 .borrow_mut()
                 .push(::std::ffi::CString::new(level).unwrap());
-            // SAFETY: as above.
-            let r = unsafe { decode_debug_flags(&ctx, &options) };
+            let r = decode_debug_flags(&ctx, &options);
             assert_eq!(r, Ok(()), "debug level {level:?} should be accepted");
         }
     }
