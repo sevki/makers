@@ -3723,51 +3723,39 @@ fn classify_textint(t: &[u8]) -> TextInt {
     }
 }
 
-/// # Safety
-///
-/// C-style API operating on raw pointers; `number` and `msg` must be valid
-/// NUL-terminated strings and the out-parameters must be valid for writes.
-/// Returns [`BuildError`](crate::build_result::BuildError) on an empty or
-/// non-numeric value rather than ending the process; the sole caller
-/// (`func_intcmp`) propagates it out through the dispatch ABI (#432 Phase B,
-/// #442).
-unsafe fn parse_textint(
-    ctx: &crate::execctx::ExecContext,
-    number: *const ::core::ffi::c_char,
-    msg: *const ::core::ffi::c_char,
-    sign: *mut i32,
-    numstart: *mut *const ::core::ffi::c_char,
-) -> Result<*const ::core::ffi::c_char, crate::build_result::BuildError> {
-    let p: *const ::core::ffi::c_char = next_token(number);
-    let t = ::core::ffi::CStr::from_ptr(p).to_bytes();
+/// Parse a textual integer the way make's `parse_textint` does: skip leading
+/// `MAP_SPACE` whitespace (`next_token`), then classify the rest. On success
+/// returns the sign (`-1`/`0`/`+1`) and the significant digits (leading zeros
+/// stripped, empty for zero) as a sub-slice of `number`; on failure returns
+/// the [`TextInt`] diagnostic class (`Empty` or `NotNumeric`). Pure.
+fn parse_textint(number: &[u8]) -> Result<(i32, &[u8]), TextInt> {
+    let lead = number
+        .iter()
+        .position(|&c| !is_map_space(c))
+        .unwrap_or(number.len());
+    let t = &number[lead..];
     match classify_textint(t) {
-        TextInt::Empty => Err(fatal_err(
-            ctx,
-            ctx.expanding_var_floc(),
-            strlen(msg) as size_t,
-            b"%s: empty value\0" as *const u8 as *const ::core::ffi::c_char,
-            &[FmtArg::Str((msg) as *const ::core::ffi::c_char)],
-        )),
-        TextInt::NotNumeric => Err(fatal_err(
-            ctx,
-            ctx.expanding_var_floc(),
-            (strlen(msg) as size_t).wrapping_add(strlen(number) as size_t),
-            b"%s: '%s'\0" as *const u8 as *const ::core::ffi::c_char,
-            &[
-                FmtArg::Str((msg) as *const ::core::ffi::c_char),
-                FmtArg::Str((number) as *const ::core::ffi::c_char),
-            ],
-        )),
         TextInt::Parsed {
-            sign: s,
+            sign,
             num_start,
             num_end,
-        } => {
-            *sign = s;
-            *numstart = p.add(num_start);
-            Ok(p.add(num_end))
-        }
+        } => Ok((sign, &t[num_start..num_end])),
+        failure => Err(failure),
     }
+}
+
+/// Which optional result argument of `$(intcmp lhs,rhs[,lt[,eq[,gt]]])` to
+/// expand, as an index into the `n_extra` arguments after the two operands,
+/// or `None` when nothing is expanded. An omitted `gt` falls back to `eq`;
+/// an omitted `eq` expands to nothing. Pure.
+fn intcmp_branch(cmp: i32, n_extra: usize) -> Option<usize> {
+    let idx = match cmp.cmp(&0) {
+        ::core::cmp::Ordering::Less => 0,
+        ::core::cmp::Ordering::Equal => 1,
+        ::core::cmp::Ordering::Greater if n_extra >= 3 => 2,
+        ::core::cmp::Ordering::Greater => 1,
+    };
+    (idx < n_extra).then_some(idx)
 }
 /// Compare two integers parsed by `parse_textint`, given each one's sign
 /// (`-1`, `0`, or `+1`) and the byte span of its magnitude digits as the
@@ -3793,79 +3781,69 @@ fn compare_textint(lsign: i32, ldigits: &[u8], rsign: i32, rdigits: &[u8]) -> i3
     cmp
 }
 
+/// `$(intcmp lhs,rhs[,lt[,eq[,gt]]])`: compare two integers of arbitrary
+/// length; with no result arguments, echo the (normalised) value when equal.
+/// Rejects an empty or non-numeric operand with a fatal
+/// [`BuildError`](crate::build_result::BuildError).
+///
+/// # Safety
+///
+/// `argv` must be the dispatcher's NULL-terminated array of 2..=5
+/// NUL-terminated C strings, and `o` the current variable-buffer cursor.
 unsafe fn func_intcmp(
     ctx: &crate::execctx::ExecContext,
     mut o: *mut ::core::ffi::c_char,
-    mut argv: *mut *mut ::core::ffi::c_char,
-    mut _funcname: *const ::core::ffi::c_char,
+    argv: *mut *mut ::core::ffi::c_char,
+    _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut lsign: i32 = 0;
-    let mut rsign: i32 = 0;
-    let mut lnum: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
-    let mut rnum: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
-    let lhs_str = ExpandedArg::new(
-        ctx,
-        *argv.offset(0_i32 as isize),
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    )?;
-    let rhs_str = ExpandedArg::new(
-        ctx,
-        *argv.offset(1_i32 as isize),
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    )?;
-    let llim: *const ::core::ffi::c_char = parse_textint(
-        ctx,
-        lhs_str.as_ptr(),
-        b"non-numeric first argument to 'intcmp' function\0"
-            as *const u8 as *const ::core::ffi::c_char,
-        &raw mut lsign,
-        &raw mut lnum,
-    )?;
-    let rlim: *const ::core::ffi::c_char = parse_textint(
-        ctx,
-        rhs_str.as_ptr(),
-        b"non-numeric second argument to 'intcmp' function\0"
-            as *const u8 as *const ::core::ffi::c_char,
-        &raw mut rsign,
-        &raw mut rnum,
-    )?;
-    // `parse_textint` hands back end pointers; form the digit spans once at the
-    // boundary and let the pure comparator do the rest.
-    let ldigits = ::core::slice::from_raw_parts(lnum as *const u8, llim.offset_from(lnum) as usize);
-    let rdigits = ::core::slice::from_raw_parts(rnum as *const u8, rlim.offset_from(rnum) as usize);
-    let llen: ptrdiff_t = ldigits.len() as ptrdiff_t;
-    let cmp: i32 = compare_textint(lsign, ldigits, rsign, rdigits);
-    argv = argv.offset(2_i32 as isize);
-    if (*argv).is_null() && cmp == 0 {
+    let argc = (0..).take_while(|&i| !(*argv.add(i)).is_null()).count();
+    let args = ::core::slice::from_raw_parts(argv, argc);
+    let lhs = ExpandedArg::new(ctx, args[0], ::core::ptr::null())?;
+    let rhs = ExpandedArg::new(ctx, args[1], ::core::ptr::null())?;
+    let msgs = [
+        c"non-numeric first argument to 'intcmp' function",
+        c"non-numeric second argument to 'intcmp' function",
+    ];
+    let mut operands: [(i32, &[u8]); 2] = [(0, b""); 2];
+    for ((slot, arg), msg) in operands.iter_mut().zip([&lhs, &rhs]).zip(msgs) {
+        let number = ::core::ffi::CStr::from_ptr(arg.as_ptr());
+        *slot = match parse_textint(number.to_bytes()) {
+            Ok(parsed) => parsed,
+            Err(TextInt::NotNumeric) => {
+                return Err(fatal_err(
+                    ctx,
+                    ctx.expanding_var_floc(),
+                    msg.to_bytes().len().wrapping_add(number.to_bytes().len()),
+                    c"%s: '%s'".as_ptr(),
+                    &[FmtArg::Str(msg.as_ptr()), FmtArg::Str(number.as_ptr())],
+                ));
+            }
+            Err(_) => {
+                return Err(fatal_err(
+                    ctx,
+                    ctx.expanding_var_floc(),
+                    msg.to_bytes().len(),
+                    c"%s: empty value".as_ptr(),
+                    &[FmtArg::Str(msg.as_ptr())],
+                ));
+            }
+        };
+    }
+    let [(lsign, ldigits), (rsign, rdigits)] = operands;
+    let cmp = compare_textint(lsign, ldigits, rsign, rdigits);
+    let extra = &args[2..];
+    if extra.is_empty() && cmp == 0 {
         if lsign < 0 {
-            o = variable_buffer_output(
-                ctx,
-                o,
-                b"-\0" as *const u8 as *const ::core::ffi::c_char,
-                1,
-            );
+            o = variable_buffer_output(ctx, o, c"-".as_ptr(), 1);
         }
-        o = variable_buffer_output(
-            ctx,
-            o,
-            lnum.offset(-((lsign == 0) as i32 as isize)),
-            (llen + (lsign == 0) as i32 as ptrdiff_t) as size_t,
-        );
+        // Zero has no significant digits left after stripping; echo one `0`.
+        let digits: &[u8] = if lsign == 0 { b"0" } else { ldigits };
+        o = variable_buffer_output(ctx, o, digits.as_ptr().cast(), digits.len());
     }
-    if !(*argv).is_null() && cmp >= 0 {
-        argv = argv.offset(1_i32 as isize);
-        if cmp > 0 && !(*argv).is_null() && !(*argv.offset(1_i32 as isize)).is_null() {
-            argv = argv.offset(1_i32 as isize);
-        }
-    }
-    if !(*argv).is_null() {
-        let expansion = ExpandedArg::new(ctx, *argv, ::core::ptr::null::<::core::ffi::c_char>())?;
-        o = variable_buffer_output(
-            ctx,
-            o,
-            expansion.as_ptr(),
-            strlen(expansion.as_ptr()) as size_t,
-        );
+    if let Some(i) = intcmp_branch(cmp, extra.len()) {
+        let expansion = ExpandedArg::new(ctx, extra[i], ::core::ptr::null())?;
+        let len = ::core::ffi::CStr::from_ptr(expansion.as_ptr()).count_bytes();
+        o = variable_buffer_output(ctx, o, expansion.as_ptr(), len);
     }
     Ok(o)
 }
@@ -6553,6 +6531,185 @@ mod builtin_rejection_tests {
             !pad.is_empty(),
             "sign and padding do not defeat the compare"
         );
+    }
+
+    /// The pre-cleanup `parse_textint`, preserved verbatim as a test oracle.
+    unsafe fn parse_textint_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        number: *const ::core::ffi::c_char,
+        msg: *const ::core::ffi::c_char,
+        sign: *mut i32,
+        numstart: *mut *const ::core::ffi::c_char,
+    ) -> Result<*const ::core::ffi::c_char, crate::build_result::BuildError> {
+        use super::{FmtArg, TextInt, classify_textint, fatal_err, next_token, size_t, strlen};
+        let p: *const ::core::ffi::c_char = next_token(number);
+        let t = ::core::ffi::CStr::from_ptr(p).to_bytes();
+        match classify_textint(t) {
+            TextInt::Empty => Err(fatal_err(
+                ctx,
+                ctx.expanding_var_floc(),
+                strlen(msg) as size_t,
+                b"%s: empty value\0" as *const u8 as *const ::core::ffi::c_char,
+                &[FmtArg::Str((msg) as *const ::core::ffi::c_char)],
+            )),
+            TextInt::NotNumeric => Err(fatal_err(
+                ctx,
+                ctx.expanding_var_floc(),
+                (strlen(msg) as size_t).wrapping_add(strlen(number) as size_t),
+                b"%s: '%s'\0" as *const u8 as *const ::core::ffi::c_char,
+                &[
+                    FmtArg::Str((msg) as *const ::core::ffi::c_char),
+                    FmtArg::Str((number) as *const ::core::ffi::c_char),
+                ],
+            )),
+            TextInt::Parsed {
+                sign: s,
+                num_start,
+                num_end,
+            } => {
+                *sign = s;
+                *numstart = p.add(num_start);
+                Ok(p.add(num_end))
+            }
+        }
+    }
+
+    /// The pre-cleanup `func_intcmp`, preserved verbatim as a test oracle.
+    unsafe fn func_intcmp_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut o: *mut ::core::ffi::c_char,
+        mut argv: *mut *mut ::core::ffi::c_char,
+        mut _funcname: *const ::core::ffi::c_char,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        use super::{ExpandedArg, compare_textint, ptrdiff_t, size_t, strlen};
+        use crate::expand::variable_buffer_output;
+        let mut lsign: i32 = 0;
+        let mut rsign: i32 = 0;
+        let mut lnum: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
+        let mut rnum: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
+        let lhs_str = ExpandedArg::new(
+            ctx,
+            *argv.offset(0_i32 as isize),
+            ::core::ptr::null::<::core::ffi::c_char>(),
+        )?;
+        let rhs_str = ExpandedArg::new(
+            ctx,
+            *argv.offset(1_i32 as isize),
+            ::core::ptr::null::<::core::ffi::c_char>(),
+        )?;
+        let llim: *const ::core::ffi::c_char = parse_textint_unsafe_oracle(
+            ctx,
+            lhs_str.as_ptr(),
+            b"non-numeric first argument to 'intcmp' function\0"
+                as *const u8 as *const ::core::ffi::c_char,
+            &raw mut lsign,
+            &raw mut lnum,
+        )?;
+        let rlim: *const ::core::ffi::c_char = parse_textint_unsafe_oracle(
+            ctx,
+            rhs_str.as_ptr(),
+            b"non-numeric second argument to 'intcmp' function\0"
+                as *const u8 as *const ::core::ffi::c_char,
+            &raw mut rsign,
+            &raw mut rnum,
+        )?;
+        let ldigits =
+            ::core::slice::from_raw_parts(lnum as *const u8, llim.offset_from(lnum) as usize);
+        let rdigits =
+            ::core::slice::from_raw_parts(rnum as *const u8, rlim.offset_from(rnum) as usize);
+        let llen: ptrdiff_t = ldigits.len() as ptrdiff_t;
+        let cmp: i32 = compare_textint(lsign, ldigits, rsign, rdigits);
+        argv = argv.offset(2_i32 as isize);
+        if (*argv).is_null() && cmp == 0 {
+            if lsign < 0 {
+                o = variable_buffer_output(
+                    ctx,
+                    o,
+                    b"-\0" as *const u8 as *const ::core::ffi::c_char,
+                    1,
+                );
+            }
+            o = variable_buffer_output(
+                ctx,
+                o,
+                lnum.offset(-((lsign == 0) as i32 as isize)),
+                (llen + (lsign == 0) as i32 as ptrdiff_t) as size_t,
+            );
+        }
+        if !(*argv).is_null() && cmp >= 0 {
+            argv = argv.offset(1_i32 as isize);
+            if cmp > 0 && !(*argv).is_null() && !(*argv.offset(1_i32 as isize)).is_null() {
+                argv = argv.offset(1_i32 as isize);
+            }
+        }
+        if !(*argv).is_null() {
+            let expansion =
+                ExpandedArg::new(ctx, *argv, ::core::ptr::null::<::core::ffi::c_char>())?;
+            o = variable_buffer_output(
+                ctx,
+                o,
+                expansion.as_ptr(),
+                strlen(expansion.as_ptr()) as size_t,
+            );
+        }
+        Ok(o)
+    }
+
+    #[test]
+    fn intcmp_matches_unsafe_oracle() {
+        let cases: &[&[&str]] = &[
+            &["7", "7"],
+            &["2", "10"],
+            &["10", "2"],
+            &["-3", "-3"],
+            &["-0", "+000"],
+            &["0", "0"],
+            &[" +4 ", "4"],
+            &["-12", "-9"],
+            &["0012", "12"],
+            &[
+                "123456789012345678901234567890",
+                "123456789012345678901234567891",
+            ],
+            &["1", "2", "lt"],
+            &["2", "2", "lt"],
+            &["3", "2", "lt"],
+            &["1", "2", "lt", "eq"],
+            &["2", "2", "lt", "eq"],
+            &["3", "2", "lt", "eq"],
+            &["1", "2", "lt", "eq", "gt"],
+            &["2", "2", "lt", "eq", "gt"],
+            &["3", "2", "lt", "eq", "gt"],
+            &["-5", "5", "", "eq", "gt"],
+            &["x", "2"],
+            &["1", "y"],
+            &["", "2"],
+            &["1", "  "],
+            &["1 2", "1"],
+        ];
+        for args in cases {
+            let new = unsafe { drive(func_intcmp, "intcmp", args) };
+            let old = unsafe { drive(func_intcmp_unsafe_oracle, "intcmp", args) };
+            match (new, old) {
+                (Ok(n), Ok(o)) => assert_eq!(n, o, "intcmp output differs for {args:?}"),
+                (Err(_), Err(_)) => {}
+                (n, o) => panic!("intcmp result kind differs for {args:?}: {n:?} vs {o:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn intcmp_branch_selects_result_argument() {
+        use super::intcmp_branch;
+        assert_eq!(intcmp_branch(-1, 0), None);
+        assert_eq!(intcmp_branch(0, 0), None);
+        assert_eq!(intcmp_branch(1, 0), None);
+        assert_eq!(intcmp_branch(-1, 1), Some(0));
+        assert_eq!(intcmp_branch(0, 1), None);
+        assert_eq!(intcmp_branch(1, 1), None);
+        assert_eq!(intcmp_branch(0, 2), Some(1));
+        assert_eq!(intcmp_branch(1, 2), Some(1));
+        assert_eq!(intcmp_branch(1, 3), Some(2));
     }
 
     #[test]
