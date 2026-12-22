@@ -1571,8 +1571,7 @@ pub unsafe fn eval(
                         let mut cmdleft: *mut ::core::ffi::c_char;
                         let mut semip: *mut ::core::ffi::c_char =
                             ::core::ptr::null_mut::<::core::ffi::c_char>();
-                        let mut lb_next: *mut ::core::ffi::c_char =
-                            ::core::ptr::null_mut::<::core::ffi::c_char>();
+                        let mut lb_next: *mut ::core::ffi::c_char;
                         let mut plen: size_t = 0;
                         let mut colonp: *mut ::core::ffi::c_char;
                         let mut end: *const ::core::ffi::c_char;
@@ -1614,7 +1613,7 @@ pub unsafe fn eval(
                             ::core::slice::from_raw_parts_mut(semip as *mut u8, 1)[0] = 0;
                         }
                         collapse_continuations(ctx, line);
-                        wtype = get_next_mword(line, &raw mut lb_next, &raw mut wlen);
+                        (wtype, lb_next, wlen) = get_next_mword(line);
                         match wtype as ::core::ffi::c_uint {
                             1 => {
                                 if !cmdleft.is_null() {
@@ -1682,11 +1681,7 @@ pub unsafe fn eval(
                                         }
                                         break;
                                     } else {
-                                        wtype = get_next_mword(
-                                            lb_next,
-                                            &raw mut lb_next,
-                                            &raw mut wlen,
-                                        );
+                                        (wtype, lb_next, wlen) = get_next_mword(lb_next);
                                         if wtype as ::core::ffi::c_uint
                                             == w_eol as i32 as ::core::ffi::c_uint
                                         {
@@ -3533,23 +3528,24 @@ pub unsafe fn find_percent_cached(
         }
     }
 }
-unsafe extern "C" fn get_next_mword(
+/// Scan the next make word out of the NUL-terminated `buffer`.
+///
+/// Returns the word's classification, a pointer to its first byte inside
+/// `buffer`, and its length in bytes.
+///
+/// # Safety
+///
+/// `buffer` must point to a valid, writable, NUL-terminated string that
+/// outlives the returned pointer.
+unsafe fn get_next_mword(
     buffer: *mut ::core::ffi::c_char,
-    startp: *mut *mut ::core::ffi::c_char,
-    length: *mut size_t,
-) -> make_word_type {
-    let bytes = ::std::ffi::CStr::from_ptr(buffer).to_bytes();
-    let total = bytes.len() + 1;
-    let (wtype, beg, len) = crate::parser::get_next_mword(bytes);
-    if !startp.is_null() {
-        // Sub-pointer into the buffer at the word start (no raw arithmetic).
-        *startp = ::core::slice::from_raw_parts_mut(buffer as *mut u8, total)[beg..].as_mut_ptr()
-            as *mut ::core::ffi::c_char;
-    }
-    if !length.is_null() {
-        *length = len as size_t;
-    }
-    match wtype {
+) -> (make_word_type, *mut ::core::ffi::c_char, size_t) {
+    let text_len = ::std::ffi::CStr::from_ptr(buffer).count_bytes();
+    // The string plus its terminating NUL; the word start may be the NUL.
+    let buf = ::core::slice::from_raw_parts_mut(buffer.cast::<u8>(), text_len + 1);
+    let (wtype, beg, len) = crate::parser::get_next_mword(&buf[..text_len]);
+    let start = buf[beg..].as_mut_ptr().cast::<::core::ffi::c_char>();
+    let wtype = match wtype {
         crate::parser::MWordType::Eol => w_eol,
         crate::parser::MWordType::Static => w_static,
         crate::parser::MWordType::Variable => w_variable,
@@ -3558,7 +3554,8 @@ unsafe extern "C" fn get_next_mword(
         crate::parser::MWordType::Semicolon => w_semicolon,
         crate::parser::MWordType::AmpColon => w_ampcolon,
         crate::parser::MWordType::AmpDColon => w_ampdcolon,
-    }
+    };
+    (wtype, start, len)
 }
 /// One name produced by [`parse_file_seq`]: the resolved (glob-/archive-/tilde-
 /// expanded, prefixed, optionally cache-interned) token bytes, plus whether a
@@ -4037,6 +4034,78 @@ mod vpath_pattern_token_unsafe_oracle {
                 &safe[..safe.len() - 1],
                 oracle.as_slice(),
                 "vpath_pattern_token mismatch for {token:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod get_next_mword_unsafe_oracle {
+    use super::{
+        get_next_mword, make_word_type, size_t, w_ampcolon, w_ampdcolon, w_colon, w_dcolon, w_eol,
+        w_semicolon, w_static, w_variable,
+    };
+
+    /// The previous out-parameter wrapper, preserved verbatim (minus
+    /// `extern "C"`) as a differential oracle for [`super::get_next_mword`].
+    unsafe fn get_next_mword_unsafe_oracle(
+        buffer: *mut ::core::ffi::c_char,
+        startp: *mut *mut ::core::ffi::c_char,
+        length: *mut size_t,
+    ) -> make_word_type {
+        let bytes = ::std::ffi::CStr::from_ptr(buffer).to_bytes();
+        let total = bytes.len() + 1;
+        let (wtype, beg, len) = crate::parser::get_next_mword(bytes);
+        if !startp.is_null() {
+            *startp = ::core::slice::from_raw_parts_mut(buffer as *mut u8, total)[beg..]
+                .as_mut_ptr() as *mut ::core::ffi::c_char;
+        }
+        if !length.is_null() {
+            *length = len as size_t;
+        }
+        match wtype {
+            crate::parser::MWordType::Eol => w_eol,
+            crate::parser::MWordType::Static => w_static,
+            crate::parser::MWordType::Variable => w_variable,
+            crate::parser::MWordType::Colon => w_colon,
+            crate::parser::MWordType::DColon => w_dcolon,
+            crate::parser::MWordType::Semicolon => w_semicolon,
+            crate::parser::MWordType::AmpColon => w_ampcolon,
+            crate::parser::MWordType::AmpDColon => w_ampdcolon,
+        }
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"   ",
+            b"  foo bar",
+            b";rest",
+            b":x",
+            b"::x",
+            b"&:x",
+            b"&::x",
+            b"&x y",
+            b"a$(V)b c",
+            b"a${V} c",
+            b"a\\:b:c",
+            b"word",
+            b"\ttab: dep",
+        ];
+        for &case in cases {
+            let mut buf = case.to_vec();
+            buf.push(0);
+            let base = buf.as_mut_ptr().cast::<::core::ffi::c_char>();
+            let (wtype, start, len) = unsafe { get_next_mword(base) };
+            let mut o_start = ::core::ptr::null_mut();
+            let mut o_len: size_t = 0;
+            let o_wtype =
+                unsafe { get_next_mword_unsafe_oracle(base, &raw mut o_start, &raw mut o_len) };
+            assert_eq!(
+                (wtype, start, len),
+                (o_wtype, o_start, o_len),
+                "case {case:?}"
             );
         }
     }
