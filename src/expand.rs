@@ -371,34 +371,44 @@ unsafe fn lookup_for_output(
     }
     Ok(v)
 }
+/// Append the value of the variable `name` to the variable buffer at `ptr`
+/// and return the advanced output cursor. A recursive variable is expanded
+/// first; an undefined variable, or an empty one that is not a pending `+=`,
+/// leaves the buffer untouched.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `ptr` must be an output cursor into `ctx.variable_buffer`'s current
+/// allocation, and `name` must point to `length` readable bytes.
 pub unsafe fn expand_variable_output(
     ctx: &crate::execctx::ExecContext,
-    mut ptr: *mut ::core::ffi::c_char,
+    ptr: *mut ::core::ffi::c_char,
     name: *const ::core::ffi::c_char,
     length: size_t,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
     let v = lookup_for_output(ctx, name, length)?;
-    if v.is_null() || *(*v).value.offset(0_i32 as isize) as i32 == 0 && (*v).append() == 0 {
+    let Some(var) = v.as_ref() else {
+        return Ok(ptr);
+    };
+    if *var.value == 0 && var.append() == 0 {
         return Ok(ptr);
     }
+    // Copied out so the shared borrow of `*v` ends before the recursive
+    // expansion below updates the variable's flags through `v`.
+    let (stored, recursive) = (var.value, var.recursive() != 0);
     // A recursive variable's value is freshly expanded and owned here; an
     // `OwnedCStr` reclaims it on drop instead of the manual `free` the C code
     // did. A non-recursive variable's value is borrowed from the variable.
     //
     // Since #442 a rejected recursion travels out of here rather than ending
     // the process; `OwnedCStr` still reclaims the buffer on the success path.
-    let owned = ((*v).recursive() != 0)
+    let owned = recursive
         .then(|| {
             recursively_expand_for_file(ctx, v, ::core::ptr::null_mut::<file>()).map(OwnedCStr)
         })
         .transpose()?;
-    let value = owned.as_ref().map_or((*v).value, OwnedCStr::as_ptr);
-    ptr = variable_buffer_output(ctx, ptr, value, strlen(value) as size_t);
-    Ok(ptr)
+    let value = owned.as_ref().map_or(stored, OwnedCStr::as_ptr);
+    Ok(variable_buffer_output(ctx, ptr, value, strlen(value)))
 }
 /// # Safety
 ///
@@ -1655,5 +1665,140 @@ mod allocated_expand_variable_oracle {
             (Some(b"x plain value y".to_vec()), b"outer".to_vec())
         );
         assert_eq!(run(allocated_expand_variable, defs, "SELF", false).0, None);
+    }
+}
+
+#[cfg(test)]
+mod expand_variable_output_oracle {
+    //! The pre-cleanup `expand_variable_output`, kept verbatim as a
+    //! differential oracle for the version that borrows the looked-up
+    //! variable once instead of re-dereferencing the raw pointer.
+
+    use {
+        super::{
+            OwnedCStr, VARIABLE_BUFFER_TEST_LOCK, expand_variable_output,
+            initialize_variable_output, lookup_for_output, recursively_expand_for_file,
+            variable_buffer_output,
+        },
+        crate::{
+            build_result::BuildError,
+            ffi_types::size_t,
+            file::file,
+            variable::{define_variable_in_set, o_file, o_override},
+        },
+        libc::strlen,
+        std::ffi::{CStr, CString},
+    };
+
+    unsafe fn expand_variable_output_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut ptr: *mut ::core::ffi::c_char,
+        name: *const ::core::ffi::c_char,
+        length: size_t,
+    ) -> Result<*mut ::core::ffi::c_char, BuildError> {
+        let v = lookup_for_output(ctx, name, length)?;
+        if v.is_null() || *(*v).value.offset(0_i32 as isize) as i32 == 0 && (*v).append() == 0 {
+            return Ok(ptr);
+        }
+        let owned = ((*v).recursive() != 0)
+            .then(|| {
+                recursively_expand_for_file(ctx, v, ::core::ptr::null_mut::<file>()).map(OwnedCStr)
+            })
+            .transpose()?;
+        let value = owned.as_ref().map_or((*v).value, OwnedCStr::as_ptr);
+        ptr = variable_buffer_output(ctx, ptr, value, strlen(value) as size_t);
+        Ok(ptr)
+    }
+
+    type Expander = unsafe fn(
+        &crate::execctx::ExecContext,
+        *mut ::core::ffi::c_char,
+        *const ::core::ffi::c_char,
+        size_t,
+    ) -> Result<*mut ::core::ffi::c_char, BuildError>;
+
+    /// Define `defs` (name, value, recursive, override) in a fresh context,
+    /// write `prefix` into the buffer, run `expander` on `lookup` after it,
+    /// and report the buffer contents (`None` on error) and the cursor offset.
+    fn run(
+        expander: Expander,
+        defs: &[(&str, &str, bool, bool)],
+        lookup: &str,
+        prefix: &str,
+    ) -> Option<(Vec<u8>, usize)> {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context, single-threaded under the buffer lock; every
+        // string handed across is a NUL-terminated `CString` that outlives
+        // the call, and the cursor always comes from the variable buffer.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            for &(n, v, recursive, over) in defs {
+                let cn = CString::new(n).unwrap();
+                let cv = CString::new(v).unwrap();
+                define_variable_in_set(
+                    &ctx,
+                    cn.as_ptr(),
+                    n.len(),
+                    cv.as_ptr(),
+                    if over { o_override } else { o_file },
+                    i32::from(recursive),
+                    ctx.variable_globals.global_variable_set.as_ptr(),
+                    ::core::ptr::null::<crate::floc::Floc>(),
+                ).expect("well-formed name");
+            }
+            let base = initialize_variable_output(&ctx);
+            let cp = CString::new(prefix).unwrap();
+            let cursor = variable_buffer_output(&ctx, base, cp.as_ptr(), prefix.len());
+            let cl = CString::new(lookup).unwrap();
+            let end = expander(&ctx, cursor, cl.as_ptr(), lookup.len()).ok()?;
+            let start = ctx.variable_buffer.ptr();
+            let offset = usize::try_from(end.offset_from(start)).unwrap();
+            let bytes = CStr::from_ptr(start).to_bytes().to_vec();
+            Some((bytes, offset))
+        }
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let defs: &[(&str, &str, bool, bool)] = &[
+            ("SIMPLE", "plain value", false, false),
+            ("REC", "x $(SIMPLE) y", true, false),
+            ("EMPTY", "", false, false),
+            ("EMPTYREC", "", true, false),
+            ("SELF", "$(SELF)", true, false),
+            ("OVR", "forced", false, true),
+            ("LONG", &"z".repeat(600), false, false),
+        ];
+        let lookups = [
+            "SIMPLE",
+            "REC",
+            "EMPTY",
+            "EMPTYREC",
+            "UNDEFINED",
+            "SELF",
+            "OVR",
+            "LONG",
+        ];
+        for lookup in lookups {
+            for prefix in ["", "pre:"] {
+                let new = run(expand_variable_output, defs, lookup, prefix);
+                let old = run(expand_variable_output_unsafe_oracle, defs, lookup, prefix);
+                assert_eq!(new, old, "lookup = {lookup}, prefix = {prefix:?}");
+            }
+        }
+        assert_eq!(
+            run(expand_variable_output, defs, "REC", "pre:"),
+            Some((b"pre:x plain value y".to_vec(), 19))
+        );
+        assert_eq!(
+            run(expand_variable_output, defs, "EMPTY", "pre:"),
+            Some((b"pre:".to_vec(), 4))
+        );
+        assert_eq!(run(expand_variable_output, defs, "SELF", ""), None);
     }
 }
