@@ -2654,7 +2654,6 @@ pub unsafe fn exec_command(
     }
     pid
 }
-#[allow(clippy::too_many_arguments)]
 unsafe fn construct_command_argv_internal(
     ctx: &crate::execctx::ExecContext,
     mut line: *mut ::core::ffi::c_char,
@@ -2662,8 +2661,6 @@ unsafe fn construct_command_argv_internal(
     mut shell: *const ::core::ffi::c_char,
     shellflags: *const ::core::ffi::c_char,
     ifs: *const ::core::ffi::c_char,
-    flags: i32,
-    mut _batch_filename: *mut *mut ::core::ffi::c_char,
 ) -> Result<*mut *mut ::core::ffi::c_char, crate::build_result::BuildError> {
     let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
     // Read-only tables (never reassigned): `const` avoids the `Sync` bound a
@@ -3061,8 +3058,6 @@ unsafe fn construct_command_argv_internal(
                 ::core::ptr::null::<::core::ffi::c_char>(),
                 ::core::ptr::null::<::core::ffi::c_char>(),
                 ::core::ptr::null::<::core::ffi::c_char>(),
-                flags,
-                ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
             )?;
             if !argv.is_null() {
                 let mut a: *mut *mut ::core::ffi::c_char;
@@ -3191,8 +3186,6 @@ unsafe fn construct_command_argv_internal(
             ::core::ptr::null::<::core::ffi::c_char>(),
             ::core::ptr::null::<::core::ffi::c_char>(),
             ::core::ptr::null::<::core::ffi::c_char>(),
-            flags,
-            ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
         )?;
     } else {
         free(new_line as *mut ::core::ffi::c_void);
@@ -3255,7 +3248,10 @@ pub unsafe fn construct_command_argv(
     restp: *mut *mut ::core::ffi::c_char,
     file: Option<FileId>,
     cmd_flags: i32,
-    batch_filename: *mut *mut ::core::ffi::c_char,
+    // Only the C port's Windows batch-mode path ever writes this; the Rust
+    // port has no such path, so it is accepted for caller compatibility and
+    // left untouched (callers keep their null initial value).
+    _batch_filename: *mut *mut ::core::ffi::c_char,
 ) -> Result<*mut *mut ::core::ffi::c_char, crate::build_result::BuildError> {
     // Look up SHELL/.SHELLFLAGS/IFS in the target's variable context (or the
     // global context when `file` is None — the former null `*mut File`). Each
@@ -3276,8 +3272,6 @@ pub unsafe fn construct_command_argv(
         shell as *mut ::core::ffi::c_char,
         shellflags,
         ifs,
-        cmd_flags,
-        batch_filename,
     )
 }
 
