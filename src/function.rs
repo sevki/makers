@@ -3011,7 +3011,7 @@ mod foreach_tests {
         Ok(o)
     }
 
-    type Handler = unsafe fn(
+    pub(super) type Handler = unsafe fn(
         &crate::execctx::ExecContext,
         *mut c_char,
         *mut *mut c_char,
@@ -3020,7 +3020,7 @@ mod foreach_tests {
 
     /// Run `handler` over `args` through a fresh variable-output buffer and
     /// return the bytes up to the returned cursor.
-    fn emit(handler: Handler, args: &[&[u8]]) -> Vec<u8> {
+    pub(super) fn emit(handler: Handler, args: &[&[u8]]) -> Vec<u8> {
         let _g = VARIABLE_BUFFER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3072,57 +3072,111 @@ mod foreach_tests {
         assert!(emit(func_foreach, &[b"x", b"", b"$(x)"]).is_empty());
     }
 }
+/// Pair each name in `names` with its `$(let ...)` value drawn from `list`:
+/// every name but the last takes the next whitespace-separated word of
+/// `list` (or nothing once the words run out), and the last name takes the
+/// remainder of `list` with its leading whitespace dropped (trailing
+/// whitespace is kept). No names means no bindings.
+fn let_bindings<'a>(names: &'a [u8], list: &'a [u8]) -> Vec<(&'a [u8], &'a [u8])> {
+    fn skip_space(s: &[u8]) -> &[u8] {
+        &s[s.iter().take_while(|&&b| is_map_space(b)).count()..]
+    }
+    let names: Vec<&[u8]> = tokens(names).collect();
+    let Some((&last, init)) = names.split_last() else {
+        return Vec::new();
+    };
+    let mut rest = list;
+    let mut bindings: Vec<(&[u8], &[u8])> = init
+        .iter()
+        .map(|&name| {
+            let word = skip_space(rest);
+            let (word, tail) = word.split_at(
+                word.iter()
+                    .position(|&b| is_map_space(b))
+                    .unwrap_or(word.len()),
+            );
+            rest = tail;
+            (name, word)
+        })
+        .collect();
+    bindings.push((last, skip_space(rest)));
+    bindings
+}
+
+/// `$(let VAR...,LIST,TEXT)`: in a fresh scope, bind each `VAR` as an
+/// automatic variable per [`let_bindings`] and expand `TEXT` into the output
+/// buffer, returning the cursor past the expansion.
 unsafe fn func_let(
     ctx: &crate::execctx::ExecContext,
-    mut o: *mut ::core::ffi::c_char,
+    o: *mut ::core::ffi::c_char,
     argv: *mut *mut ::core::ffi::c_char,
-    mut _funcname: *const ::core::ffi::c_char,
+    _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let varnames = ExpandedArg::new(
-        ctx,
-        *argv.offset(0_i32 as isize),
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    )?;
-    let list = ExpandedArg::new(
-        ctx,
-        *argv.offset(1_i32 as isize),
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    )?;
-    let body: *const ::core::ffi::c_char = *argv.offset(2_i32 as isize);
-    let mut vp: *const ::core::ffi::c_char;
-    let mut vp_next: *const ::core::ffi::c_char = varnames.as_ptr();
-    let mut list_iterator: *const ::core::ffi::c_char = list.as_ptr();
-    let mut vlen: size_t = 0;
+    // The function table registers `let` with exactly three arguments.
+    let [varnames_arg, list_arg, body] = *argv.cast::<[*mut ::core::ffi::c_char; 3]>();
+    let varnames = ExpandedArg::new(ctx, varnames_arg, ::core::ptr::null())?;
+    let list = ExpandedArg::new(ctx, list_arg, ::core::ptr::null())?;
+    let bindings = let_bindings(
+        ::core::ffi::CStr::from_ptr(varnames.as_ptr()).to_bytes(),
+        ::core::ffi::CStr::from_ptr(list.as_ptr()).to_bytes(),
+    );
     push_new_variable_scope(ctx);
-    vp = find_next_token(&raw mut vp_next, &raw mut vlen);
-    while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-        .offset(*vp_next as ::core::ffi::c_uchar as isize) as i32
-        & (0x2_i32 | 0x4_i32)
-        != 0
-    {
-        vp_next = vp_next.offset(1_i32 as isize);
-    }
-    while *vp_next as i32 != 0 {
-        let mut len: size_t = 0;
-        let p: *mut ::core::ffi::c_char = find_next_token(&raw mut list_iterator, &raw mut len);
-        if !p.is_null() && *list_iterator as i32 != 0 {
-            list_iterator = list_iterator.offset(1_i32 as isize);
-            *p.offset(len as isize) = 0;
-        }
-        define_variable_in_set(
+    let set = (*ctx.variable_globals.current_variable_set_list.get()).set;
+    // Pop the scope on every path, including a rejected definition or body
+    // expansion (#561).
+    let expanded = bindings
+        .into_iter()
+        .try_for_each(|(name, value)| {
+            let value = [value, b"\0"].concat();
+            define_variable_in_set(
+                ctx,
+                name.as_ptr().cast(),
+                name.len(),
+                value.as_ptr().cast(),
+                o_automatic,
+                0,
+                set,
+                NILF,
+            ).map(drop)
+        })
+        .and_then(|()| expand_string_buf(ctx, o, body, usize::MAX));
+    pop_variable_scope(ctx);
+    let o = expanded?;
+    Ok(o.add(strlen(o)))
+}
+#[cfg(test)]
+mod let_tests {
+    //! AGENTS.md rule #3: the pre-conversion body of `func_let` is kept
+    //! verbatim as `func_let_unsafe_oracle` and driven through the real
+    //! variable-output buffer against the converted handler.
+    use super::{
+        ExpandedArg, NILF, SIZE_MAX, define_variable_in_set, expand_string_buf, find_next_token,
+        foreach_tests::emit, func_let, let_bindings, next_token, o_automatic, pop_variable_scope,
+        push_new_variable_scope, size_t, stopchar_map, strlen,
+    };
+
+    unsafe fn func_let_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut o: *mut ::core::ffi::c_char,
+        argv: *mut *mut ::core::ffi::c_char,
+        mut _funcname: *const ::core::ffi::c_char,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        let varnames = ExpandedArg::new(
             ctx,
-            vp,
-            vlen,
-            if !p.is_null() {
-                p as *const ::core::ffi::c_char
-            } else {
-                b"\0" as *const u8 as *const ::core::ffi::c_char
-            },
-            o_automatic,
-            0,
-            (*ctx.variable_globals.current_variable_set_list.get()).set,
-            NILF,
-        ).inspect_err(|_| pop_variable_scope(ctx))?;
+            *argv.offset(0_i32 as isize),
+            ::core::ptr::null::<::core::ffi::c_char>(),
+        )?;
+        let list = ExpandedArg::new(
+            ctx,
+            *argv.offset(1_i32 as isize),
+            ::core::ptr::null::<::core::ffi::c_char>(),
+        )?;
+        let body: *const ::core::ffi::c_char = *argv.offset(2_i32 as isize);
+        let mut vp: *const ::core::ffi::c_char;
+        let mut vp_next: *const ::core::ffi::c_char = varnames.as_ptr();
+        let mut list_iterator: *const ::core::ffi::c_char = list.as_ptr();
+        let mut vlen: size_t = 0;
+        push_new_variable_scope(ctx);
         vp = find_next_token(&raw mut vp_next, &raw mut vlen);
         while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
             .offset(*vp_next as ::core::ffi::c_uchar as isize) as i32
@@ -3131,25 +3185,99 @@ unsafe fn func_let(
         {
             vp_next = vp_next.offset(1_i32 as isize);
         }
+        while *vp_next as i32 != 0 {
+            let mut len: size_t = 0;
+            let p: *mut ::core::ffi::c_char = find_next_token(&raw mut list_iterator, &raw mut len);
+            if !p.is_null() && *list_iterator as i32 != 0 {
+                list_iterator = list_iterator.offset(1_i32 as isize);
+                *p.offset(len as isize) = 0;
+            }
+            define_variable_in_set(
+                ctx,
+                vp,
+                vlen,
+                if !p.is_null() {
+                    p as *const ::core::ffi::c_char
+                } else {
+                    b"\0" as *const u8 as *const ::core::ffi::c_char
+                },
+                o_automatic,
+                0,
+                (*ctx.variable_globals.current_variable_set_list.get()).set,
+                NILF,
+            ).inspect_err(|_| pop_variable_scope(ctx))?;
+            vp = find_next_token(&raw mut vp_next, &raw mut vlen);
+            while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
+                .offset(*vp_next as ::core::ffi::c_uchar as isize) as i32
+                & (0x2_i32 | 0x4_i32)
+                != 0
+            {
+                vp_next = vp_next.offset(1_i32 as isize);
+            }
+        }
+        if !vp.is_null() {
+            define_variable_in_set(
+                ctx,
+                vp,
+                vlen,
+                next_token(list_iterator),
+                o_automatic,
+                0,
+                (*ctx.variable_globals.current_variable_set_list.get()).set,
+                NILF,
+            ).inspect_err(|_| pop_variable_scope(ctx))?;
+        }
+        o = expand_string_buf(ctx, o, body, SIZE_MAX as size_t)
+            .inspect_err(|_| pop_variable_scope(ctx))?;
+        pop_variable_scope(ctx);
+        Ok(o.add(strlen(o)))
     }
-    if !vp.is_null() {
-        define_variable_in_set(
-            ctx,
-            vp,
-            vlen,
-            next_token(list_iterator),
-            o_automatic,
-            0,
-            (*ctx.variable_globals.current_variable_set_list.get()).set,
-            NILF,
-        ).inspect_err(|_| pop_variable_scope(ctx))?;
+
+    #[test]
+    fn let_bindings_splits_words_and_remainder() {
+        assert!(let_bindings(b"", b"a b").is_empty());
+        assert!(let_bindings(b"  \t ", b"a b").is_empty());
+        assert_eq!(
+            let_bindings(b"x", b"  a b  "),
+            vec![(&b"x"[..], &b"a b  "[..])]
+        );
+        assert_eq!(
+            let_bindings(b" x  y z ", b"a\tb  c d "),
+            vec![(&b"x"[..], &b"a"[..]), (b"y", b"b"), (b"z", b"c d ")]
+        );
+        assert_eq!(
+            let_bindings(b"x y z", b"a"),
+            vec![(&b"x"[..], &b"a"[..]), (b"y", b""), (b"z", b"")]
+        );
     }
-    // Same contract as the definitions above: the scope comes back off before
-    // a rejected body expansion escapes.
-    o = expand_string_buf(ctx, o, body, SIZE_MAX as size_t)
-        .inspect_err(|_| pop_variable_scope(ctx))?;
-    pop_variable_scope(ctx);
-    Ok(o.add(strlen(o)))
+
+    #[test]
+    fn func_let_matches_unsafe_oracle() {
+        let cases: &[&[&[u8]]] = &[
+            &[b"x", b"a b c", b"<$(x)>"],
+            &[b"x y", b"a b c", b"<$(x)|$(y)>"],
+            &[b"x y z", b"a", b"<$(x)|$(y)|$(z)>"],
+            &[b"  x \t y  ", b"  a\tb   c  ", b"<$(x)|$(y)>"],
+            &[b"x y", b"a\n b\n c ", b"<$(x)|$(y)>"],
+            &[b"x", b"", b"<$(x)>"],
+            &[b"x y", b"   ", b"<$(x)|$(y)>"],
+            &[b"", b"a b", b"<$(x)>"],
+            &[b"   ", b"a b", b"-"],
+            &[b"x y", b"a b c", b"$(let y,1 2,$(x)$(y))"],
+            &[b"x", b"a", b""],
+        ];
+        for c in cases {
+            assert_eq!(
+                emit(func_let, c),
+                emit(func_let_unsafe_oracle, c),
+                "safe vs unsafe oracle diverged for args {c:?}"
+            );
+        }
+        assert_eq!(
+            emit(func_let, &[b"x y", b"a b c", b"<$(x)|$(y)>"]),
+            b"<a|b c>"
+        );
+    }
 }
 /// A pattern from `$(filter ...)`/`$(filter-out ...)`'s first argument: its
 /// literal bytes (with any escaped `%` already collapsed) plus the index of
