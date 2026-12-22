@@ -226,26 +226,39 @@ fn dep_chain_running(ctx: &crate::execctx::ExecContext, id: FileId) -> bool {
 /// peer ids; the guard is dropped before `name_mtime` (which re-enters the
 /// arena) and before each peer is locked.
 pub fn check_also_make(ctx: &crate::execctx::ExecContext, file: FileId) {
-    let (mut mtime, mtime_before_update, name, recipe_floc, peers): (
-        uintmax_t,
-        uintmax_t,
-        Vec<u8>,
-        Option<Floc>,
-        Vec<(Vec<u8>, FileId)>,
-    ) = {
-        let Some(node) = ctx.filenodes.get(file) else {
-            return;
-        };
+    let (recipe_floc, peers) = unupdated_peers(ctx, file);
+    for peer in peers {
+        crate::error!(
+            ctx,
+            recipe_floc.as_ref(),
+            "warning: pattern recipe did not update peer target '{peer}'"
+        );
+    }
+}
+
+/// Decision half of [`check_also_make`]: the recipe location to report
+/// against, and the names of the grouped-target peers that should be warned
+/// about (empty unless the head was actually updated by its recipe).
+fn unupdated_peers(ctx: &crate::execctx::ExecContext, file: FileId) -> (Option<Floc>, Vec<String>) {
+    // The mtime sentinels are small non-negative `i32`s; widen them losslessly.
+    let unknown = uintmax_t::from(UNKNOWN_MTIME.unsigned_abs());
+    let nonexistent = uintmax_t::from(NONEXISTENT_MTIME.unsigned_abs());
+    let ordinary_min = uintmax_t::from(ORDINARY_MTIME_MIN.unsigned_abs());
+
+    let Some(node) = ctx.filenodes.get(file) else {
+        return (None, Vec::new());
+    };
+    let (mut mtime, mtime_before_update, name, recipe_floc, peers) = {
         let n = node.lock().expect("file node lock poisoned");
         let floc = n.recipe.as_ref().map(|r| Floc {
             filenm: None,
             lineno: r.defined_lineno,
             offset: 0,
         });
-        let peers = n
+        let peers: Vec<(String, FileId)> = n
             .also_make
             .iter()
-            .filter_map(|d| d.file.map(|f| (d.name.clone().into_bytes(), f)))
+            .filter_map(|d| d.file.map(|f| (d.name.clone(), f)))
             .collect();
         (
             n.last_mtime,
@@ -256,41 +269,26 @@ pub fn check_also_make(ctx: &crate::execctx::ExecContext, file: FileId) {
         )
     };
     // lock: guard dropped before name_mtime / peer locks.
-    if mtime == UNKNOWN_MTIME as uintmax_t {
+    if mtime == unknown {
         let cn = cname(&name);
-        mtime = unsafe { name_mtime(ctx, cn.as_ptr() as *const ::core::ffi::c_char) };
+        // SAFETY: `cn` is a NUL-terminated copy of the name that outlives the call.
+        mtime = unsafe { name_mtime(ctx, cn.as_ptr().cast()) };
     }
-    if mtime >= ORDINARY_MTIME_MIN as uintmax_t
-        && mtime <= ordinary_mtime_max()
-        && mtime > mtime_before_update
-    {
-        for (peer_name, peer_id) in peers {
-            let peer_mtime = {
-                let Some(node) = ctx.filenodes.get(peer_id) else {
-                    continue;
-                };
-                let n = node.lock().expect("file node lock poisoned");
-                n.last_mtime
-            };
-            if peer_mtime == NONEXISTENT_MTIME as uintmax_t {
-                let mut floc = recipe_floc.clone();
-                let floc_ptr = floc
-                    .as_mut()
-                    .map_or(::core::ptr::null_mut::<Floc>(), |f| f as *mut Floc);
-                let pcn = cname(&peer_name);
-                unsafe {
-                    error(
-                        ctx,
-                        floc_ptr,
-                        0,
-                        b"warning: pattern recipe did not update peer target '%s'\0"
-                            as *const u8 as *const ::core::ffi::c_char,
-                        &[FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char)],
-                    );
-                }
-            }
-        }
+    let updated =
+        (ordinary_min..=ordinary_mtime_max()).contains(&mtime) && mtime > mtime_before_update;
+    if !updated {
+        return (recipe_floc, Vec::new());
     }
+    let missing = peers
+        .into_iter()
+        .filter(|&(_, peer_id)| {
+            ctx.filenodes.get(peer_id).is_some_and(|node| {
+                node.lock().expect("file node lock poisoned").last_mtime == nonexistent
+            })
+        })
+        .map(|(peer_name, _)| peer_name)
+        .collect();
+    (recipe_floc, missing)
 }
 
 /// FileId port of `update_goal_chain`. Takes the goal chain as an owned, mutable
@@ -3078,5 +3076,191 @@ mod touch_file_tests {
         assert_eq!(status, UpdateStatus::Success);
         assert!(path.exists(), "the target is created");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod check_also_make_unsafe_oracle {
+    //! The pre-cleanup `check_also_make`, kept verbatim as a differential
+    //! oracle for the safe rewrite (`unupdated_peers` + `error!`).
+
+    use {
+        super::{
+            FileId, Floc, FmtArg, NONEXISTENT_MTIME, ORDINARY_MTIME_MIN, UNKNOWN_MTIME, cname,
+            error, name_mtime, ordinary_mtime_max, uintmax_t, unupdated_peers,
+        },
+        crate::{dep::DepNode, file::enter_file},
+    };
+
+    pub fn check_also_make_unsafe_oracle(ctx: &crate::execctx::ExecContext, file: FileId) {
+        let (mut mtime, mtime_before_update, name, recipe_floc, peers): (
+            uintmax_t,
+            uintmax_t,
+            Vec<u8>,
+            Option<Floc>,
+            Vec<(Vec<u8>, FileId)>,
+        ) = {
+            let Some(node) = ctx.filenodes.get(file) else {
+                return;
+            };
+            let n = node.lock().expect("file node lock poisoned");
+            let floc = n.recipe.as_ref().map(|r| Floc {
+                filenm: None,
+                lineno: r.defined_lineno,
+                offset: 0,
+            });
+            let peers = n
+                .also_make
+                .iter()
+                .filter_map(|d| d.file.map(|f| (d.name.clone().into_bytes(), f)))
+                .collect();
+            (
+                n.last_mtime,
+                n.mtime_before_update,
+                n.name.clone(),
+                floc,
+                peers,
+            )
+        };
+        // lock: guard dropped before name_mtime / peer locks.
+        if mtime == UNKNOWN_MTIME as uintmax_t {
+            let cn = cname(&name);
+            mtime = unsafe { name_mtime(ctx, cn.as_ptr() as *const ::core::ffi::c_char) };
+        }
+        if mtime >= ORDINARY_MTIME_MIN as uintmax_t
+            && mtime <= ordinary_mtime_max()
+            && mtime > mtime_before_update
+        {
+            for (peer_name, peer_id) in peers {
+                let peer_mtime = {
+                    let Some(node) = ctx.filenodes.get(peer_id) else {
+                        continue;
+                    };
+                    let n = node.lock().expect("file node lock poisoned");
+                    n.last_mtime
+                };
+                if peer_mtime == NONEXISTENT_MTIME as uintmax_t {
+                    let mut floc = recipe_floc.clone();
+                    let floc_ptr = floc
+                        .as_mut()
+                        .map_or(::core::ptr::null_mut::<Floc>(), |f| f as *mut Floc);
+                    let pcn = cname(&peer_name);
+                    unsafe {
+                        error(
+                            ctx,
+                            floc_ptr,
+                            0,
+                            b"warning: pattern recipe did not update peer target '%s'\0"
+                                as *const u8 as *const ::core::ffi::c_char,
+                            &[FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char)],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The oracle's warning decision over the same inputs it reads (head
+    /// mtime known, so `name_mtime` is not consulted), for a peer-for-peer
+    /// comparison with the safe decision.
+    fn oracle_decision(ctx: &crate::execctx::ExecContext, file: FileId) -> Vec<String> {
+        let node = ctx.filenodes.get(file).unwrap();
+        let n = node.lock().unwrap();
+        let mtime = n.last_mtime;
+        if !(mtime >= ORDINARY_MTIME_MIN as uintmax_t
+            && mtime <= ordinary_mtime_max()
+            && mtime > n.mtime_before_update)
+        {
+            return Vec::new();
+        }
+        n.also_make
+            .iter()
+            .filter_map(|d| d.file.map(|f| (d.name.clone(), f)))
+            .filter(|&(_, f)| {
+                ctx.filenodes.get(f).unwrap().lock().unwrap().last_mtime
+                    == NONEXISTENT_MTIME as uintmax_t
+            })
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    fn scenario(head_mtime: u64, before_update: u64) -> (crate::execctx::ExecContext, FileId) {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let head = enter_file(&ctx, b"cam-head");
+        let missing = enter_file(&ctx, b"cam-missing");
+        let present = enter_file(&ctx, b"cam-present");
+        ctx.filenodes
+            .get(missing)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .last_mtime = NONEXISTENT_MTIME as uintmax_t;
+        ctx.filenodes
+            .get(present)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .last_mtime = 1000;
+        {
+            let node = ctx.filenodes.get(head).unwrap();
+            let mut n = node.lock().unwrap();
+            n.last_mtime = head_mtime;
+            n.mtime_before_update = before_update;
+            for (name, id) in [("cam-missing", missing), ("cam-present", present)] {
+                n.also_make.push(DepNode {
+                    name: name.to_owned(),
+                    file: Some(id),
+                    ..DepNode::default()
+                });
+            }
+            // A peer with no file entry is skipped by both versions.
+            n.also_make.push(DepNode {
+                name: "cam-unentered".to_owned(),
+                ..DepNode::default()
+            });
+        }
+        (ctx, head)
+    }
+
+    #[test]
+    fn safe_decision_matches_oracle() {
+        for (head_mtime, before) in [(1000, 500), (1000, 1000), (500, 1000), (2, 0)] {
+            let (ctx, head) = scenario(head_mtime, before);
+            let (floc, peers) = unupdated_peers(&ctx, head);
+            assert!(floc.is_none(), "no recipe, no location");
+            assert_eq!(
+                peers,
+                oracle_decision(&ctx, head),
+                "mtimes {head_mtime}/{before}"
+            );
+            // Both emitters run to completion on the same state.
+            check_also_make_unsafe_oracle(&ctx, head);
+            super::check_also_make(&ctx, head);
+        }
+        let (ctx, head) = scenario(1000, 500);
+        assert_eq!(
+            unupdated_peers(&ctx, head).1,
+            vec!["cam-missing".to_owned()]
+        );
+    }
+
+    /// The safe `error!` message body is byte-identical to the oracle's
+    /// printf-subset formatting of the same peer name.
+    #[test]
+    fn warning_text_matches_oracle_format() {
+        let peer = "cam-missing";
+        let pcn = cname(peer.as_bytes());
+        let mut old = Vec::new();
+        unsafe {
+            crate::output::vformat_into(
+                &mut old,
+                b"warning: pattern recipe did not update peer target '%s'\0"
+                    as *const u8 as *const ::core::ffi::c_char,
+                &[FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char)],
+            );
+        }
+        let new = format!("warning: pattern recipe did not update peer target '{peer}'");
+        assert_eq!(old, new.as_bytes());
     }
 }
