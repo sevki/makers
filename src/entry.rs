@@ -1505,7 +1505,9 @@ pub extern "C" fn close_stdout() {
     let ctx = crate::execctx::ExecContext::default();
     // SAFETY: `msg` is a live, NUL-terminated buffer for the whole call.
     unsafe { crate::output::outputs(&ctx, 1, msg.as_ptr().cast()) };
-    std::process::exit(MAKE_TROUBLE);
+    // SAFETY: `exit` from an `atexit` handler matches the original C behaviour;
+    // `std::process::exit` here aborts (it re-enters Rust's own exit machinery).
+    unsafe { libc::exit(MAKE_TROUBLE) }
 }
 unsafe fn expand_command_line_file(
     ctx: &crate::execctx::ExecContext,
