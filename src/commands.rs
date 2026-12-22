@@ -38,7 +38,7 @@ use rustc_hash::FxHashMap;
 
 use std::sync::atomic::Ordering;
 
-use libc::{__errno_location, ENOENT, exit};
+use libc::{__errno_location, ENOENT};
 
 #[cfg(target_family = "wasm")]
 use crate::compat::{SIG_DFL, SIGHUP, SIGINT, SIGQUIT, SIGTERM, kill, signal};
@@ -557,57 +557,55 @@ pub unsafe extern "C" fn fatal_error_signal(sig: i32) {
     osync_clear();
     jobserver_clear();
 
-    let live_children = crate::entry::with_exec_context(|live_ctx| live_ctx.children.0.get());
+    // A user-initiated kill (as opposed to a crash signal) tears the children
+    // down with us and deletes their half-built targets.
+    let user_kill = sig == SIGTERM || sig == SIGINT || sig == SIGHUP || sig == SIGQUIT;
 
-    if sig == SIGTERM {
-        // Pass SIGTERM on to children right away so they die with us.
-        let mut c = live_children;
-        while !c.is_null() {
-            if (*c).remote() == 0 && (*c).pid > 0 {
-                kill((*c).pid, SIGTERM);
-            }
-            c = (*c).next;
+    if user_kill {
+        // Snapshot the children chain once: `(record, is_remote, pid)`. Nothing
+        // below relinks the chain or changes a pid before reaping starts, so
+        // the three passes over it see exactly what separate walks would.
+        let mut chain = Vec::new();
+        let mut c = crate::entry::with_exec_context(|live_ctx| live_ctx.children.0.get());
+        while let Some(child) = c.as_ref() {
+            chain.push((c, child.remote() != 0, child.pid));
+            c = child.next;
         }
-    }
 
-    if sig == SIGTERM || sig == SIGINT || sig == SIGHUP || sig == SIGQUIT {
-        let mut c = live_children;
-        while !c.is_null() {
-            if (*c).remote() != 0 && (*c).pid > 0 {
-                crate::entry::with_exec_context(|live_ctx| {
-                    live_ctx.remote_backend.0.kill((*c).pid, sig)
-                });
+        if sig == SIGTERM {
+            // Pass SIGTERM on to children right away so they die with us.
+            for &(_, _, pid) in chain.iter().filter(|&&(_, remote, pid)| !remote && pid > 0) {
+                kill(pid, SIGTERM);
             }
-            c = (*c).next;
+        }
+        for &(_, _, pid) in chain.iter().filter(|&&(_, remote, pid)| remote && pid > 0) {
+            crate::entry::with_exec_context(|live_ctx| live_ctx.remote_backend.0.kill(pid, sig));
         }
         // Delete the partially built targets on the *live* context: its file
         // table is the one the interrupted children were recorded in, so
         // `delete_child_targets` sees real mtimes to compare (#468).
-        let mut c = live_children;
-        while !c.is_null() {
+        for &(child, _, _) in &chain {
             // Same boundary as the reaps below: this is a kernel-invoked
             // signal handler with no Rust frame to carry a `Result`.
-            crate::entry::with_exec_context(|live_ctx| delete_child_targets(live_ctx, c))
-                .unwrap_or_else(|e| exit_on_err(e));
-            c = (*c).next;
-        }
-        // Wait for them all to die before cleaning up. Reaping walks the live
-        // children chain, so it too runs on the live context.
-        //
-        // `fatal_error_signal` is a signal handler: there is no Rust frame
-        // between here and the interrupted code to carry a `Result`, and the
-        // handler is already committed to tearing the run down, so a reap
-        // failure bridges through `exit_on_err` rather than propagating
-        // (#432 Phase B, #441).
-        while crate::entry::with_exec_context(job_slots_used) > 0 {
-            crate::entry::with_exec_context(|live_ctx| reap_children(live_ctx, 1, 0))
+            crate::entry::with_exec_context(|live_ctx| delete_child_targets(live_ctx, child))
                 .unwrap_or_else(|e| exit_on_err(e));
         }
-    } else {
-        while crate::entry::with_exec_context(job_slots_used) > 0 {
-            crate::entry::with_exec_context(|live_ctx| reap_children(live_ctx, 1, 1))
-                .unwrap_or_else(|e| exit_on_err(e));
-        }
+    }
+
+    // Wait for the children to die before cleaning up. After a user kill
+    // their deaths are expected, so reaping does not report them as errors;
+    // after a crash signal it does. Reaping walks the live children chain, so
+    // it too runs on the live context.
+    //
+    // `fatal_error_signal` is a signal handler: there is no Rust frame
+    // between here and the interrupted code to carry a `Result`, and the
+    // handler is already committed to tearing the run down, so a reap
+    // failure bridges through `exit_on_err` rather than propagating
+    // (#432 Phase B, #441).
+    let report_errors = i32::from(!user_kill);
+    while crate::entry::with_exec_context(job_slots_used) > 0 {
+        crate::entry::with_exec_context(|live_ctx| reap_children(live_ctx, 1, report_errors))
+            .unwrap_or_else(|e| exit_on_err(e));
     }
 
     // Intermediate cleanup must consult the *live* file table, not this default
@@ -617,7 +615,7 @@ pub unsafe extern "C" fn fatal_error_signal(sig: i32) {
     crate::entry::with_exec_context(|live_ctx| remove_intermediates(live_ctx, 1));
 
     if sig == SIGQUIT {
-        exit(MAKE_TROUBLE);
+        std::process::exit(MAKE_TROUBLE);
     }
 
     // Re-raise with the default handler so our exit status reflects the
@@ -626,14 +624,15 @@ pub unsafe extern "C" fn fatal_error_signal(sig: i32) {
         // Prefix-free error path: we are in a kernel-invoked signal handler and
         // must not route through a `ctx`-taking printer. Write the bare
         // diagnostic (no `make[N]:` prefix) straight to stderr, then die.
-        let err = libc::strerror(*__errno_location());
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let err = libc::strerror(errno);
         let msg = format!(
             "kill: {}\n",
             std::ffi::CStr::from_ptr(err).to_string_lossy()
         );
         let mut bytes = msg.into_bytes();
         bytes.push(0);
-        crate::output::outputs(&ctx, 1, bytes.as_ptr() as *const ::core::ffi::c_char);
+        crate::output::outputs(&ctx, 1, bytes.as_ptr().cast());
         // The end-of-run cleanup reaps the children chain and unwinds run
         // state, so it must run on the live context (the throwaway one has an
         // empty chain and would spin waiting for job slots that never free).
