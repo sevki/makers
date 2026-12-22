@@ -69,7 +69,7 @@ use crate::{
     function::func_shell_base,
     hash::{
         hash_delete_at, hash_deleted_item, hash_find_item, hash_find_slot, hash_free, hash_init,
-        hash_insert_at, hash_map, hash_map_arg, hash_print_stats, jhash,
+        hash_insert_at, hash_map, hash_map_arg, hash_print_stats, is_real_item, jhash,
     },
     job::default_shell,
     misc::{concat, cstr_bytes_or_empty},
@@ -859,20 +859,33 @@ pub unsafe fn undefine_variable_in_set(
     flocp: *const Floc,
     name: *const ::core::ffi::c_char,
     length: size_t,
-    mut origin: variable_origin,
+    origin: variable_origin,
     set: *mut variable_set,
 ) -> Result<(), crate::build_result::BuildError> {
-    let v: *mut variable;
-    let var_slot: *mut *mut variable;
-    let mut var_key: variable = variable {
-        name: ::core::ptr::null::<::core::ffi::c_char>() as *mut ::core::ffi::c_char,
-        value: ::core::ptr::null::<::core::ffi::c_char>() as *mut ::core::ffi::c_char,
+    check_valid_name(ctx, flocp, name, length)?;
+    let env_overrides = crate::entry::env_overrides(ctx);
+    // `-e` promotes an environment-origin undefine to env-override strength.
+    let origin = if env_overrides && origin == o_env {
+        o_env_override
+    } else {
+        origin
+    };
+    // A null SET means the global set.
+    let global = ctx.variable_globals.global_variable_set.as_ptr();
+    let set_ptr = if set.is_null() { global } else { set };
+    let set = set_ptr
+        .as_mut()
+        .expect("variable set pointer is non-null after the null-to-global fallback");
+    // Only `name`/`length` take part in hashing and comparison.
+    let var_key = variable {
+        name: name.cast_mut(),
+        value: ::core::ptr::null_mut(),
         fileinfo: Floc {
             filenm: None,
             lineno: 0,
             offset: 0,
         },
-        length: 0,
+        length: u32::try_from(length).expect("variable name length fits in u32"),
         recursive: 0,
         append: 0,
         conditional: 0,
@@ -886,46 +899,26 @@ pub unsafe fn undefine_variable_in_set(
         origin: 0,
         export: 0,
     };
-    check_valid_name(ctx, flocp, name, length)?;
-    // Route SET through a checked reference; null means the global set.
-    let set = if set.is_null() {
-        ctx.variable_globals.global_variable_set.as_ptr()
-    } else {
-        set
-    };
-    let set: &mut variable_set = set
-        .as_mut()
-        .expect("variable set pointer is non-null after the null-to-global fallback");
-    var_key.name = name as *mut ::core::ffi::c_char;
-    var_key.length = length as ::core::ffi::c_uint;
-    var_slot = hash_find_slot(
-        &raw mut set.table,
-        &raw mut var_key as *const ::core::ffi::c_void,
-    ) as *mut *mut variable;
-    if crate::entry::env_overrides(ctx)
-        && origin as ::core::ffi::c_uint == o_env as i32 as ::core::ffi::c_uint
-    {
-        origin = o_env_override;
+    let var_slot = hash_find_slot(&raw mut set.table, (&raw const var_key).cast());
+    let v = *var_slot;
+    if !is_real_item(v) {
+        return Ok(());
     }
-    v = *var_slot;
-    if !(v.is_null()
-        || v as *mut ::core::ffi::c_void == hash_deleted_item as *mut ::core::ffi::c_void)
-    {
-        if crate::entry::env_overrides(ctx) && (*v).origin() as i32 == o_env as i32 {
-            (*v).set_origin(o_env_override as variable_origin);
-        }
-        if origin as i32 >= (*v).origin() as i32 {
-            hash_delete_at(&raw mut set.table, var_slot as *const ::core::ffi::c_void);
-            free_variable_name_and_value(v as *const ::core::ffi::c_void);
-            free(v as *mut ::core::ffi::c_void);
-            if ::core::ptr::eq(
-                &raw const *set,
-                ctx.variable_globals.global_variable_set.as_ptr() as *const variable_set,
-            ) {
-                ctx.variable_changenum
-                    .0
-                    .fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
-            }
+    let existing = v
+        .cast::<variable>()
+        .as_mut()
+        .expect("a real hash item is a non-null variable");
+    if env_overrides && existing.origin() == o_env {
+        existing.set_origin(o_env_override);
+    }
+    if origin >= existing.origin() {
+        hash_delete_at(&raw mut set.table, var_slot.cast_const().cast());
+        free_variable_name_and_value(v);
+        free(v);
+        if ::core::ptr::eq(set_ptr, global) {
+            ctx.variable_changenum
+                .0
+                .fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
         }
     }
     Ok(())
@@ -4174,6 +4167,58 @@ mod var_name_rejection_tests {
             )
         };
         assert!(matches!(outcome, Err(BuildError::Failure)));
+    }
+
+    /// `undefine` only removes a variable whose origin is no stronger than the
+    /// requested one, treats a null set as the global set, bumps the global
+    /// change counter on removal, and is a no-op for an unknown name.
+    #[test]
+    fn undefine_respects_origin_and_defaults_to_global_set() {
+        let ctx = fresh_ctx();
+        let name = CString::new("UNDEF_ME").unwrap();
+        let value = CString::new("v").unwrap();
+        let global = ctx.variable_globals.global_variable_set.as_ptr();
+        let changenum = || {
+            ctx.variable_changenum
+                .0
+                .load(::std::sync::atomic::Ordering::Relaxed)
+        };
+        // SAFETY: `name`/`value` are NUL-terminated and outlive every call;
+        // the global set is initialized by `fresh_ctx`.
+        unsafe {
+            super::define_variable_in_set(
+                &ctx,
+                name.as_ptr(),
+                8,
+                value.as_ptr(),
+                super::o_override,
+                0,
+                global,
+                ::core::ptr::null(),
+            ).expect("well-formed definition");
+            let undefine = |origin| {
+                super::undefine_variable_in_set(
+                    &ctx,
+                    ::core::ptr::null(),
+                    name.as_ptr(),
+                    8,
+                    origin,
+                    ::core::ptr::null_mut(),
+                ).expect("well-formed name")
+            };
+            let before = changenum();
+            // A weaker origin leaves the override in place.
+            undefine(super::o_file);
+            assert!(!lookup_variable(&ctx, name.as_ptr(), 8).unwrap().is_null());
+            assert_eq!(changenum(), before);
+            // An equal origin removes it and bumps the counter.
+            undefine(super::o_override);
+            assert!(lookup_variable(&ctx, name.as_ptr(), 8).unwrap().is_null());
+            assert_eq!(changenum(), before + 1);
+            // Undefining a missing name changes nothing.
+            undefine(super::o_override);
+            assert_eq!(changenum(), before + 1);
+        }
     }
 
     /// A well-formed definition still lands, so the flip did not turn ordinary
