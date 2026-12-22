@@ -16,7 +16,7 @@ use {
         file::{NameSeq, UpdateStatus, VariableSet, VariableSetList, file, us_success},
         floc::Floc,
         load::unload_all,
-        misc::{get_tmpdir, get_tmpfile, make_toui, spin, xmalloc, xstrdup},
+        misc::{get_tmpdir, get_tmpfile, make_toui, spin, xstrdup},
         read::construct_include_path,
         strcache::{strcache_add, strcache_init, strcache_print_stats},
         variable::print_variable_data_base,
@@ -185,21 +185,41 @@ pub struct KillFields {
     pub si_pid: __pid_t,
     pub si_uid: __uid_t,
 }
+impl SigsetT {
+    /// The set holding exactly `sig`: what `sigemptyset` followed by
+    /// `sigaddset(set, sig)` produces on glibc (bit `sig - 1`, packed
+    /// little-end-first into `c_ulong` words). A signal number outside
+    /// `1..=64` — which `sigaddset` rejects with `EINVAL` — yields the empty
+    /// set.
+    fn only(sig: i32) -> Self {
+        let mut set = SigsetT { __val: [0; 16] };
+        let word_bits = usize::try_from(::core::ffi::c_ulong::BITS).ok();
+        let bit = sig
+            .checked_sub(1)
+            .and_then(|bit| usize::try_from(bit).ok())
+            .filter(|&bit| bit < 64);
+        if let (Some(bit), Some(word_bits)) = (bit, word_bits) {
+            let one: ::core::ffi::c_ulong = 1;
+            if let Some(word) = set.__val.get_mut(bit / word_bits) {
+                *word |= one << (bit % word_bits);
+            }
+        }
+        set
+    }
+}
 pub type SighandlerT = Option<unsafe extern "C" fn(i32) -> ()>;
+/// Kernel `struct sigaction`, handed to the real `sigaction(2)` and so kept
+/// `#[repr(C)]`. glibc overlays `sa_handler` and `sa_sigaction` in a union of
+/// two function pointers; only `sa_handler` is ever installed here, and any
+/// handler the kernel reports back is pointer-sized either way, so the field
+/// is a plain `SighandlerT` and reading it back needs no `unsafe`.
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct Sigaction {
-    pub __sigaction_handler: SigactionHandler,
+    pub sa_handler: SighandlerT,
     pub sa_mask: SigsetT,
     pub sa_flags: i32,
     pub sa_restorer: Option<unsafe extern "C" fn() -> ()>,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub union SigactionHandler {
-    pub sa_handler: SighandlerT,
-    pub sa_sigaction:
-        Option<unsafe extern "C" fn(i32, *mut SiginfoT, *mut ::core::ffi::c_void) -> ()>,
 }
 pub type CTypeMask = ::core::ffi::c_uint;
 pub const _ISalnum: CTypeMask = 8;
@@ -467,6 +487,21 @@ mod db_level_tests {
         set_db_level(&ctx, db_level(&ctx) | DB_PRINT | DB_WHY);
         assert_eq!(db_level(&ctx), DB_PRINT | DB_WHY);
         set_db_level(&ctx, DB_NONE);
+    }
+
+    /// `SIGUSR1` toggles: off -> `DB_BASIC`, any nonzero mask -> off, as in
+    /// `main.c`'s `db_level = db_level ? DB_NONE : DB_BASIC`.
+    #[test]
+    fn debug_signal_handler_toggles() {
+        let ctx = super::install_default_exec_context_for_test();
+        set_db_level(ctx, DB_NONE);
+        super::debug_signal_handler(super::SIGUSR1);
+        assert_eq!(db_level(ctx), DB_BASIC);
+        super::debug_signal_handler(super::SIGUSR1);
+        assert_eq!(db_level(ctx), DB_NONE);
+        set_db_level(ctx, DB_JOBS | DB_WHY);
+        super::debug_signal_handler(super::SIGUSR1);
+        assert_eq!(db_level(ctx), DB_NONE);
     }
 }
 /// Read-only `--keep-going` default: only referenced via `&raw const` as the
@@ -1375,29 +1410,28 @@ fn set_make_sync_syncout(ctx: &crate::execctx::ExecContext, value: ::core::ffi::
     ms.set_syncout(value & 1);
     ctx.make_sync.0.set(ms);
 }
-unsafe extern "C" fn bsd_signal(sig: i32, func: bsd_signal_ret_t) -> bsd_signal_ret_t {
-    let mut act: Sigaction = Sigaction {
-        __sigaction_handler: SigactionHandler { sa_handler: None },
+/// Install `func` for `sig` with BSD `signal` semantics — `SA_RESTART`, and
+/// `sig` itself blocked while the handler runs — and return the handler it
+/// replaced. Where C returned `SIG_ERR`, this returns the `sigaction` error.
+fn bsd_signal(sig: i32, func: SighandlerT) -> std::io::Result<SighandlerT> {
+    let act = Sigaction {
+        sa_handler: func,
+        sa_mask: SigsetT::only(sig),
+        sa_flags: SA_RESTART,
+        sa_restorer: None,
+    };
+    let mut oact = Sigaction {
+        sa_handler: None,
         sa_mask: SigsetT { __val: [0; 16] },
         sa_flags: 0,
         sa_restorer: None,
     };
-    let mut oact: Sigaction = Sigaction {
-        __sigaction_handler: SigactionHandler { sa_handler: None },
-        sa_mask: SigsetT { __val: [0; 16] },
-        sa_flags: 0,
-        sa_restorer: None,
-    };
-    act.__sigaction_handler.sa_handler = func as SighandlerT;
-    act.sa_flags = SA_RESTART;
-    sigemptyset(&raw mut act.sa_mask);
-    sigaddset(&raw mut act.sa_mask, sig);
-    if sigaction(sig, &raw mut act, &raw mut oact) != 0 {
-        return ::core::mem::transmute::<::libc::intptr_t, bsd_signal_ret_t>(
-            -1_i32 as ::libc::intptr_t,
-        );
+    // SAFETY: `act` and `oact` are live, `#[repr(C)]` `struct sigaction`s
+    // for the whole call; `sigaction` only reads `act` and only writes `oact`.
+    if unsafe { sigaction(sig, &raw const act, &raw mut oact) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    oact.__sigaction_handler.sa_handler as bsd_signal_ret_t
+    Ok(oact.sa_handler)
 }
 fn signal_handler_addr(handler: bsd_signal_ret_t) -> usize {
     handler.map_or(0, |handler| handler as usize)
@@ -1412,8 +1446,10 @@ unsafe fn install_fatal_signal(ctx: &crate::execctx::ExecContext, sig: i32) {
         sig,
         Some(fatal_error_signal as unsafe extern "C" fn(i32) -> ()),
     );
-    if signal_handler_addr(old_handler) == 1 {
-        bsd_signal(sig, sig_ign_handler());
+    // A failed install (C's `SIG_ERR`) is not `SIG_IGN`, so it falls through
+    // to recording the signal, as in C.
+    if old_handler.is_ok_and(|handler| signal_handler_addr(handler) == 1) {
+        let _ = bsd_signal(sig, sig_ign_handler());
     } else {
         let mut set = ctx.fatal_signal_set.0.get();
         sigaddset(&raw mut set, sig);
@@ -1509,39 +1545,46 @@ pub extern "C" fn close_stdout() {
     // `std::process::exit` here aborts (it re-enters Rust's own exit machinery).
     unsafe { libc::exit(MAKE_TROUBLE) }
 }
-unsafe fn expand_command_line_file(
+/// Normalize a file name given on the command line (a goal, or a `-f`
+/// makefile): expand a leading `~`, strip leading `./` prefixes (an empty
+/// result becomes `./`), and intern the result in the strcache.
+fn expand_command_line_file(
     ctx: &crate::execctx::ExecContext,
-    mut name: *const ::core::ffi::c_char,
-) -> Result<*const ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut expanded: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    if *name.offset(0_i32 as isize) as i32 == 0 {
-        return Err(fatal_err(
+    name_c: &::std::ffi::CStr,
+) -> Result<&'static ::std::ffi::CStr, crate::build_result::BuildError> {
+    let name = name_c.to_bytes();
+    let Some(&first) = name.first() else {
+        return Err(crate::output::msg::fatal_err(
             ctx,
-            ::core::ptr::null_mut::<Floc>(),
-            0,
-            b"empty string invalid as file name\0" as *const u8 as *const ::core::ffi::c_char,
-            &[],
+            None,
+            "empty string invalid as file name",
         ));
-    }
-    if *name.offset(0_i32 as isize) as i32 == '~' as i32 {
-        expanded = tilde_expand(ctx, name)?;
-        if !expanded.is_null() && *expanded.offset(0_i32 as isize) as i32 != 0 {
-            name = expanded;
+    };
+    let expanded: Option<Vec<u8>> = if first == b'~' {
+        // SAFETY: `name_c.as_ptr()` is a valid NUL-terminated string;
+        // `tilde_expand` returns either null or a malloc'd NUL-terminated
+        // string that we copy out and then free exactly once (`free(NULL)`
+        // is a no-op).
+        unsafe {
+            let p = tilde_expand(ctx, name_c.as_ptr())?;
+            let owned = (!p.is_null()).then(|| ::std::ffi::CStr::from_ptr(p).to_bytes().to_vec());
+            free(p.cast());
+            owned
         }
-    }
-    // Strip leading `./` prefixes via the shared safe parser core; an empty
-    // result becomes `./`. `name.add(off)` stays inside the NUL-terminated
-    // buffer, so the tail it points at is still a valid C string.
-    let bytes = ::std::ffi::CStr::from_ptr(name).to_bytes();
-    let off = crate::parser::strip_dot_slash_prefix(bytes);
-    if off == bytes.len() {
-        name = b"./\0" as *const u8 as *const ::core::ffi::c_char;
     } else {
-        name = name.add(off);
-    }
-    let cp = strcache_add(ctx, name);
-    free(expanded as *mut ::core::ffi::c_void);
-    Ok(cp)
+        None
+    };
+    let name = match &expanded {
+        Some(e) if !e.is_empty() => e.as_slice(),
+        _ => name,
+    };
+    let off = crate::parser::strip_dot_slash_prefix(name);
+    let tail: &[u8] = if off == name.len() {
+        b"./"
+    } else {
+        &name[off..]
+    };
+    Ok(crate::strcache::strcache_intern(ctx, tail))
 }
 #[cfg(test)]
 mod expand_command_line_file_tests {
@@ -1599,23 +1642,21 @@ mod expand_command_line_file_tests {
         rec(&[b'.', b'/', b'x'], &mut Vec::new(), 8);
     }
 }
-/// # Safety
+/// `SIGUSR1` handler: toggles debug output between off and `DB_BASIC`.
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe extern "C" fn debug_signal_handler(mut _sig: i32) {
+/// Registered with `sigaction` (via `bsd_signal`) as the `SIGUSR1` handler,
+/// so it must be a C-ABI function.
+pub extern "C" fn debug_signal_handler(_sig: i32) {
     // Real kernel-invoked signal handler: it cannot take an `&ExecContext`
     // parameter, so it reaches `main_0`'s live context through the `CTX_PTR`
     // borrow channel, like `fatal_error_signal`'s cleanup helpers.
     with_exec_context(|ctx| {
-        set_db_level(
-            ctx,
-            if db_level(ctx) != 0 {
-                DB_NONE
-            } else {
-                DB_BASIC
-            },
-        );
+        let next = if db_level(ctx) == DB_NONE {
+            DB_BASIC
+        } else {
+            DB_NONE
+        };
+        set_db_level(ctx, next);
     });
 }
 /// # Safety
@@ -1877,7 +1918,7 @@ fn chdir_path(dir: &::std::path::Path) -> i32 {
 
 /// Store `code` in this thread's errno, for callers that report through
 /// perror-style paths.
-fn set_errno(code: i32) {
+pub(crate) fn set_errno(code: i32) {
     // SAFETY: `__errno_location` returns this thread's valid errno slot.
     unsafe { *__errno_location() = code };
 }
@@ -2048,7 +2089,7 @@ pub unsafe fn main_0(
     install_fatal_signal(&ctx, 15);
     install_fatal_signal(&ctx, 24);
     install_fatal_signal(&ctx, 25);
-    bsd_signal(SIGCHLD, SIG_DFL);
+    let _ = bsd_signal(SIGCHLD, SIG_DFL);
     crate::output::output_init(&ctx, ::core::ptr::null_mut::<output>());
     if (*argv.offset(0_i32 as isize)).is_null() {
         let fresh33 = &mut (*argv.offset(0_i32 as isize));
@@ -2629,7 +2670,7 @@ pub unsafe fn main_0(
             guard.last_mtime = mtime;
         }
     }
-    bsd_signal(
+    let _ = bsd_signal(
         SIGCHLD,
         Some(child_handler as unsafe extern "C" fn(i32) -> ()),
     );
@@ -2647,10 +2688,7 @@ pub unsafe fn main_0(
             b"sigprocmask(SIG_SETMASK, SIGCHLD)\0" as *const u8 as *const ::core::ffi::c_char,
         ));
     }
-    bsd_signal(
-        SIGUSR1,
-        Some(debug_signal_handler as unsafe extern "C" fn(i32) -> ()),
-    );
+    let _ = bsd_signal(SIGUSR1, Some(debug_signal_handler));
     set_default_suffixes(&ctx, options)?;
     define_automatic_variables(&ctx)?;
     // Bound before the dereference rather than `?`-ed inside it, and reached
@@ -3579,85 +3617,79 @@ pub unsafe fn main_0(
     die_cleanup(&ctx, makefile_status);
     crate::build_result::result_from_status(makefile_status)
 }
+/// Handles one non-switch command-line token: a `VAR=value` assignment
+/// (recorded once in `ctx.command_variables`), a `.WAIT` marker, or a goal
+/// target (entered as a command-line goal and appended to `MAKECMDGOALS`).
+///
+/// Returns `true` iff `arg` is `.WAIT`, i.e. the next goal must wait for the
+/// ones before it. A lone `-` is ignored.
+///
+/// # Safety
+///
+/// `ctx`'s global variable set must be initialized, and every node reachable
+/// from `ctx.command_variables` must be a live `CommandVariable`.
 unsafe fn handle_non_switch_argument(
     ctx: &crate::execctx::ExecContext,
     options: &Options,
-    arg: *const ::core::ffi::c_char,
+    arg: &::std::ffi::CStr,
     origin: variable_origin,
-) -> Result<::core::ffi::c_uint, crate::build_result::BuildError> {
-    let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
-    if *arg.offset(0_i32 as isize) as i32 == '-' as i32 && *arg.offset(1_i32 as isize) as i32 == 0 {
-        return Ok(0);
+) -> Result<bool, crate::build_result::BuildError> {
+    let arg_bytes = arg.to_bytes();
+    if arg_bytes == b"-" {
+        return Ok(false);
     }
-    let v = try_variable_definition(ctx, ::core::ptr::null::<Floc>(), arg, origin, s_global)?;
+    let v = try_variable_definition(
+        ctx,
+        ::core::ptr::null::<Floc>(),
+        arg.as_ptr(),
+        origin,
+        s_global,
+    )?;
     if !v.is_null() {
-        let mut cv: *mut CommandVariable;
-        cv = ctx.command_variables.0.get();
-        while !cv.is_null() {
-            if (*cv).variable == v {
+        let head = ctx.command_variables.0.get();
+        let mut cv = head;
+        let mut already_recorded = false;
+        while let Some(node) = cv.as_ref() {
+            if node.variable == v {
+                already_recorded = true;
                 break;
             }
-            cv = (*cv).next;
+            cv = node.next;
         }
-        if cv.is_null() {
-            cv = xmalloc(::core::mem::size_of::<CommandVariable>()
-                as size_t) as *mut CommandVariable;
-            (*cv).variable = v;
-            (*cv).next = ctx.command_variables.0.get();
-            ctx.command_variables.0.set(cv);
+        if !already_recorded {
+            // Command variables live for the rest of the run and are never
+            // freed (as with the C `xmalloc`), so leaking the box is intended.
+            let node = Box::new(CommandVariable {
+                next: head,
+                variable: v,
+            });
+            ctx.command_variables.0.set(Box::into_raw(node));
         }
-    } else if *arg.offset(0_i32 as isize) as i32 != 0
-        && origin as ::core::ffi::c_uint == o_command as i32 as ::core::ffi::c_uint
-    {
-        if strcmp(arg, b".WAIT\0" as *const u8 as *const ::core::ffi::c_char) == 0 {
-            return Ok(1);
+    } else if !arg_bytes.is_empty() && origin == o_command {
+        if arg_bytes == b".WAIT" {
+            return Ok(true);
         }
-        let fname_bytes = ::std::ffi::CStr::from_ptr(expand_command_line_file(ctx, arg)?)
-            .to_bytes()
-            .to_vec();
-        let f = enter_file(ctx, &fname_bytes);
+        let fname = expand_command_line_file(ctx, arg)?.to_bytes();
+        let f = enter_file(ctx, fname);
         if let Some(node) = ctx.filenodes.get(f) {
             node.lock().expect("file node poisoned").cmd_target = true;
         }
         options.goals.borrow_mut().push(goaldep_for_file(f));
-        // NUL-terminated target name for the MAKECMDGOALS accumulation below.
-        let mut fname_c = fname_bytes.clone();
-        fname_c.push(0);
-        let fname_ptr = fname_c.as_ptr() as *const ::core::ffi::c_char;
-        let gv: *mut variable;
-        let value: *const ::core::ffi::c_char;
-        gv = lookup_named(ctx, b"MAKECMDGOALS\0")?;
-        if gv.is_null() {
-            value = fname_ptr;
-        } else {
-            let oldlen: size_t;
-            let newlen: size_t;
-            let vp: *mut ::core::ffi::c_char;
-            oldlen = strlen((*gv).value) as size_t;
-            newlen = strlen(fname_ptr) as size_t;
-            alloca_allocations.push(::std::vec::from_elem(
-                0,
-                oldlen.wrapping_add(1).wrapping_add(newlen).wrapping_add(1) as usize,
-            ));
-            vp = alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
-            memcpy(
-                vp as *mut ::core::ffi::c_void,
-                (*gv).value as *const ::core::ffi::c_void,
-                oldlen as size_t,
-            );
-            *vp.offset(oldlen as isize) = ' ' as i32 as ::core::ffi::c_char;
-            memcpy(
-                vp.offset(
-                    oldlen.wrapping_add(1) as isize,
-                ) as *mut ::core::ffi::c_char as *mut ::core::ffi::c_void,
-                fname_ptr as *const ::core::ffi::c_void,
-                (newlen as size_t).wrapping_add(1),
-            );
-            value = vp;
-        }
-        crate::variable::define_named(ctx, b"MAKECMDGOALS\0", value, o_default, 0)?;
+        // New MAKECMDGOALS value: the old value (if any), a space, then this
+        // target, NUL-terminated for `define_named` (which copies it).
+        let mut value: Vec<u8> = match lookup_named(ctx, b"MAKECMDGOALS\0")?.as_ref() {
+            Some(gv) => {
+                let mut old = ::std::ffi::CStr::from_ptr(gv.value).to_bytes().to_vec();
+                old.push(b' ');
+                old
+            }
+            None => Vec::new(),
+        };
+        value.extend_from_slice(fname);
+        value.push(0);
+        crate::variable::define_named(ctx, b"MAKECMDGOALS\0", value.as_ptr().cast(), o_default, 0)?;
     }
-    Ok(0)
+    Ok(false)
 }
 /// # Safety
 ///
@@ -4040,11 +4072,7 @@ fn apply_value_switch(
                 *ctx.temp_stdin_name.borrow_mut() = Some(name.clone());
                 name
             } else {
-                // SAFETY: `expand_command_line_file` requires a valid
-                // NUL-terminated C string (`coptarg`, as above) and returns
-                // one.
-                unsafe { ::core::ffi::CStr::from_ptr(expand_command_line_file(ctx, coptarg)?) }
-                    .to_owned()
+                expand_command_line_file(ctx, &resolved)?.to_owned()
             };
             list.push(stored);
             if let Some(oc) = cs_origin {
@@ -4307,15 +4335,15 @@ fn decode_switches(
         use std::os::unix::ffi::OsStrExt;
         #[cfg(target_os = "wasi")]
         use std::os::wasi::ffi::OsStrExt;
-        let mut found_wait: ::core::ffi::c_uint = 0;
+        let mut found_wait = false;
         for tok in rest {
             let ctok = ::std::ffi::CString::new(tok.as_bytes()).unwrap_or_default();
             let prior_found_wait = found_wait;
-            // SAFETY: `handle_non_switch_argument` requires a valid
-            // NUL-terminated C string; `ctok` is a live `CString`.
-            found_wait =
-                unsafe { handle_non_switch_argument(ctx, options, ctok.as_ptr(), origin)? };
-            if prior_found_wait != 0 {
+            // SAFETY: `ctx`'s global variable set is initialized before
+            // switches are decoded, and `ctx.command_variables` only ever
+            // holds nodes pushed by `handle_non_switch_argument` itself.
+            found_wait = unsafe { handle_non_switch_argument(ctx, options, &ctok, origin)? };
+            if prior_found_wait {
                 if let Some(last) = options.goals.borrow_mut().last_mut() {
                     last.dep.wait_here = true;
                 }
@@ -7530,9 +7558,24 @@ mod decode_switches_error_paths {
     fn empty_file_name_is_an_error_not_an_exit() {
         let _ctx = install_default_exec_context_for_test();
         let ctx = ExecContext::default();
-        // SAFETY: `c""` is a valid NUL-terminated C string.
-        let r = unsafe { expand_command_line_file(&ctx, c"".as_ptr()) };
+        let r = expand_command_line_file(&ctx, c"");
         assert_eq!(r.err(), Some(BuildError::Failure));
+    }
+
+    #[test]
+    fn command_line_file_strips_dot_slash_prefixes() {
+        let _ctx = install_default_exec_context_for_test();
+        let ctx = ExecContext::default();
+        let cases: [(&::std::ffi::CStr, &::std::ffi::CStr); 5] = [
+            (c"foo", c"foo"),
+            (c"./foo", c"foo"),
+            (c".//.///foo/bar", c"foo/bar"),
+            (c"./", c"./"),
+            (c"././/", c"./"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(expand_command_line_file(&ctx, input), Ok(want), "{input:?}");
+        }
     }
 
     #[test]
@@ -7620,5 +7663,334 @@ mod close_stdout_tests {
             close_stdout_message(true, custom).as_deref(),
             Some(&b"write error: stdout: Input/output error\n\0"[..])
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bsd_signal_tests {
+    use super::{
+        SA_RESTART, Sigaction, SighandlerT, SiginfoT, SigsetT, bsd_signal, sigaction, sigaddset,
+        sigemptyset, signal_handler_addr,
+    };
+
+    /// The pre-cleanup `struct sigaction` layout, with glibc's handler union,
+    /// kept so the oracle below can stay verbatim.
+    #[derive(Copy, Clone)]
+    #[repr(C)]
+    struct OracleSigaction {
+        __sigaction_handler: SigactionHandler,
+        sa_mask: SigsetT,
+        sa_flags: i32,
+        sa_restorer: Option<unsafe extern "C" fn() -> ()>,
+    }
+    #[derive(Copy, Clone)]
+    #[repr(C)]
+    union SigactionHandler {
+        sa_handler: SighandlerT,
+        sa_sigaction:
+            Option<unsafe extern "C" fn(i32, *mut SiginfoT, *mut ::core::ffi::c_void) -> ()>,
+    }
+    /// The real `sigaction`, taking the union-bearing layout the oracle uses
+    /// (identical in size and field offsets to `Sigaction`).
+    unsafe fn oracle_sigaction(
+        sig: i32,
+        act: *const OracleSigaction,
+        oact: *mut OracleSigaction,
+    ) -> i32 {
+        sigaction(sig, act.cast(), oact.cast())
+    }
+
+    /// The pre-cleanup `bsd_signal`, kept verbatim (modulo the layout copy
+    /// above) as a differential oracle.
+    unsafe fn bsd_signal_unsafe_oracle(sig: i32, func: SighandlerT) -> SighandlerT {
+        let mut act: OracleSigaction = OracleSigaction {
+            __sigaction_handler: SigactionHandler { sa_handler: None },
+            sa_mask: SigsetT { __val: [0; 16] },
+            sa_flags: 0,
+            sa_restorer: None,
+        };
+        let mut oact: OracleSigaction = OracleSigaction {
+            __sigaction_handler: SigactionHandler { sa_handler: None },
+            sa_mask: SigsetT { __val: [0; 16] },
+            sa_flags: 0,
+            sa_restorer: None,
+        };
+        act.__sigaction_handler.sa_handler = func as SighandlerT;
+        act.sa_flags = SA_RESTART;
+        sigemptyset(&raw mut act.sa_mask);
+        sigaddset(&raw mut act.sa_mask, sig);
+        if oracle_sigaction(sig, &raw mut act, &raw mut oact) != 0 {
+            return ::core::mem::transmute::<::libc::intptr_t, SighandlerT>(
+                -1_i32 as ::libc::intptr_t,
+            );
+        }
+        oact.__sigaction_handler.sa_handler as SighandlerT
+    }
+
+    /// Test handler only ever installed (never delivered); `sigaction`
+    /// stores its address, so it must be a C-ABI function.
+    extern "C" fn handler_a(_sig: i32) {}
+    /// Second test handler, distinguishable from `handler_a` by address;
+    /// installed with `sigaction`, so it must be a C-ABI function.
+    extern "C" fn handler_b(_sig: i32) {}
+    const HANDLER_A: SighandlerT = Some(handler_a);
+    const HANDLER_B: SighandlerT = Some(handler_b);
+
+    fn installed(sig: i32) -> Sigaction {
+        let mut q = Sigaction {
+            sa_handler: None,
+            sa_mask: SigsetT { __val: [0; 16] },
+            sa_flags: 0,
+            sa_restorer: None,
+        };
+        assert_eq!(unsafe { sigaction(sig, std::ptr::null(), &mut q) }, 0);
+        q
+    }
+
+    /// `SigsetT::only` builds the same mask as `sigemptyset` + `sigaddset`
+    /// for every signal glibc accepts and for out-of-range numbers. (32 and
+    /// 33 are glibc-internal: `sigaddset` refuses them, and so does
+    /// `sigaction`, so the mask built for them is never used.)
+    #[test]
+    fn only_matches_libc_sigaddset() {
+        for sig in (-1..=66).filter(|sig| !matches!(sig, 32 | 33)) {
+            let mut expected = SigsetT { __val: [0; 16] };
+            unsafe {
+                sigemptyset(&raw mut expected);
+                sigaddset(&raw mut expected, sig);
+            }
+            assert_eq!(SigsetT::only(sig).__val, expected.__val, "signal {sig}");
+        }
+    }
+
+    /// Installing through the safe `bsd_signal` and through the oracle leaves
+    /// the same disposition behind and reports the same previous handler.
+    #[test]
+    fn bsd_signal_matches_oracle() {
+        let sig = libc::SIGUSR2;
+        let original = unsafe { bsd_signal_unsafe_oracle(sig, HANDLER_A) };
+        let via_oracle = installed(sig);
+
+        let prev = bsd_signal(sig, HANDLER_B).expect("SIGUSR2 is installable");
+        assert_eq!(signal_handler_addr(prev), signal_handler_addr(HANDLER_A));
+        let via_safe = installed(sig);
+        assert_eq!(
+            signal_handler_addr(via_safe.sa_handler),
+            signal_handler_addr(HANDLER_B)
+        );
+        // Only the first 64 signal bits come from the kernel; the libc may
+        // copy stale stack bytes into the rest of the reported mask.
+        let kernel_words = 64 / usize::try_from(::core::ffi::c_ulong::BITS).unwrap();
+        assert_eq!(
+            via_safe.sa_mask.__val[..kernel_words],
+            via_oracle.sa_mask.__val[..kernel_words]
+        );
+        assert_eq!(
+            via_safe.sa_mask.__val[..kernel_words],
+            SigsetT::only(sig).__val[..kernel_words]
+        );
+        assert_eq!(via_safe.sa_flags, via_oracle.sa_flags);
+
+        let prev = unsafe { bsd_signal_unsafe_oracle(sig, original) };
+        assert_eq!(signal_handler_addr(prev), signal_handler_addr(HANDLER_B));
+    }
+
+    /// Where the oracle returned `SIG_ERR`, the safe version returns the
+    /// `sigaction` error instead.
+    #[test]
+    fn bsd_signal_reports_errors() {
+        for sig in [0, libc::SIGKILL, libc::SIGSTOP, 65] {
+            let oracle = unsafe { bsd_signal_unsafe_oracle(sig, HANDLER_A) };
+            assert_eq!(signal_handler_addr(oracle), usize::MAX, "signal {sig}");
+            let err = bsd_signal(sig, HANDLER_A).expect_err("sigaction must refuse");
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "signal {sig}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod handle_non_switch_argument_oracle_tests {
+    use super::*;
+    use crate::misc::xmalloc;
+    use std::ffi::{CStr, CString};
+
+    /// The original c2rust `handle_non_switch_argument`, preserved verbatim
+    /// (bar the name) as a differential oracle for the safe rewrite.
+    unsafe fn handle_non_switch_argument_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        options: &Options,
+        arg: *const ::core::ffi::c_char,
+        origin: variable_origin,
+    ) -> Result<::core::ffi::c_uint, crate::build_result::BuildError> {
+        let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
+        if *arg.offset(0_i32 as isize) as i32 == '-' as i32
+            && *arg.offset(1_i32 as isize) as i32 == 0
+        {
+            return Ok(0);
+        }
+        let v = try_variable_definition(ctx, ::core::ptr::null::<Floc>(), arg, origin, s_global)?;
+        if !v.is_null() {
+            let mut cv: *mut CommandVariable;
+            cv = ctx.command_variables.0.get();
+            while !cv.is_null() {
+                if (*cv).variable == v {
+                    break;
+                }
+                cv = (*cv).next;
+            }
+            if cv.is_null() {
+                cv = xmalloc(::core::mem::size_of::<CommandVariable>()
+                    as size_t) as *mut CommandVariable;
+                (*cv).variable = v;
+                (*cv).next = ctx.command_variables.0.get();
+                ctx.command_variables.0.set(cv);
+            }
+        } else if *arg.offset(0_i32 as isize) as i32 != 0
+            && origin as ::core::ffi::c_uint == o_command as i32 as ::core::ffi::c_uint
+        {
+            if strcmp(arg, b".WAIT\0" as *const u8 as *const ::core::ffi::c_char) == 0 {
+                return Ok(1);
+            }
+            let fname_bytes = expand_command_line_file(ctx, ::std::ffi::CStr::from_ptr(arg))?
+                .to_bytes()
+                .to_vec();
+            let f = enter_file(ctx, &fname_bytes);
+            if let Some(node) = ctx.filenodes.get(f) {
+                node.lock().expect("file node poisoned").cmd_target = true;
+            }
+            options.goals.borrow_mut().push(goaldep_for_file(f));
+            let mut fname_c = fname_bytes.clone();
+            fname_c.push(0);
+            let fname_ptr = fname_c.as_ptr() as *const ::core::ffi::c_char;
+            let gv: *mut variable;
+            let value: *const ::core::ffi::c_char;
+            gv = lookup_named(ctx, b"MAKECMDGOALS\0")?;
+            if gv.is_null() {
+                value = fname_ptr;
+            } else {
+                let oldlen: size_t;
+                let newlen: size_t;
+                let vp: *mut ::core::ffi::c_char;
+                oldlen = strlen((*gv).value) as size_t;
+                newlen = strlen(fname_ptr) as size_t;
+                alloca_allocations.push(::std::vec::from_elem(
+                    0,
+                    oldlen.wrapping_add(1).wrapping_add(newlen).wrapping_add(1) as usize,
+                ));
+                vp =
+                    alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
+                memcpy(
+                    vp as *mut ::core::ffi::c_void,
+                    (*gv).value as *const ::core::ffi::c_void,
+                    oldlen as size_t,
+                );
+                *vp.offset(oldlen as isize) = ' ' as i32 as ::core::ffi::c_char;
+                memcpy(
+                    vp.offset(
+                        oldlen.wrapping_add(1) as isize,
+                    ) as *mut ::core::ffi::c_char as *mut ::core::ffi::c_void,
+                    fname_ptr as *const ::core::ffi::c_void,
+                    (newlen as size_t).wrapping_add(1),
+                );
+                value = vp;
+            }
+            crate::variable::define_named(ctx, b"MAKECMDGOALS\0", value, o_default, 0)?;
+        }
+        Ok(0)
+    }
+
+    /// Everything `handle_non_switch_argument` affects, gathered for
+    /// comparison after feeding it a sequence of tokens.
+    #[derive(Debug, PartialEq)]
+    struct Outcome {
+        waits: Vec<bool>,
+        makecmdgoals: Option<Vec<u8>>,
+        command_variables: Vec<(Vec<u8>, Vec<u8>)>,
+        goal_count: usize,
+    }
+
+    fn run(
+        tokens: &[&str],
+        origin: variable_origin,
+        handle: impl Fn(
+            &crate::execctx::ExecContext,
+            &Options,
+            &CStr,
+            variable_origin,
+        ) -> Result<bool, crate::build_result::BuildError>,
+    ) -> Outcome {
+        initialize_stopchar_map();
+        let _ctx = install_default_exec_context_for_test();
+        let ctx = crate::execctx::ExecContext::default();
+        unsafe { crate::variable::init_hash_global_variable_set(&ctx) };
+        let options = Options::new();
+        let waits = tokens
+            .iter()
+            .map(|t| handle(&ctx, &options, &CString::new(*t).unwrap(), origin).unwrap())
+            .collect();
+        let goal_count = options.goals.borrow().len();
+        unsafe {
+            let gv = lookup_named(&ctx, b"MAKECMDGOALS\0").unwrap();
+            let makecmdgoals = gv
+                .as_ref()
+                .map(|gv| CStr::from_ptr(gv.value).to_bytes().to_vec());
+            let mut command_variables = Vec::new();
+            let mut cv = ctx.command_variables.0.get();
+            while let Some(node) = cv.as_ref() {
+                let v = &*node.variable;
+                command_variables.push((
+                    CStr::from_ptr(v.name).to_bytes().to_vec(),
+                    CStr::from_ptr(v.value).to_bytes().to_vec(),
+                ));
+                cv = node.next;
+            }
+            Outcome {
+                waits,
+                makecmdgoals,
+                command_variables,
+                goal_count,
+            }
+        }
+    }
+
+    fn check(tokens: &[&str], origin: variable_origin) -> Outcome {
+        let new = run(tokens, origin, |ctx, options, arg, origin| unsafe {
+            handle_non_switch_argument(ctx, options, arg, origin)
+        });
+        let oracle = run(tokens, origin, |ctx, options, arg, origin| unsafe {
+            handle_non_switch_argument_unsafe_oracle(ctx, options, arg.as_ptr(), origin)
+                .map(|w| w != 0)
+        });
+        assert_eq!(new, oracle, "tokens {tokens:?}");
+        new
+    }
+
+    #[test]
+    fn command_line_goals_and_variables_match_oracle() {
+        let outcome = check(
+            &[
+                "-", "FOO=1", "all", "BAR:=2", ".WAIT", "install", "FOO=3", "", "sub/x",
+            ],
+            o_command,
+        );
+        assert_eq!(
+            outcome.makecmdgoals.as_deref(),
+            Some(&b"all install sub/x"[..])
+        );
+        assert_eq!(outcome.goal_count, 3);
+        assert_eq!(outcome.waits.iter().filter(|w| **w).count(), 1);
+        assert_eq!(outcome.command_variables.len(), 2);
+    }
+
+    #[test]
+    fn single_goal_matches_oracle() {
+        check(&["all"], o_command);
+        check(&[".WAIT"], o_command);
+        check(&["-"], o_command);
+    }
+
+    #[test]
+    fn non_command_origin_ignores_goals_like_oracle() {
+        check(&["all", "X=y", ".WAIT", "X=z"], o_env);
     }
 }

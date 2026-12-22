@@ -451,14 +451,36 @@ pub unsafe fn patsubst_expand_pat(
     );
     append_bytes(ctx, o, &out)
 }
+/// Look up the builtin function whose name starts `s`.
+///
+/// The name is the leading run of `MAP_USERFUNC` bytes; it must be non-empty
+/// and be followed by a NUL, blank or newline, otherwise `s` does not name a
+/// builtin and null is returned. Returns null as well when no builtin has
+/// that name.
+///
+/// # Safety
+///
+/// `s` must point to a valid NUL-terminated string, and `ctx.function_table`
+/// must have been initialised by [`hash_init_function_table`].
 unsafe fn lookup_function(
     ctx: &crate::execctx::ExecContext,
     s: *const ::core::ffi::c_char,
 ) -> *const FunctionTableEntry {
-    let mut function_table_entry_key: FunctionTableEntry = FunctionTableEntry {
+    let bytes = ::core::ffi::CStr::from_ptr(s).to_bytes_with_nul();
+    // The trailing NUL is never `MAP_USERFUNC`, so the run always ends in
+    // bounds and `bytes[len]` is the delimiter.
+    let len = bytes
+        .iter()
+        .position(|&c| !stop_set(c, crate::entry::MAP_USERFUNC))
+        .unwrap_or(bytes.len() - 1);
+    if len == 0 || !stop_set(bytes[len], MAP_NUL | MAP_BLANK | MAP_NEWLINE) {
+        return ::core::ptr::null();
+    }
+    let key = FunctionTableEntry {
         fptr: C2RustUnnamed { func_ptr: None },
-        name: ::core::ptr::null::<::core::ffi::c_char>(),
-        len: 0,
+        name: s,
+        // C stores `(unsigned char) (e - s)`: keep the mod-256 wrap.
+        len: u8::try_from(len % 256).unwrap_or_default(),
         minimum_args: 0,
         maximum_args: 0,
         expand_args: 0,
@@ -466,28 +488,99 @@ unsafe fn lookup_function(
         adds_command: 0,
         safe_fn: 0,
     };
-    let mut e: *const ::core::ffi::c_char = s;
-    while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
-        .offset(*e as ::core::ffi::c_uchar as isize) as i32
-        & 0x2000_i32
-        != 0
-    {
-        e = e.offset(1_i32 as isize);
-    }
-    if e == s
-        || !(*(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
+    hash_find_item(ctx.function_table.0.as_ptr(), (&raw const key).cast())
+        .cast_const()
+        .cast()
+}
+#[cfg(test)]
+mod lookup_function_tests {
+    use super::*;
+
+    /// The pre-cleanup c2rust body, kept verbatim as a differential oracle.
+    unsafe fn lookup_function_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        s: *const ::core::ffi::c_char,
+    ) -> *const FunctionTableEntry {
+        let mut function_table_entry_key: FunctionTableEntry = FunctionTableEntry {
+            fptr: C2RustUnnamed { func_ptr: None },
+            name: ::core::ptr::null::<::core::ffi::c_char>(),
+            len: 0,
+            minimum_args: 0,
+            maximum_args: 0,
+            expand_args: 0,
+            alloc_fn: 0,
+            adds_command: 0,
+            safe_fn: 0,
+        };
+        let mut e: *const ::core::ffi::c_char = s;
+        while *(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
             .offset(*e as ::core::ffi::c_uchar as isize) as i32
-            & (0x1_i32 | (0x2_i32 | 0x4_i32))
-            != 0)
-    {
-        return ::core::ptr::null::<FunctionTableEntry>();
+            & 0x2000_i32
+            != 0
+        {
+            e = e.offset(1_i32 as isize);
+        }
+        if e == s
+            || !(*(stopchar_map().as_ptr() as *mut ::core::ffi::c_ushort)
+                .offset(*e as ::core::ffi::c_uchar as isize) as i32
+                & (0x1_i32 | (0x2_i32 | 0x4_i32))
+                != 0)
+        {
+            return ::core::ptr::null::<FunctionTableEntry>();
+        }
+        function_table_entry_key.name = s;
+        function_table_entry_key.len =
+            e.offset_from(s) as ::core::ffi::c_long as ::core::ffi::c_uchar;
+        hash_find_item(
+            ctx.function_table.0.as_ptr(),
+            &raw mut function_table_entry_key as *const ::core::ffi::c_void,
+        ) as *const FunctionTableEntry
     }
-    function_table_entry_key.name = s;
-    function_table_entry_key.len = e.offset_from(s) as ::core::ffi::c_long as ::core::ffi::c_uchar;
-    hash_find_item(
-        ctx.function_table.0.as_ptr(),
-        &raw mut function_table_entry_key as *const ::core::ffi::c_void,
-    ) as *const FunctionTableEntry
+
+    #[test]
+    fn lookup_function_matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        unsafe { hash_init_function_table(&ctx) };
+        let long_and = {
+            // 256 + 3 bytes: the C `(unsigned char)` length wraps to 3, so this
+            // resolves to `and` in both versions.
+            let mut v = b"and".to_vec();
+            v.extend(std::iter::repeat_n(b'x', 256));
+            v.extend_from_slice(b" a\0");
+            v
+        };
+        let inputs: Vec<&[u8]> = vec![
+            b"and a,b\0",
+            b"subst a,b,c\0",
+            b"word\0",
+            b"words\tx\0",
+            b"foreach\nx\0",
+            b"eval\0",
+            b"call f\0",
+            b"nosuchfn x\0",
+            b"subst,a\0",
+            b"subst)\0",
+            b" subst x\0",
+            b"\0",
+            b"$(x)\0",
+            b"or x\0",
+            b"orx\0",
+            &long_and,
+        ];
+        let mut found = 0;
+        for input in inputs {
+            let p = input.as_ptr().cast::<::core::ffi::c_char>();
+            let (new, old) = unsafe {
+                (
+                    lookup_function(&ctx, p),
+                    lookup_function_unsafe_oracle(&ctx, p),
+                )
+            };
+            assert_eq!(new, old, "input {:?}", String::from_utf8_lossy(input));
+            found += usize::from(!new.is_null());
+        }
+        assert_eq!(found, 9);
+    }
 }
 /// Does `s` match a `%`-pattern whose literal text before the `%` is
 /// `prefix` and whose literal text after it is `suffix`? The `%` stands for
@@ -2779,69 +2872,205 @@ mod selection_tests {
         assert!(unsafe { emit(func_wordlist_checked, &[b"3", b"2", b"a b c d"]) }.is_empty());
     }
 }
+/// `$(foreach VAR,LIST,TEXT)`: bind `VAR` (the first word of its expanded
+/// argument) as an automatic variable in a fresh scope, expand `TEXT` once
+/// per whitespace-separated word of the expanded `LIST`, and append the
+/// results to the output buffer separated by single spaces.
 unsafe fn func_foreach(
     ctx: &crate::execctx::ExecContext,
     mut o: *mut ::core::ffi::c_char,
     argv: *mut *mut ::core::ffi::c_char,
-    mut _funcname: *const ::core::ffi::c_char,
+    _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let varname = ExpandedArg::new(
-        ctx,
-        *argv.offset(0_i32 as isize),
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    )?;
-    let list = ExpandedArg::new(
-        ctx,
-        *argv.offset(1_i32 as isize),
-        ::core::ptr::null::<::core::ffi::c_char>(),
-    )?;
-    let body: *const ::core::ffi::c_char = *argv.offset(2_i32 as isize);
-    let mut doneany: i32 = 0;
-    let mut list_iterator: *const ::core::ffi::c_char = list.as_ptr();
-    let mut p: *const ::core::ffi::c_char;
-    let mut len: size_t = 0;
-    let var: *mut variable;
-    let vp: *mut ::core::ffi::c_char = next_token(varname.as_ptr());
-    // Bridge to the safe `end_of_token`: terminate the token by writing a NUL
-    // at `vp + token_len` (the offset of the first whitespace/NUL).
-    let vp_eot = vp.add(end_of_token(
-        ::core::slice::from_raw_parts(vp as *const u8, strlen(vp)),
-    ));
-    *vp_eot = 0;
+    // The function table registers `foreach` with exactly three arguments.
+    let [varname_arg, list_arg, body] = *argv.cast::<[*mut ::core::ffi::c_char; 3]>();
+    let varname = ExpandedArg::new(ctx, varname_arg, ::core::ptr::null())?;
+    let list = ExpandedArg::new(ctx, list_arg, ::core::ptr::null())?;
+    let name = tokens(::core::ffi::CStr::from_ptr(varname.as_ptr()).to_bytes())
+        .next()
+        .unwrap_or_default();
+    let words = ::core::ffi::CStr::from_ptr(list.as_ptr()).to_bytes();
     push_new_variable_scope(ctx);
     // `inspect_err` rather than a bare `?`: the scope pushed above is popped at
     // the tail, and that has to happen on the rejection path too or the
     // rejected expansion leaves an automatic scope installed (#561).
-    var = define_variable_in_set(
+    let var = define_variable_in_set(
         ctx,
-        vp,
-        strlen(vp) as size_t,
-        b"\0" as *const u8 as *const ::core::ffi::c_char,
+        name.as_ptr().cast(),
+        name.len(),
+        c"".as_ptr(),
         o_automatic,
         0,
         (*ctx.variable_globals.current_variable_set_list.get()).set,
         NILF,
     ).inspect_err(|_| pop_variable_scope(ctx))?;
-    loop {
-        p = find_next_token(&raw mut list_iterator, &raw mut len);
-        if p.is_null() {
-            break;
-        }
-        free((*var).value as *mut ::core::ffi::c_void);
-        (*var).value = xstrndup(p, len);
+    for (i, word) in tokens(words).enumerate() {
+        free(::core::mem::replace(
+            &mut (*var).value,
+            xstrndup(word.as_ptr().cast(), word.len()),
+        ).cast());
         let result = ExpandedArg::from_raw(
-            allocated_expand_string_for_file(ctx, body, ::core::ptr::null_mut::<File>())
+            allocated_expand_string_for_file(ctx, body, ::core::ptr::null_mut())
                 .inspect_err(|_| pop_variable_scope(ctx))?,
         );
-        o = variable_buffer_output(ctx, o, result.as_ptr(), strlen(result.as_ptr()) as size_t);
-        o = variable_buffer_output(ctx, o, b" \0" as *const u8 as *const ::core::ffi::c_char, 1);
-        doneany = 1;
-    }
-    if doneany != 0 {
-        o = o.offset(-1_i32 as isize);
+        if i > 0 {
+            o = variable_buffer_output(ctx, o, c" ".as_ptr(), 1);
+        }
+        let expanded = ::core::ffi::CStr::from_ptr(result.as_ptr()).to_bytes();
+        o = variable_buffer_output(ctx, o, expanded.as_ptr().cast(), expanded.len());
     }
     pop_variable_scope(ctx);
     Ok(o)
+}
+#[cfg(test)]
+mod foreach_tests {
+    //! AGENTS.md rule #3: the pre-conversion body of `func_foreach` is kept
+    //! verbatim as `func_foreach_unsafe_oracle` and driven through the real
+    //! variable-output buffer against the converted handler.
+    use {
+        super::{
+            ExpandedArg, File, NILF, allocated_expand_string_for_file, define_variable_in_set,
+            end_of_token, find_next_token, free, func_foreach, next_token, o_automatic,
+            pop_variable_scope, push_new_variable_scope, size_t, strlen, variable,
+            variable_buffer_output, xstrndup,
+        },
+        crate::{
+            entry::initialize_stopchar_map,
+            expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
+        },
+        std::ffi::{CString, c_char},
+    };
+
+    unsafe fn func_foreach_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut o: *mut ::core::ffi::c_char,
+        argv: *mut *mut ::core::ffi::c_char,
+        mut _funcname: *const ::core::ffi::c_char,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        let varname = ExpandedArg::new(
+            ctx,
+            *argv.offset(0_i32 as isize),
+            ::core::ptr::null::<::core::ffi::c_char>(),
+        )?;
+        let list = ExpandedArg::new(
+            ctx,
+            *argv.offset(1_i32 as isize),
+            ::core::ptr::null::<::core::ffi::c_char>(),
+        )?;
+        let body: *const ::core::ffi::c_char = *argv.offset(2_i32 as isize);
+        let mut doneany: i32 = 0;
+        let mut list_iterator: *const ::core::ffi::c_char = list.as_ptr();
+        let mut p: *const ::core::ffi::c_char;
+        let mut len: size_t = 0;
+        let var: *mut variable;
+        let vp: *mut ::core::ffi::c_char = next_token(varname.as_ptr());
+        // Bridge to the safe `end_of_token`: terminate the token by writing a NUL
+        // at `vp + token_len` (the offset of the first whitespace/NUL).
+        let vp_eot = vp.add(end_of_token(
+            ::core::slice::from_raw_parts(vp as *const u8, strlen(vp)),
+        ));
+        *vp_eot = 0;
+        push_new_variable_scope(ctx);
+        // `inspect_err` rather than a bare `?`: the scope pushed above is popped at
+        // the tail, and that has to happen on the rejection path too or the
+        // rejected expansion leaves an automatic scope installed (#561).
+        var = define_variable_in_set(
+            ctx,
+            vp,
+            strlen(vp) as size_t,
+            b"\0" as *const u8 as *const ::core::ffi::c_char,
+            o_automatic,
+            0,
+            (*ctx.variable_globals.current_variable_set_list.get()).set,
+            NILF,
+        ).inspect_err(|_| pop_variable_scope(ctx))?;
+        loop {
+            p = find_next_token(&raw mut list_iterator, &raw mut len);
+            if p.is_null() {
+                break;
+            }
+            free((*var).value as *mut ::core::ffi::c_void);
+            (*var).value = xstrndup(p, len);
+            let result = ExpandedArg::from_raw(
+                allocated_expand_string_for_file(ctx, body, ::core::ptr::null_mut::<File>())
+                    .inspect_err(|_| pop_variable_scope(ctx))?,
+            );
+            o = variable_buffer_output(ctx, o, result.as_ptr(), strlen(result.as_ptr()) as size_t);
+            o = variable_buffer_output(
+                ctx,
+                o,
+                b" \0" as *const u8 as *const ::core::ffi::c_char,
+                1,
+            );
+            doneany = 1;
+        }
+        if doneany != 0 {
+            o = o.offset(-1_i32 as isize);
+        }
+        pop_variable_scope(ctx);
+        Ok(o)
+    }
+
+    type Handler = unsafe fn(
+        &crate::execctx::ExecContext,
+        *mut c_char,
+        *mut *mut c_char,
+        *const c_char,
+    ) -> Result<*mut c_char, crate::build_result::BuildError>;
+
+    /// Run `handler` over `args` through a fresh variable-output buffer and
+    /// return the bytes up to the returned cursor.
+    fn emit(handler: Handler, args: &[&[u8]]) -> Vec<u8> {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        initialize_stopchar_map();
+        let cstrs: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let mut argv: Vec<*mut c_char> = cstrs.iter().map(|c| c.as_ptr().cast_mut()).collect();
+        argv.push(::core::ptr::null_mut());
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: `ctx` is freshly built and only used on this thread; `argv`
+        // holds three NUL-terminated strings that outlive the call, and
+        // `start` is the freshly initialized output cursor.
+        let end = unsafe {
+            super::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            let start = initialize_variable_output(&ctx);
+            handler(&ctx, start, argv.as_mut_ptr(), c"foreach".as_ptr())
+        }.expect("harness drives only valid inputs");
+        let base = ctx.variable_buffer.ptr();
+        let len = end.addr() - base.addr();
+        (0..len)
+            .map(|i| u8::from_ne_bytes(ctx.variable_buffer.byte_at(i).to_ne_bytes()))
+            .collect()
+    }
+
+    #[test]
+    fn func_foreach_matches_unsafe_oracle() {
+        let cases: &[&[&[u8]]] = &[
+            &[b"x", b"a b c", b"<$(x)>"],
+            &[b"  x  ", b"  a\tb   c  ", b"$(x).o"],
+            &[b"x y", b"a b", b"$(x)$(y)"], // only the first word names the var
+            &[b"x", b"", b"$(x)"],          // empty list -> empty
+            &[b"x", b"   ", b"$(x)"],
+            &[b"x", b"a b c", b""], // empty bodies still get separators
+            &[b"", b"a b", b"-"],   // empty variable name
+            &[b"x", b"a b", b"$(foreach y,1 2,$(x)$(y))"],
+        ];
+        for c in cases {
+            assert_eq!(
+                emit(func_foreach, c),
+                emit(func_foreach_unsafe_oracle, c),
+                "safe vs unsafe oracle diverged for args {c:?}"
+            );
+        }
+        assert_eq!(
+            emit(func_foreach, &[b"x", b"a b c", b"<$(x)>"]),
+            b"<a> <b> <c>"
+        );
+        assert_eq!(emit(func_foreach, &[b"x", b"a b c", b""]), b"  ");
+        assert!(emit(func_foreach, &[b"x", b"", b"$(x)"]).is_empty());
+    }
 }
 unsafe fn func_let(
     ctx: &crate::execctx::ExecContext,
@@ -4165,7 +4394,7 @@ pub unsafe fn func_shell_base(
         free(*command_argv.offset(0_i32 as isize) as *mut ::core::ffi::c_void);
         free(command_argv as *mut ::core::ffi::c_void);
     }
-    free_childbase(&raw mut child);
+    free_childbase(&mut child);
     match rejected {
         Some(e) => Err(e),
         None => Ok(o),

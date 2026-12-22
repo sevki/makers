@@ -11,7 +11,7 @@ use {
         misc::{lindex, xstrdup, xstrndup},
         output::FmtArg,
     },
-    libc::{free, memcpy, strchr, strlen, strncmp},
+    libc::{free, strchr, strlen, strncmp},
 };
 extern "C" {
     static mut environ: *mut *mut ::core::ffi::c_char;
@@ -81,47 +81,47 @@ fn stop_set(c: ::core::ffi::c_char, mask: i32) -> bool {
 // `ExecContext` as `ctx.expanding_var`/`ctx.reading_file` (see
 // `execctx::ExecContext::expanding_var_floc`); every use below reads/writes
 // through those owned fields instead of process-wide statics.
-pub const VARIABLE_BUFFER_ZONE: i32 = 5;
+/// Slack kept past the written bytes before `variable_buffer_output` grows
+/// the buffer.
+pub const VARIABLE_BUFFER_ZONE: usize = 5;
 /// Process-wide lock serializing tests that drive the `variable_buffer`
 /// global (the output buffer for `$(...)` expansion). Tests in different
 /// modules share this single lock so they never race on the buffer.
 #[cfg(test)]
 pub static VARIABLE_BUFFER_TEST_LOCK: ::std::sync::Mutex<()> = ::std::sync::Mutex::new(());
+/// Append `length` bytes from `string` at the cursor `ptr` in
+/// `ctx.variable_buffer`, growing the buffer if needed, NUL-terminate, and
+/// return the cursor just past the copied bytes (at the NUL).
+///
 /// # Safety
 ///
 /// `ptr` must be a cursor previously returned by this function (or
 /// [`initialize_variable_output`]) into `ctx.variable_buffer`'s current
-/// allocation.
+/// allocation, and `string` must be valid for reads of `length` bytes and
+/// must not point into `ctx.variable_buffer`.
 pub unsafe fn variable_buffer_output(
     ctx: &crate::execctx::ExecContext,
-    mut ptr: *mut ::core::ffi::c_char,
+    ptr: *mut ::core::ffi::c_char,
     string: *const ::core::ffi::c_char,
     length: size_t,
 ) -> *mut ::core::ffi::c_char {
-    let base = ctx.variable_buffer.ptr();
-    let cur_len = ctx.variable_buffer.length();
-    assert!(ptr >= base, "output cursor before the buffer");
-    assert!(
-        ptr < unsafe { base.add(cur_len) },
-        "output cursor past the buffer"
-    );
-    let offset = unsafe { ptr.offset_from(base) as size_t };
+    let buf = &ctx.variable_buffer;
+    let cur_len = buf.length();
+    let offset = ptr
+        .addr()
+        .checked_sub(buf.ptr().addr())
+        .expect("output cursor before the buffer");
+    assert!(offset < cur_len, "output cursor past the buffer");
     let newlen = length + offset;
 
-    if newlen + VARIABLE_BUFFER_ZONE as size_t + 1 > cur_len {
-        ctx.variable_buffer.ensure_len(newlen + 100);
-        ptr = unsafe { ctx.variable_buffer.ptr().add(offset) };
+    if newlen + VARIABLE_BUFFER_ZONE + 1 > cur_len {
+        buf.ensure_len(newlen + 100);
     }
-    unsafe {
-        memcpy(
-            ptr as *mut ::core::ffi::c_void,
-            string as *const ::core::ffi::c_void,
-            length,
-        );
-        ptr = ptr.add(length);
-        *ptr = 0;
-    }
-    ptr
+    // SAFETY: the caller guarantees `string` is valid for `length` bytes and
+    // does not alias the variable buffer, which the write below mutates.
+    let src = unsafe { ::core::slice::from_raw_parts(string.cast::<u8>(), length) };
+    buf.write_nul_terminated_at(offset, src);
+    buf.ptr().wrapping_add(newlen)
 }
 /// Ensure the buffer is allocated (200 bytes, the former initial `xmalloc`
 /// size) and NUL-terminate it at the start, returning the base pointer.
@@ -351,54 +351,59 @@ unsafe fn append_override_parent(
 /// defined, null otherwise, having first announced an undefined reference
 /// under the `undefined-var` warning. Since #442 that announcement can be a
 /// rejection, which travels out instead of ending the process.
-///
-/// # Safety
-///
-/// `name` must point to `length` readable bytes that stay live for the call.
-unsafe fn lookup_for_output(
+fn lookup_for_output(
     ctx: &crate::execctx::ExecContext,
-    name: *const ::core::ffi::c_char,
-    length: size_t,
+    name: &[u8],
 ) -> Result<*mut variable, crate::build_result::BuildError> {
-    let v = lookup_variable(ctx, name, length)?;
+    // SAFETY: `name` is a live slice, so its pointer addresses `name.len()`
+    // readable bytes for the duration of the lookup.
+    let v = unsafe { lookup_variable(ctx, name.as_ptr().cast(), name.len()) }?;
     if v.is_null() {
-        // SAFETY: `name` points to `length` valid bytes (caller contract);
-        // read-only bridge to the safe `warn_undefined`.
-        warn_undefined(
-            ctx,
-            ::core::slice::from_raw_parts(name as *const u8, length),
-        )?;
+        warn_undefined(ctx, name)?;
     }
     Ok(v)
 }
+/// Append the value of the variable `name` to the variable buffer at `ptr`
+/// and return the advanced output cursor. A recursive variable is expanded
+/// first; an undefined variable, or an empty one that is not a pending `+=`,
+/// leaves the buffer untouched.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `ptr` must be an output cursor into `ctx.variable_buffer`'s current
+/// allocation, and `name` must point to `length` readable bytes.
 pub unsafe fn expand_variable_output(
     ctx: &crate::execctx::ExecContext,
-    mut ptr: *mut ::core::ffi::c_char,
+    ptr: *mut ::core::ffi::c_char,
     name: *const ::core::ffi::c_char,
     length: size_t,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let v = lookup_for_output(ctx, name, length)?;
-    if v.is_null() || *(*v).value.offset(0_i32 as isize) as i32 == 0 && (*v).append() == 0 {
+    let v = lookup_for_output(
+        ctx,
+        ::core::slice::from_raw_parts(name.cast::<u8>(), length),
+    )?;
+    let Some(var) = v.as_ref() else {
+        return Ok(ptr);
+    };
+    if *var.value == 0 && var.append() == 0 {
         return Ok(ptr);
     }
+    // Copied out so the shared borrow of `*v` ends before the recursive
+    // expansion below updates the variable's flags through `v`.
+    let (stored, recursive) = (var.value, var.recursive() != 0);
     // A recursive variable's value is freshly expanded and owned here; an
     // `OwnedCStr` reclaims it on drop instead of the manual `free` the C code
     // did. A non-recursive variable's value is borrowed from the variable.
     //
     // Since #442 a rejected recursion travels out of here rather than ending
     // the process; `OwnedCStr` still reclaims the buffer on the success path.
-    let owned = ((*v).recursive() != 0)
+    let owned = recursive
         .then(|| {
             recursively_expand_for_file(ctx, v, ::core::ptr::null_mut::<file>()).map(OwnedCStr)
         })
         .transpose()?;
-    let value = owned.as_ref().map_or((*v).value, OwnedCStr::as_ptr);
-    ptr = variable_buffer_output(ctx, ptr, value, strlen(value) as size_t);
-    Ok(ptr)
+    let value = owned.as_ref().map_or(stored, OwnedCStr::as_ptr);
+    Ok(variable_buffer_output(ctx, ptr, value, strlen(value)))
 }
 /// # Safety
 ///
@@ -805,9 +810,9 @@ pub unsafe fn allocated_expand_string_for_file(
 /// release it when the expansion that filled it was rejected.
 ///
 /// The swap transfers ownership of the buffer out unconditionally, so on the
-/// error path nobody would claim it — the free belongs here. Shared by the two
-/// entry points that swap a buffer in, so neither of them grows a branch for
-/// the seam (#432 Phase B, #442).
+/// error path nobody would claim it — the free belongs here. Shared by the
+/// entry points that swap a buffer in, so none of them grows a branch for the
+/// seam (#432 Phase B, #442).
 ///
 /// # Safety
 ///
@@ -899,21 +904,17 @@ pub unsafe fn allocated_variable_append(
     // Held rather than `?`-ed on the spot: the swap has to run on the error
     // path too, or a failed append would leave the caller's variable buffer
     // swapped out (the cleanup-paths contract from #561).
+    let name = (*v).name;
     let appended = variable_append(
         ctx,
-        (*v).name,
-        strlen((*v).name) as size_t,
+        name,
+        strlen(name),
         ctx.variable_globals.current_variable_set_list.get(),
         1,
     );
-    let produced = swap_variable_buffer(ctx, obuf, olen);
-    if let Err(e) = appended {
-        // Ownership of the partial expansion transferred out with the swap and
-        // no caller will claim it, so it is released here rather than leaked.
-        free(produced as *mut ::core::ffi::c_void);
-        return Err(e);
-    }
-    Ok(produced)
+    // On error the partial expansion handed out by the swap is owned by
+    // nobody, so `claim_expansion` releases it rather than leaking it.
+    claim_expansion(appended.map(|_| ()), swap_variable_buffer(ctx, obuf, olen))
 }
 
 #[cfg(test)]
@@ -952,6 +953,94 @@ mod percent_prefixed_unsafe_oracle {
             let end = unsafe { beg.add(s.len()) };
             let oracle = unsafe { percent_prefixed(beg, end) };
             assert_eq!(safe, oracle, "mismatch for input {s:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod variable_buffer_output_unsafe_oracle {
+    use super::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output, size_t};
+    use libc::memcpy;
+
+    /// Original c2rust implementation, preserved verbatim (apart from the
+    /// zone constant's type) as a differential-test oracle for the safe
+    /// [`super::variable_buffer_output`].
+    unsafe fn variable_buffer_output_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut ptr: *mut ::core::ffi::c_char,
+        string: *const ::core::ffi::c_char,
+        length: size_t,
+    ) -> *mut ::core::ffi::c_char {
+        let base = ctx.variable_buffer.ptr();
+        let cur_len = ctx.variable_buffer.length();
+        assert!(ptr >= base, "output cursor before the buffer");
+        assert!(
+            ptr < unsafe { base.add(cur_len) },
+            "output cursor past the buffer"
+        );
+        let offset = unsafe { ptr.offset_from(base) as size_t };
+        let newlen = length + offset;
+
+        if newlen + super::VARIABLE_BUFFER_ZONE + 1 > cur_len {
+            ctx.variable_buffer.ensure_len(newlen + 100);
+            ptr = unsafe { ctx.variable_buffer.ptr().add(offset) };
+        }
+        unsafe {
+            memcpy(
+                ptr as *mut ::core::ffi::c_void,
+                string as *const ::core::ffi::c_void,
+                length,
+            );
+            ptr = ptr.add(length);
+            *ptr = 0;
+        }
+        ptr
+    }
+
+    type Appender = unsafe fn(
+        &crate::execctx::ExecContext,
+        *mut ::core::ffi::c_char,
+        *const ::core::ffi::c_char,
+        size_t,
+    ) -> *mut ::core::ffi::c_char;
+
+    /// Append every chunk in turn; return the final buffer bytes up to and
+    /// including the NUL at the cursor, plus each intermediate cursor offset.
+    fn drive(f: Appender, chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>, usize) {
+        let ctx = crate::execctx::ExecContext::default();
+        let mut o = initialize_variable_output(&ctx);
+        let mut offsets = Vec::new();
+        for c in chunks {
+            o = unsafe { f(&ctx, o, c.as_ptr().cast(), c.len()) };
+            offsets.push(o.addr() - ctx.variable_buffer.ptr().addr());
+        }
+        let end = *offsets.last().unwrap_or(&0);
+        let bytes = (0..=end)
+            .map(|i| ctx.variable_buffer.byte_at(i).to_ne_bytes()[0])
+            .collect();
+        (bytes, offsets, ctx.variable_buffer.length())
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let big = vec![b'x'; 500];
+        let exact = vec![b'y'; 194];
+        let cases: &[&[&[u8]]] = &[
+            &[b""],
+            &[b"hi"],
+            &[b"foo", b" ", b"bar", b""],
+            &[b"a\0b", b"\xff\x80"],
+            &[&big],
+            &[&exact, b"z"],
+            &[b"pre", &big, b"post", &big],
+        ];
+        for chunks in cases {
+            let safe = drive(super::variable_buffer_output, chunks);
+            let oracle = drive(variable_buffer_output_unsafe_oracle, chunks);
+            assert_eq!(safe, oracle, "mismatch for chunks {chunks:?}");
         }
     }
 }
@@ -1342,6 +1431,58 @@ mod expander_cleanup_path_tests {
         }
     }
 
+    /// `allocated_variable_append` swaps a buffer in the same way: a rejected
+    /// appending definition must still swap the caller's buffer back, and a
+    /// well-formed one yields the concatenated value.
+    #[test]
+    fn allocated_append_rejects_and_restores_the_buffer() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ctx = fresh_ctx();
+        // SAFETY: NUL-terminated name/value; the variable lives in the global
+        // set owned by `ctx` for the rest of the test.
+        unsafe {
+            let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut();
+            let mut olen: size_t = 0;
+            install_variable_buffer(&ctx, &raw mut obuf, &raw mut olen);
+            let outer = ctx.variable_buffer.ptr();
+
+            let define = |name: &str, value: &str| {
+                let cname = CString::new(name).unwrap();
+                let cvalue = CString::new(value).unwrap();
+                let v = crate::variable::define_variable_in_set(
+                    &ctx,
+                    cname.as_ptr(),
+                    cname.as_bytes().len(),
+                    cvalue.as_ptr(),
+                    crate::variable::o_file,
+                    1,
+                    ctx.variable_globals.global_variable_set.as_ptr(),
+                    ::core::ptr::null::<crate::floc::Floc>(),
+                ).expect("well-formed name");
+                (*v).set_append(1);
+                v
+            };
+
+            let bad = define("APPBAD", BAD);
+            assert!(matches!(
+                super::allocated_variable_append(&ctx, bad),
+                Err(BuildError::Failure)
+            ));
+            assert_eq!(
+                ctx.variable_buffer.ptr(),
+                outer,
+                "the caller's variable buffer must be swapped back in"
+            );
+
+            let good = define("APPGOOD", "plain");
+            let p = super::allocated_variable_append(&ctx, good).expect("well-formed");
+            assert_eq!(::std::ffi::CStr::from_ptr(p).to_bytes(), b"plain");
+            libc::free(p.cast::<::core::ffi::c_void>());
+        }
+    }
+
     /// `expand_string_for_file_c` with a null file takes the no-context arm,
     /// which now returns the expander's verdict directly.
     #[test]
@@ -1607,5 +1748,205 @@ mod allocated_expand_variable_oracle {
             (Some(b"x plain value y".to_vec()), b"outer".to_vec())
         );
         assert_eq!(run(allocated_expand_variable, defs, "SELF", false).0, None);
+    }
+}
+
+#[cfg(test)]
+mod expand_variable_output_oracle {
+    //! The pre-cleanup `expand_variable_output`, kept verbatim as a
+    //! differential oracle for the version that borrows the looked-up
+    //! variable once instead of re-dereferencing the raw pointer.
+
+    use {
+        super::{
+            OwnedCStr, VARIABLE_BUFFER_TEST_LOCK, expand_variable_output,
+            initialize_variable_output, lookup_for_output, recursively_expand_for_file,
+            variable_buffer_output,
+        },
+        crate::{
+            build_result::BuildError,
+            ffi_types::size_t,
+            file::file,
+            variable::{define_variable_in_set, o_file, o_override},
+        },
+        libc::strlen,
+        std::ffi::{CStr, CString},
+    };
+
+    unsafe fn expand_variable_output_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut ptr: *mut ::core::ffi::c_char,
+        name: *const ::core::ffi::c_char,
+        length: size_t,
+    ) -> Result<*mut ::core::ffi::c_char, BuildError> {
+        let v = lookup_for_output(
+            ctx,
+            ::core::slice::from_raw_parts(name.cast::<u8>(), length),
+        )?;
+        if v.is_null() || *(*v).value.offset(0_i32 as isize) as i32 == 0 && (*v).append() == 0 {
+            return Ok(ptr);
+        }
+        let owned = ((*v).recursive() != 0)
+            .then(|| {
+                recursively_expand_for_file(ctx, v, ::core::ptr::null_mut::<file>()).map(OwnedCStr)
+            })
+            .transpose()?;
+        let value = owned.as_ref().map_or((*v).value, OwnedCStr::as_ptr);
+        ptr = variable_buffer_output(ctx, ptr, value, strlen(value) as size_t);
+        Ok(ptr)
+    }
+
+    type Expander = unsafe fn(
+        &crate::execctx::ExecContext,
+        *mut ::core::ffi::c_char,
+        *const ::core::ffi::c_char,
+        size_t,
+    ) -> Result<*mut ::core::ffi::c_char, BuildError>;
+
+    /// Define `defs` (name, value, recursive, override) in a fresh context,
+    /// write `prefix` into the buffer, run `expander` on `lookup` after it,
+    /// and report the buffer contents (`None` on error) and the cursor offset.
+    fn run(
+        expander: Expander,
+        defs: &[(&str, &str, bool, bool)],
+        lookup: &str,
+        prefix: &str,
+    ) -> Option<(Vec<u8>, usize)> {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context, single-threaded under the buffer lock; every
+        // string handed across is a NUL-terminated `CString` that outlives
+        // the call, and the cursor always comes from the variable buffer.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            for &(n, v, recursive, over) in defs {
+                let cn = CString::new(n).unwrap();
+                let cv = CString::new(v).unwrap();
+                define_variable_in_set(
+                    &ctx,
+                    cn.as_ptr(),
+                    n.len(),
+                    cv.as_ptr(),
+                    if over { o_override } else { o_file },
+                    i32::from(recursive),
+                    ctx.variable_globals.global_variable_set.as_ptr(),
+                    ::core::ptr::null::<crate::floc::Floc>(),
+                ).expect("well-formed name");
+            }
+            let base = initialize_variable_output(&ctx);
+            let cp = CString::new(prefix).unwrap();
+            let cursor = variable_buffer_output(&ctx, base, cp.as_ptr(), prefix.len());
+            let cl = CString::new(lookup).unwrap();
+            let end = expander(&ctx, cursor, cl.as_ptr(), lookup.len()).ok()?;
+            let start = ctx.variable_buffer.ptr();
+            let offset = usize::try_from(end.offset_from(start)).unwrap();
+            let bytes = CStr::from_ptr(start).to_bytes().to_vec();
+            Some((bytes, offset))
+        }
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let defs: &[(&str, &str, bool, bool)] = &[
+            ("SIMPLE", "plain value", false, false),
+            ("REC", "x $(SIMPLE) y", true, false),
+            ("EMPTY", "", false, false),
+            ("EMPTYREC", "", true, false),
+            ("SELF", "$(SELF)", true, false),
+            ("OVR", "forced", false, true),
+            ("LONG", &"z".repeat(600), false, false),
+        ];
+        let lookups = [
+            "SIMPLE",
+            "REC",
+            "EMPTY",
+            "EMPTYREC",
+            "UNDEFINED",
+            "SELF",
+            "OVR",
+            "LONG",
+        ];
+        for lookup in lookups {
+            for prefix in ["", "pre:"] {
+                let new = run(expand_variable_output, defs, lookup, prefix);
+                let old = run(expand_variable_output_unsafe_oracle, defs, lookup, prefix);
+                assert_eq!(new, old, "lookup = {lookup}, prefix = {prefix:?}");
+            }
+        }
+        assert_eq!(
+            run(expand_variable_output, defs, "REC", "pre:"),
+            Some((b"pre:x plain value y".to_vec(), 19))
+        );
+        assert_eq!(
+            run(expand_variable_output, defs, "EMPTY", "pre:"),
+            Some((b"pre:".to_vec(), 4))
+        );
+        assert_eq!(run(expand_variable_output, defs, "SELF", ""), None);
+    }
+}
+
+#[cfg(test)]
+mod lookup_for_output_oracle {
+    //! The pre-cleanup `lookup_for_output`, kept verbatim as a differential
+    //! oracle for the slice-taking safe version.
+
+    use {
+        super::lookup_for_output,
+        crate::{
+            build_result::BuildError,
+            ffi_types::size_t,
+            variable::{define_variable_in_set, lookup_variable, o_file, variable, warn_undefined},
+        },
+        std::ffi::CString,
+    };
+
+    unsafe fn lookup_for_output_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: *const ::core::ffi::c_char,
+        length: size_t,
+    ) -> Result<*mut variable, BuildError> {
+        let v = lookup_variable(ctx, name, length)?;
+        if v.is_null() {
+            warn_undefined(
+                ctx,
+                ::core::slice::from_raw_parts(name as *const u8, length),
+            )?;
+        }
+        Ok(v)
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh single-threaded context; every name handed across is
+        // a `CString` that outlives the call.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            let (cn, cv) = (CString::new("DEFINED").unwrap(), CString::new("v").unwrap());
+            define_variable_in_set(
+                &ctx,
+                cn.as_ptr(),
+                7,
+                cv.as_ptr(),
+                o_file,
+                0,
+                ctx.variable_globals.global_variable_set.as_ptr(),
+                ::core::ptr::null::<crate::floc::Floc>(),
+            ).expect("well-formed name");
+            for name in ["DEFINED", "UNDEFINED", "DEF", "DEFINEDX", "CURDIR"] {
+                let c = CString::new(name).unwrap();
+                let new = lookup_for_output(&ctx, name.as_bytes()).ok();
+                let old = lookup_for_output_unsafe_oracle(&ctx, c.as_ptr(), name.len()).ok();
+                assert_eq!(new, old, "name = {name}");
+            }
+            assert!(!lookup_for_output(&ctx, b"DEFINED").unwrap().is_null());
+            assert!(lookup_for_output(&ctx, b"UNDEFINED").unwrap().is_null());
+        }
     }
 }

@@ -27,7 +27,7 @@ use {
         output::FmtArg,
         strcache::{strcache_add, strcache_add_bytes},
     },
-    libc::{__errno_location, free, getenv, strchr, strcpy, strerror, strpbrk},
+    libc::{__errno_location, free, strchr, strcpy, strerror, strpbrk},
 };
 extern "C" {
     fn memcpy(
@@ -1040,7 +1040,7 @@ pub unsafe fn eval(
                 pattern = ::core::ptr::null::<::core::ffi::c_char>();
                 also_make_targets = 0;
                 if vmod.undefine_v() != 0 {
-                    do_undefine(ctx, p, origin, ebuf)?;
+                    do_undefine(ctx, p, origin, &(*ebuf).floc)?;
                 } else {
                     if vmod.define_v() != 0 {
                         v = do_define(ctx, p, origin, ebuf)?;
@@ -1571,8 +1571,7 @@ pub unsafe fn eval(
                         let mut cmdleft: *mut ::core::ffi::c_char;
                         let mut semip: *mut ::core::ffi::c_char =
                             ::core::ptr::null_mut::<::core::ffi::c_char>();
-                        let mut lb_next: *mut ::core::ffi::c_char =
-                            ::core::ptr::null_mut::<::core::ffi::c_char>();
+                        let mut lb_next: *mut ::core::ffi::c_char;
                         let mut plen: size_t = 0;
                         let mut colonp: *mut ::core::ffi::c_char;
                         let mut end: *const ::core::ffi::c_char;
@@ -1614,7 +1613,7 @@ pub unsafe fn eval(
                             ::core::slice::from_raw_parts_mut(semip as *mut u8, 1)[0] = 0;
                         }
                         collapse_continuations(ctx, line);
-                        wtype = get_next_mword(line, &raw mut lb_next, &raw mut wlen);
+                        (wtype, lb_next, wlen) = get_next_mword(line);
                         match wtype as ::core::ffi::c_uint {
                             1 => {
                                 if !cmdleft.is_null() {
@@ -1641,7 +1640,7 @@ pub unsafe fn eval(
                                 loop {
                                     lb_next = lb_next.offset(wlen as isize);
                                     if cmdleft.is_null() {
-                                        cmdleft = find_char_unquote(p2, ';' as i32);
+                                        cmdleft = find_char_unquote(p2, b';');
                                         if !cmdleft.is_null() {
                                             let p2_off: size_t = p2
                                                 .offset_from(ctx.variable_buffer.ptr())
@@ -1666,7 +1665,7 @@ pub unsafe fn eval(
                                                 ctx.variable_buffer.ptr().add(cmd_off).offset(1);
                                         }
                                     }
-                                    colonp = find_char_unquote(p2, ':' as i32);
+                                    colonp = find_char_unquote(p2, b':');
                                     if !colonp.is_null() {
                                         let colon_off: size_t = colonp
                                             .offset_from(ctx.variable_buffer.ptr())
@@ -1682,11 +1681,7 @@ pub unsafe fn eval(
                                         }
                                         break;
                                     } else {
-                                        wtype = get_next_mword(
-                                            lb_next,
-                                            &raw mut lb_next,
-                                            &raw mut wlen,
-                                        );
+                                        (wtype, lb_next, wlen) = get_next_mword(lb_next);
                                         if wtype as ::core::ffi::c_uint
                                             == w_eol as i32 as ::core::ffi::c_uint
                                         {
@@ -1835,7 +1830,7 @@ pub unsafe fn eval(
                                             )?;
                                             filenames = None;
                                         } else {
-                                            find_char_unquote(lb_next, '=' as i32);
+                                            find_char_unquote(lb_next, b'=');
                                             prefix = crate::entry::opt_cmd_prefix(ctx);
                                             no_targets = 0;
                                             if *lb_next as i32 != 0 {
@@ -1850,7 +1845,7 @@ pub unsafe fn eval(
                                                 )?;
                                                 p2 = ctx.variable_buffer.ptr().add(l_3);
                                                 if cmdleft.is_null() {
-                                                    cmdleft = find_char_unquote(p2, ';' as i32);
+                                                    cmdleft = find_char_unquote(p2, b';');
                                                     if !cmdleft.is_null() {
                                                         let p2_start: usize = p2 as usize;
                                                         let p2_end: usize = p2_start
@@ -2046,40 +2041,44 @@ pub unsafe fn remove_comments(line: *mut ::core::ffi::c_char) {
         *comment = 0;
     }
 }
+/// Execute an `undefine` directive: expand `name`, isolate the variable name
+/// (leading and trailing blanks stripped) and remove it from the global set.
+/// An empty name is fatal, reported at `floc`.
+///
+/// # Safety
+///
+/// `name` must be a valid NUL-terminated string.
 unsafe fn do_undefine(
     ctx: &crate::execctx::ExecContext,
-    mut name: *mut ::core::ffi::c_char,
+    name: *const ::core::ffi::c_char,
     origin: variable_origin,
-    ebuf: *mut EBuffer,
+    floc: &Floc,
 ) -> Result<(), crate::build_result::BuildError> {
-    let var: *mut ::core::ffi::c_char =
-        allocated_expand_string_for_file(ctx, name, ::core::ptr::null_mut::<file>())?;
-    // Isolate the variable name (skip leading blanks, trim trailing blanks) via
-    // the typed AST layer; an empty name is fatal.
-    let span = match crate::parser::trimmed_token(::std::ffi::CStr::from_ptr(var).to_bytes()) {
-        Some(s) => s,
-        None => {
-            return Err(crate::output::fatal_err(
-                ctx,
-                &raw mut (*ebuf).floc,
-                0,
-                b"empty variable name\0" as *const u8 as *const ::core::ffi::c_char,
-                &[],
-            ));
-        }
+    let expanded = allocated_expand_string_for_file(ctx, name, ::core::ptr::null_mut::<file>())?;
+    // Take ownership of the expansion so the libc buffer is released at once.
+    let mut var = ::std::ffi::CStr::from_ptr(expanded).to_bytes().to_vec();
+    free(expanded.cast());
+    let Some(span) = crate::parser::trimmed_token(&var) else {
+        return Err(crate::output::fatal_err(
+            ctx,
+            floc,
+            0,
+            c"empty variable name".as_ptr(),
+            &[],
+        ));
     };
-    name = var.add(span.start);
-    *var.add(span.end) = 0;
+    // Keep the C contract of a NUL-terminated name right after the span.
+    var.truncate(span.end);
+    var.push(0);
+    let name = &var[span.start..];
     undefine_variable_in_set(
         ctx,
-        &raw mut (*ebuf).floc,
-        name,
-        (span.end - span.start) as size_t,
+        floc,
+        name.as_ptr().cast(),
+        span.len(),
         origin,
         ::core::ptr::null_mut::<variable_set>(),
-    )?;
-    free(var as *mut ::core::ffi::c_void);
-    Ok(())
+    )
 }
 unsafe fn do_define(
     ctx: &crate::execctx::ExecContext,
@@ -2820,34 +2819,32 @@ unsafe fn split_prereqs_vec(
     ctx: &crate::execctx::ExecContext,
     mut p: *mut ::core::ffi::c_char,
 ) -> Result<Vec<crate::dep::DepNode>, crate::build_result::BuildError> {
-    // 0x100 = PARSEFS_NOSTRIP, 0x40 = PARSEFS_WAIT (recognise `.WAIT`).
-    let names = parse_file_seq(
-        ctx,
-        &raw mut p,
-        ::core::mem::size_of::<dep>() as size_t,
-        0x100_i32,
-        ::core::ptr::null::<::core::ffi::c_char>(),
-        0x40_i32,
-    )?;
-    let mut deps: Vec<crate::dep::DepNode> = names
-        .into_iter()
-        .map(|n| dep_from_name(n.name, n.wait, false))
-        .collect();
-    if p.as_ref().is_some_and(|c| *c != 0) {
-        p = p.offset(1_i32 as isize);
-        let ood_names = parse_file_seq(
+    /// `PARSEFS_WAIT`: recognise `.WAIT` markers in the sequence.
+    const PARSEFS_WAIT: i32 = 0x40;
+    // Normal prerequisites stop at a `|` (MAP_PIPE); the order-only ones after
+    // it run to the end of the string (MAP_NUL) and are marked `ignore_mtime`.
+    let passes = [(crate::entry::MAP_PIPE, false), (MAP_NUL, true)];
+    let mut deps: Vec<crate::dep::DepNode> = Vec::new();
+    for (stopmap, order_only) in passes {
+        let names = parse_file_seq(
             ctx,
             &raw mut p,
-            ::core::mem::size_of::<dep>() as size_t,
-            0x1_i32,
-            ::core::ptr::null::<::core::ffi::c_char>(),
-            0x40_i32,
+            ::core::mem::size_of::<dep>(),
+            stopmap,
+            ::core::ptr::null(),
+            PARSEFS_WAIT,
         )?;
-        for n in ood_names {
+        deps.extend(names.into_iter().map(|n| {
             let mut d = dep_from_name(n.name, n.wait, false);
-            d.ignore_mtime = true;
-            deps.push(d);
+            d.ignore_mtime = order_only;
+            d
+        }));
+        // `parse_file_seq` leaves `p` on the stop character: NUL ends the
+        // list, otherwise it is the `|` to step over.
+        if *p == 0 {
+            break;
         }
+        p = p.wrapping_add(1);
     }
     Ok(deps)
 }
@@ -2993,7 +2990,7 @@ unsafe fn record_files(
         are_also_makes,
         pattern,
         pattern_percent,
-        mut depstr,
+        depstr,
         cmds_started,
         commands,
         commands_idx,
@@ -3048,7 +3045,7 @@ unsafe fn record_files(
     // Build the prerequisite list as an owned `Vec<DepNode>`.
     let mut deps: Vec<crate::dep::DepNode> = Vec::new();
     if !depstr.is_null() {
-        depstr = unescape_char(depstr, ':' as i32);
+        unescape_char(depstr, b':');
         if second_expansion(ctx)
             && crate::parser::prereq_needs_second_expansion(
                 ::std::ffi::CStr::from_ptr(depstr).to_bytes(),
@@ -3443,53 +3440,69 @@ fn is_default_file(name: &[u8]) -> bool {
 unsafe fn cbyte(p: *const ::core::ffi::c_char) -> u8 {
     ::core::slice::from_raw_parts(p as *const u8, 1)[0]
 }
-unsafe extern "C" fn find_map_unquote(
+/// Find the first unquoted byte of the NUL-terminated string at `string` whose
+/// stopchar-map flags intersect `stopmap`, skipping `$(...)` references and
+/// collapsing escaping backslashes in place (see
+/// [`crate::parser::find_map_unquote_idx`]). Returns a pointer to it, or null.
+///
+/// # Safety
+///
+/// `string` must point to a valid, writable, NUL-terminated C string that is
+/// not aliased by any live reference for the duration of the call.
+unsafe fn find_map_unquote(
     string: *mut ::core::ffi::c_char,
     stopmap: i32,
 ) -> *mut ::core::ffi::c_char {
     // Bridge to the pure parser routine over a byte slice covering the C string
-    // plus its NUL, instead of the c2rust stopchar_map/memmove pointer walk.
-    let len = ::std::ffi::CStr::from_ptr(string).to_bytes().len();
-    let buf = ::core::slice::from_raw_parts_mut(string as *mut u8, len + 1);
-    match crate::parser::find_map_unquote_idx(buf, stopmap) {
-        Some(i) => buf[i..].as_mut_ptr() as *mut ::core::ffi::c_char,
-        None => ::core::ptr::null_mut::<::core::ffi::c_char>(),
-    }
+    // plus its NUL terminator; the result sub-pointer comes from
+    // `slice[i..].as_mut_ptr()`, so there is no raw pointer arithmetic.
+    let len = ::std::ffi::CStr::from_ptr(string).count_bytes();
+    let buf = ::core::slice::from_raw_parts_mut(string.cast::<u8>(), len + 1);
+    crate::parser::find_map_unquote_idx(buf, stopmap)
+        .map_or(::core::ptr::null_mut(), |i| buf[i..].as_mut_ptr().cast())
 }
-unsafe extern "C" fn find_char_unquote(
+/// Find the first unquoted `stop` byte in the NUL-terminated string at
+/// `string`, collapsing escaping backslashes in place (see
+/// [`crate::parser::find_char_unquote_idx`]). Returns a pointer to it, or null.
+///
+/// # Safety
+///
+/// `string` must point to a valid, writable, NUL-terminated C string that is
+/// not aliased by any live reference for the duration of the call.
+unsafe fn find_char_unquote(
     string: *mut ::core::ffi::c_char,
-    stop: i32,
+    stop: u8,
 ) -> *mut ::core::ffi::c_char {
     // Bridge to the pure parser routine over a byte slice covering the C string
-    // plus its NUL terminator, instead of the c2rust strchr/strlen/memmove walk.
-    // No raw pointer arithmetic: the length comes from `CStr` and the result
-    // sub-pointer from `slice[i..].as_mut_ptr()` (per AGENTS.md).
-    let len = ::std::ffi::CStr::from_ptr(string).to_bytes().len();
-    let buf = ::core::slice::from_raw_parts_mut(string as *mut u8, len + 1);
-    match crate::parser::find_char_unquote_idx(buf, stop as u8) {
-        Some(i) => buf[i..].as_mut_ptr() as *mut ::core::ffi::c_char,
-        None => ::core::ptr::null_mut::<::core::ffi::c_char>(),
-    }
+    // plus its NUL terminator; the result sub-pointer comes from
+    // `slice[i..].as_mut_ptr()`, so there is no raw pointer arithmetic.
+    let len = ::std::ffi::CStr::from_ptr(string).count_bytes();
+    let buf = ::core::slice::from_raw_parts_mut(string.cast::<u8>(), len + 1);
+    crate::parser::find_char_unquote_idx(buf, stop)
+        .map_or(::core::ptr::null_mut(), |i| buf[i..].as_mut_ptr().cast())
 }
-unsafe extern "C" fn unescape_char(
-    string: *mut ::core::ffi::c_char,
-    c: i32,
-) -> *mut ::core::ffi::c_char {
-    let len = ::std::ffi::CStr::from_ptr(string).to_bytes().len();
-    // The pure routine reads the bytes and returns the (never longer)
-    // unescaped result; write it back in place over the original buffer.
-    let out = crate::parser::unescape_char(::std::ffi::CStr::from_ptr(string).to_bytes(), c as u8);
-    let buf = ::core::slice::from_raw_parts_mut(string as *mut u8, len + 1);
+/// Remove one level of `\` escaping in front of `c` in the NUL-terminated
+/// `string`, rewriting it in place.
+///
+/// # Safety
+///
+/// `string` must point to a valid, writable, NUL-terminated buffer that is
+/// not aliased by any live reference for the duration of the call.
+unsafe fn unescape_char(string: *mut ::core::ffi::c_char, c: u8) {
+    let len = ::std::ffi::CStr::from_ptr(string).count_bytes();
+    // Cover the string plus its NUL terminator. The pure routine returns a
+    // result that is never longer than its input, so it fits back in place.
+    let buf = ::core::slice::from_raw_parts_mut(string.cast::<u8>(), len + 1);
+    let out = crate::parser::unescape_char(&buf[..len], c);
     buf[..out.len()].copy_from_slice(&out);
     buf[out.len()] = 0;
-    string
 }
 /// # Safety
 ///
 /// C-style API operating on raw pointers inherited from the c2rust
 /// translation; all pointer arguments must be valid for the call.
 pub unsafe fn find_percent(pattern: *mut ::core::ffi::c_char) -> *mut ::core::ffi::c_char {
-    find_char_unquote(pattern, '%' as i32)
+    find_char_unquote(pattern, b'%')
 }
 /// # Safety
 ///
@@ -3524,23 +3537,24 @@ pub unsafe fn find_percent_cached(
         }
     }
 }
-unsafe extern "C" fn get_next_mword(
+/// Scan the next make word out of the NUL-terminated `buffer`.
+///
+/// Returns the word's classification, a pointer to its first byte inside
+/// `buffer`, and its length in bytes.
+///
+/// # Safety
+///
+/// `buffer` must point to a valid, writable, NUL-terminated string that
+/// outlives the returned pointer.
+unsafe fn get_next_mword(
     buffer: *mut ::core::ffi::c_char,
-    startp: *mut *mut ::core::ffi::c_char,
-    length: *mut size_t,
-) -> make_word_type {
-    let bytes = ::std::ffi::CStr::from_ptr(buffer).to_bytes();
-    let total = bytes.len() + 1;
-    let (wtype, beg, len) = crate::parser::get_next_mword(bytes);
-    if !startp.is_null() {
-        // Sub-pointer into the buffer at the word start (no raw arithmetic).
-        *startp = ::core::slice::from_raw_parts_mut(buffer as *mut u8, total)[beg..].as_mut_ptr()
-            as *mut ::core::ffi::c_char;
-    }
-    if !length.is_null() {
-        *length = len as size_t;
-    }
-    match wtype {
+) -> (make_word_type, *mut ::core::ffi::c_char, size_t) {
+    let text_len = ::std::ffi::CStr::from_ptr(buffer).count_bytes();
+    // The string plus its terminating NUL; the word start may be the NUL.
+    let buf = ::core::slice::from_raw_parts_mut(buffer.cast::<u8>(), text_len + 1);
+    let (wtype, beg, len) = crate::parser::get_next_mword(&buf[..text_len]);
+    let start = buf[beg..].as_mut_ptr().cast::<::core::ffi::c_char>();
+    let wtype = match wtype {
         crate::parser::MWordType::Eol => w_eol,
         crate::parser::MWordType::Static => w_static,
         crate::parser::MWordType::Variable => w_variable,
@@ -3549,7 +3563,8 @@ unsafe extern "C" fn get_next_mword(
         crate::parser::MWordType::Semicolon => w_semicolon,
         crate::parser::MWordType::AmpColon => w_ampcolon,
         crate::parser::MWordType::AmpDColon => w_ampdcolon,
-    }
+    };
+    (wtype, start, len)
 }
 /// One name produced by [`parse_file_seq`]: the resolved (glob-/archive-/tilde-
 /// expanded, prefixed, optionally cache-interned) token bytes, plus whether a
@@ -3898,6 +3913,103 @@ pub unsafe fn parse_file_seq(
 }
 
 #[cfg(test)]
+mod find_char_unquote_tests {
+    use super::find_char_unquote;
+
+    /// Run the pointer bridge over `input`, returning the offset of the found
+    /// stop (if any) and the buffer contents up to its NUL afterwards.
+    fn run(input: &[u8], stop: u8) -> (Option<usize>, Vec<u8>) {
+        let mut buf = input.to_vec();
+        buf.push(0);
+        let base = buf.as_mut_ptr();
+        // SAFETY: `buf` is a live, writable, NUL-terminated buffer not
+        // otherwise borrowed during the call.
+        let found = unsafe { find_char_unquote(base.cast(), stop) };
+        let off = (!found.is_null()).then(|| found.cast::<u8>() as usize - base as usize);
+        let end = buf.iter().position(|&b| b == 0).unwrap();
+        (off, buf[..end].to_vec())
+    }
+
+    #[test]
+    fn finds_unquoted_and_collapses_backslashes() {
+        assert_eq!(run(b"a:b", b':'), (Some(1), b"a:b".to_vec()));
+        assert_eq!(run(b"abc", b':'), (None, b"abc".to_vec()));
+        assert_eq!(run(b"", b';'), (None, Vec::new()));
+        // Escaped stop is consumed; the next unescaped one is found.
+        assert_eq!(run(b"a\\:b:c", b':'), (Some(3), b"a:b:c".to_vec()));
+        // Even backslash run: halved, and the stop is unescaped.
+        assert_eq!(run(b"a\\\\:b", b':'), (Some(2), b"a\\:b".to_vec()));
+        // Only escaped stops: none found, but the escapes are collapsed.
+        assert_eq!(run(b"x\\%y", b'%'), (None, b"x%y".to_vec()));
+    }
+}
+
+#[cfg(test)]
+mod find_map_unquote_tests {
+    use super::{MAP_COMMENT, MAP_SEMI, MAP_VARIABLE, find_map_unquote};
+
+    /// The previous `extern "C"` bridge, preserved verbatim as a differential
+    /// oracle for the cleaned-up `find_map_unquote`.
+    unsafe extern "C" fn find_map_unquote_unsafe_oracle(
+        string: *mut ::core::ffi::c_char,
+        stopmap: i32,
+    ) -> *mut ::core::ffi::c_char {
+        let len = ::std::ffi::CStr::from_ptr(string).to_bytes().len();
+        let buf = ::core::slice::from_raw_parts_mut(string as *mut u8, len + 1);
+        match crate::parser::find_map_unquote_idx(buf, stopmap) {
+            Some(i) => buf[i..].as_mut_ptr() as *mut ::core::ffi::c_char,
+            None => ::core::ptr::null_mut::<::core::ffi::c_char>(),
+        }
+    }
+
+    /// Run `f` over a NUL-terminated copy of `input`, returning the offset of
+    /// the found stop (if any) and the buffer contents up to its NUL afterwards.
+    fn run(
+        f: unsafe fn(*mut ::core::ffi::c_char, i32) -> *mut ::core::ffi::c_char,
+        input: &[u8],
+        stopmap: i32,
+    ) -> (Option<usize>, Vec<u8>) {
+        let mut buf = input.to_vec();
+        buf.push(0);
+        let base = buf.as_mut_ptr();
+        // SAFETY: `buf` is a live, writable, NUL-terminated buffer not
+        // otherwise borrowed during the call.
+        let found = unsafe { f(base.cast(), stopmap) };
+        let off = (!found.is_null()).then(|| found.cast::<u8>() as usize - base as usize);
+        let end = buf.iter().position(|&b| b == 0).unwrap();
+        (off, buf[..end].to_vec())
+    }
+
+    #[test]
+    fn matches_oracle() {
+        crate::entry::initialize_stopchar_map();
+        let oracle: unsafe fn(_, _) -> _ = |s, m| unsafe { find_map_unquote_unsafe_oracle(s, m) };
+        let cases: &[(&[u8], i32)] = &[
+            (b"abc;def", MAP_SEMI),
+            (b"abcdef", MAP_SEMI),
+            (b"", MAP_SEMI | MAP_COMMENT),
+            (b"a$(x;y)b;c", MAP_SEMI | MAP_VARIABLE),
+            (b"a${x#y}b#c", MAP_COMMENT | MAP_VARIABLE),
+            (b"a\\;b", MAP_SEMI),
+            (b"a\\\\;b", MAP_SEMI),
+            (b"x \\# y # z", MAP_COMMENT | MAP_VARIABLE),
+            (b"t: d ; cmd # c", MAP_SEMI | MAP_COMMENT | MAP_VARIABLE),
+        ];
+        for &(input, map) in cases {
+            assert_eq!(
+                run(find_map_unquote, input, map),
+                run(oracle, input, map),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            run(find_map_unquote, b"a\\\\;b", MAP_SEMI),
+            (Some(2), b"a\\;b".to_vec())
+        );
+    }
+}
+
+#[cfg(test)]
 mod name_seq_len_tests {
     use super::{NameSeq, name_seq_len};
 
@@ -3996,6 +4108,124 @@ mod vpath_pattern_token_unsafe_oracle {
                 &safe[..safe.len() - 1],
                 oracle.as_slice(),
                 "vpath_pattern_token mismatch for {token:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod unescape_char_unsafe_oracle {
+    use super::unescape_char;
+
+    /// The previous in-place wrapper, preserved verbatim (minus `extern "C"`)
+    /// as a differential oracle for [`super::unescape_char`].
+    unsafe fn unescape_char_unsafe_oracle(
+        string: *mut ::core::ffi::c_char,
+        c: i32,
+    ) -> *mut ::core::ffi::c_char {
+        let len = ::std::ffi::CStr::from_ptr(string).to_bytes().len();
+        let out =
+            crate::parser::unescape_char(::std::ffi::CStr::from_ptr(string).to_bytes(), c as u8);
+        let buf = ::core::slice::from_raw_parts_mut(string as *mut u8, len + 1);
+        buf[..out.len()].copy_from_slice(&out);
+        buf[out.len()] = 0;
+        string
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"a b c",
+            b"a\\:b",
+            b"a\\\\:b",
+            b"a\\\\\\:b",
+            b"\\",
+            b"trailing\\\\",
+            b"x\\y\\:z",
+            b"\\:\\:\\:",
+            b"::",
+        ];
+        for &case in cases {
+            let mut new = case.to_vec();
+            new.push(0);
+            let mut old = new.clone();
+            unsafe { unescape_char(new.as_mut_ptr().cast(), b':') };
+            let ret =
+                unsafe { unescape_char_unsafe_oracle(old.as_mut_ptr().cast(), i32::from(b':')) };
+            assert_eq!(ret, old.as_mut_ptr().cast());
+            assert_eq!(new, old, "case {case:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod get_next_mword_unsafe_oracle {
+    use super::{
+        get_next_mword, make_word_type, size_t, w_ampcolon, w_ampdcolon, w_colon, w_dcolon, w_eol,
+        w_semicolon, w_static, w_variable,
+    };
+
+    /// The previous out-parameter wrapper, preserved verbatim (minus
+    /// `extern "C"`) as a differential oracle for [`super::get_next_mword`].
+    unsafe fn get_next_mword_unsafe_oracle(
+        buffer: *mut ::core::ffi::c_char,
+        startp: *mut *mut ::core::ffi::c_char,
+        length: *mut size_t,
+    ) -> make_word_type {
+        let bytes = ::std::ffi::CStr::from_ptr(buffer).to_bytes();
+        let total = bytes.len() + 1;
+        let (wtype, beg, len) = crate::parser::get_next_mword(bytes);
+        if !startp.is_null() {
+            *startp = ::core::slice::from_raw_parts_mut(buffer as *mut u8, total)[beg..]
+                .as_mut_ptr() as *mut ::core::ffi::c_char;
+        }
+        if !length.is_null() {
+            *length = len as size_t;
+        }
+        match wtype {
+            crate::parser::MWordType::Eol => w_eol,
+            crate::parser::MWordType::Static => w_static,
+            crate::parser::MWordType::Variable => w_variable,
+            crate::parser::MWordType::Colon => w_colon,
+            crate::parser::MWordType::DColon => w_dcolon,
+            crate::parser::MWordType::Semicolon => w_semicolon,
+            crate::parser::MWordType::AmpColon => w_ampcolon,
+            crate::parser::MWordType::AmpDColon => w_ampdcolon,
+        }
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"   ",
+            b"  foo bar",
+            b";rest",
+            b":x",
+            b"::x",
+            b"&:x",
+            b"&::x",
+            b"&x y",
+            b"a$(V)b c",
+            b"a${V} c",
+            b"a\\:b:c",
+            b"word",
+            b"\ttab: dep",
+        ];
+        for &case in cases {
+            let mut buf = case.to_vec();
+            buf.push(0);
+            let base = buf.as_mut_ptr().cast::<::core::ffi::c_char>();
+            let (wtype, start, len) = unsafe { get_next_mword(base) };
+            let mut o_start = ::core::ptr::null_mut();
+            let mut o_len: size_t = 0;
+            let o_wtype =
+                unsafe { get_next_mword_unsafe_oracle(base, &raw mut o_start, &raw mut o_len) };
+            assert_eq!(
+                (wtype, start, len),
+                (o_wtype, o_start, o_len),
+                "case {case:?}"
             );
         }
     }
@@ -4118,5 +4348,248 @@ mod file_seq_rejection_tests {
             let names: Vec<&[u8]> = parsed.iter().map(|p| p.name.as_slice()).collect();
             assert_eq!(names, vec![&b"alpha"[..], &b"beta"[..]]);
         }
+    }
+}
+
+#[cfg(test)]
+mod do_undefine_tests {
+    //! `do_undefine` against its preserved c2rust form: both must remove the
+    //! same (blank-trimmed, expanded) name from the global set.
+
+    use {super::*, crate::expand::VARIABLE_BUFFER_TEST_LOCK, std::ffi::CString};
+
+    /// The pre-cleanup c2rust implementation, kept verbatim as an oracle.
+    unsafe fn do_undefine_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut name: *mut ::core::ffi::c_char,
+        origin: variable_origin,
+        ebuf: *mut EBuffer,
+    ) -> Result<(), crate::build_result::BuildError> {
+        let var: *mut ::core::ffi::c_char =
+            allocated_expand_string_for_file(ctx, name, ::core::ptr::null_mut::<file>())?;
+        let span = match crate::parser::trimmed_token(::std::ffi::CStr::from_ptr(var).to_bytes()) {
+            Some(s) => s,
+            None => {
+                return Err(crate::output::fatal_err(
+                    ctx,
+                    &raw mut (*ebuf).floc,
+                    0,
+                    b"empty variable name\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[],
+                ));
+            }
+        };
+        name = var.add(span.start);
+        *var.add(span.end) = 0;
+        undefine_variable_in_set(
+            ctx,
+            &raw mut (*ebuf).floc,
+            name,
+            (span.end - span.start) as size_t,
+            origin,
+            ::core::ptr::null_mut::<variable_set>(),
+        )?;
+        free(var as *mut ::core::ffi::c_void);
+        Ok(())
+    }
+
+    fn fresh_ctx() -> crate::execctx::ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// Define each `(name, value)` as a recursive global, run one `undefine`
+    /// of `arg` through the safe version or the oracle, and report which
+    /// names are still defined afterwards.
+    unsafe fn remaining_after(defs: &[(&str, &str)], arg: &str, safe: bool) -> Vec<bool> {
+        let ctx = fresh_ctx();
+        for (name, value) in defs {
+            let cname = CString::new(*name).unwrap();
+            let cvalue = CString::new(*value).unwrap();
+            crate::variable::define_variable_in_set(
+                &ctx,
+                cname.as_ptr(),
+                name.len(),
+                cvalue.as_ptr(),
+                crate::variable::o_file,
+                1,
+                ctx.variable_globals.global_variable_set.as_ptr(),
+                ::core::ptr::null::<Floc>(),
+            ).expect("well-formed fixture name");
+        }
+        let mut buf = CString::new(arg).unwrap().into_bytes_with_nul();
+        let mut ebuf = EBuffer {
+            buffer: ::core::ptr::null_mut(),
+            bufnext: ::core::ptr::null_mut(),
+            bufstart: ::core::ptr::null_mut(),
+            size: 0,
+            fp: ::core::ptr::null_mut(),
+            floc: Floc {
+                filenm: None,
+                lineno: 1,
+                offset: 0,
+            },
+        };
+        let r = if safe {
+            do_undefine(
+                &ctx,
+                buf.as_ptr().cast(),
+                crate::variable::o_file,
+                &ebuf.floc,
+            )
+        } else {
+            do_undefine_unsafe_oracle(
+                &ctx,
+                buf.as_mut_ptr().cast(),
+                crate::variable::o_file,
+                &raw mut ebuf,
+            )
+        };
+        r.expect("undefine succeeds");
+        defs.iter()
+            .map(|(name, _)| {
+                let cname = CString::new(*name).unwrap();
+                !crate::variable::lookup_variable(&ctx, cname.as_ptr(), name.len())
+                    .unwrap()
+                    .is_null()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let defs = [("FOO", "1"), ("BAR", "2"), ("WHICH", "FOO")];
+        for arg in ["FOO", "  BAR\t ", "$(WHICH)", "  $(WHICH)  ", "NOPE"] {
+            // SAFETY: single-threaded fresh contexts under the buffer lock.
+            let (safe, oracle) = unsafe {
+                (
+                    remaining_after(&defs, arg, true),
+                    remaining_after(&defs, arg, false),
+                )
+            };
+            assert_eq!(safe, oracle, "do_undefine mismatch for {arg:?}");
+        }
+        // SAFETY: as above.
+        let left = unsafe { remaining_after(&defs, " FOO ", true) };
+        assert_eq!(left, vec![false, true, true]);
+    }
+}
+
+#[cfg(test)]
+mod split_prereqs_vec_tests {
+    //! `split_prereqs_vec` against its preserved c2rust form: both must split
+    //! a prerequisite string into the same normal / order-only deps.
+
+    use {super::*, crate::expand::VARIABLE_BUFFER_TEST_LOCK};
+
+    /// The pre-cleanup c2rust implementation, kept verbatim as an oracle.
+    unsafe fn split_prereqs_vec_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut p: *mut ::core::ffi::c_char,
+    ) -> Result<Vec<crate::dep::DepNode>, crate::build_result::BuildError> {
+        let names = parse_file_seq(
+            ctx,
+            &raw mut p,
+            ::core::mem::size_of::<dep>() as size_t,
+            0x100_i32,
+            ::core::ptr::null::<::core::ffi::c_char>(),
+            0x40_i32,
+        )?;
+        let mut deps: Vec<crate::dep::DepNode> = names
+            .into_iter()
+            .map(|n| dep_from_name(n.name, n.wait, false))
+            .collect();
+        if p.as_ref().is_some_and(|c| *c != 0) {
+            p = p.offset(1_i32 as isize);
+            let ood_names = parse_file_seq(
+                ctx,
+                &raw mut p,
+                ::core::mem::size_of::<dep>() as size_t,
+                0x1_i32,
+                ::core::ptr::null::<::core::ffi::c_char>(),
+                0x40_i32,
+            )?;
+            for n in ood_names {
+                let mut d = dep_from_name(n.name, n.wait, false);
+                d.ignore_mtime = true;
+                deps.push(d);
+            }
+        }
+        Ok(deps)
+    }
+
+    fn fresh_ctx() -> crate::execctx::ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// Split `input` with the new version (`safe`) or the oracle and reduce
+    /// each dep to `(name, wait_here, ignore_mtime)`.
+    fn split(input: &str, safe: bool) -> Vec<(String, bool, bool)> {
+        let ctx = fresh_ctx();
+        let mut buf = input.as_bytes().to_vec();
+        buf.push(0);
+        let p: *mut ::core::ffi::c_char = buf.as_mut_ptr().cast();
+        // SAFETY: `buf` is a live, NUL-terminated, writable buffer.
+        let deps = unsafe {
+            if safe {
+                split_prereqs_vec(&ctx, p)
+            } else {
+                split_prereqs_vec_unsafe_oracle(&ctx, p)
+            }
+        }.expect("fixture parses");
+        deps.into_iter()
+            .map(|d| (d.name, d.wait_here, d.ignore_mtime))
+            .collect()
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for input in [
+            "",
+            "   ",
+            "a b c",
+            "a | b",
+            "| ood1 ood2",
+            "a b |",
+            "a .WAIT b | c .WAIT d",
+            "x|y",
+            "a | b | c",
+        ] {
+            assert_eq!(
+                split(input, true),
+                split(input, false),
+                "mismatch for {input:?}"
+            );
+        }
+        let got = split("a .WAIT b | c", true);
+        assert_eq!(
+            got,
+            vec![
+                ("a".to_owned(), false, false),
+                ("b".to_owned(), true, false),
+                ("c".to_owned(), false, true),
+            ]
+        );
     }
 }

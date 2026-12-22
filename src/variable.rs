@@ -923,69 +923,46 @@ pub unsafe fn undefine_variable_in_set(
     }
     Ok(())
 }
+/// Resolve a `special` variable at lookup time.
+///
+/// The only special variable with a computed value is `.VARIABLES`: when the
+/// global set has changed since the last rebuild, its value is replaced by
+/// the space-separated names of every live global variable (in hash-table
+/// order). Any other variable — or an unchanged set — is returned as is.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `var` must point at a live variable record whose `name` is a
+/// NUL-terminated string and whose `value` is null or a `malloc`-owned
+/// allocation, and the context's global variable set must be initialized
+/// and not mutated for the duration of the call.
 pub unsafe fn lookup_special_var(ctx: &ExecContext, var: *mut variable) -> *mut variable {
-    if variable_changenum(ctx)
-        != ctx
-            .last_changenum
-            .0
-            .load(::std::sync::atomic::Ordering::Relaxed)
-        && (*(*var).name as i32
-            == *(b".VARIABLES\0" as *const u8 as *const ::core::ffi::c_char) as i32
-            && (*(*var).name as i32 == 0
-                || strcmp(
-                    (*var).name.offset(1_i32 as isize),
-                    (b".VARIABLES\0" as *const u8 as *const ::core::ffi::c_char)
-                        .offset(1_i32 as isize),
-                ) == 0))
+    use ::std::sync::atomic::Ordering::Relaxed;
+    let changenum = variable_changenum(ctx);
+    if changenum == ctx.last_changenum.0.load(Relaxed)
+        || ::core::ffi::CStr::from_ptr((*var).name).to_bytes() != b".VARIABLES"
     {
-        let mut max: size_t = (strlen((*var).value) as size_t)
-            .wrapping_div(500)
-            .wrapping_add(1)
-            .wrapping_mul(500);
-        let mut len: size_t;
-        let mut p: *mut ::core::ffi::c_char;
-        let gvs = ctx.variable_globals.global_variable_set.as_ptr();
-        let mut vp: *mut *mut variable = (*gvs).table.ht_vec as *mut *mut variable;
-        let end: *mut *mut variable = vp.offset((*gvs).table.ht_size as isize);
-        (*var).value =
-            xrealloc((*var).value as *mut ::core::ffi::c_void, max) as *mut ::core::ffi::c_char;
-        p = (*var).value;
-        len = 0;
-        while vp < end {
-            if !((*vp).is_null()
-                || *vp as *mut ::core::ffi::c_void == hash_deleted_item as *mut ::core::ffi::c_void)
-            {
-                let v: *mut variable = *vp;
-                let l: i32 = (*v).length as i32;
-                len = len.wrapping_add((l + 1) as size_t);
-                if len > max {
-                    let off: size_t = p.offset_from((*var).value) as ::core::ffi::c_long as size_t;
-                    max = max.wrapping_add((((l + 1) / 500 + 1) * 500) as size_t);
-                    (*var).value = xrealloc((*var).value as *mut ::core::ffi::c_void, max)
-                        as *mut ::core::ffi::c_char;
-                    p = (*var).value.offset(off as isize) as *mut ::core::ffi::c_char;
-                }
-                p = mempcpy(
-                    p as *mut ::core::ffi::c_void,
-                    (*v).name as *const ::core::ffi::c_void,
-                    l as size_t,
-                ) as *mut ::core::ffi::c_char;
-                let fresh4 = p;
-                p = p.offset(1_i32 as isize);
-                *fresh4 = ' ' as i32 as ::core::ffi::c_char;
-            }
-            vp = vp.offset(1_i32 as isize);
-        }
-        *p.offset(-(1_i32 as isize)) = 0;
-        ctx.last_changenum.0.store(
-            variable_changenum(ctx),
-            ::std::sync::atomic::Ordering::Relaxed,
-        );
+        return var;
     }
+    // Only shared borrows of the table are taken while the names are
+    // gathered: `var` itself lives in that table, so it is written through
+    // the raw pointer only after the walk is over.
+    let globals = &*ctx.variable_globals.global_variable_set.as_ptr();
+    let mut names: Vec<u8> = Vec::new();
+    for v in live_variables(&globals.table) {
+        let len = usize::try_from(v.length).expect("variable name length fits in usize");
+        names.extend_from_slice(::core::slice::from_raw_parts(v.name.cast::<u8>(), len));
+        names.push(b' ');
+    }
+    // The trailing separator becomes the terminating NUL.
+    match names.last_mut() {
+        Some(last) => *last = 0,
+        None => names.push(0),
+    }
+    let value = xrealloc((*var).value.cast(), names.len()).cast::<u8>();
+    value.copy_from_nonoverlapping(names.as_ptr(), names.len());
+    (*var).value = value.cast();
+    ctx.last_changenum.0.store(changenum, Relaxed);
     var
 }
 unsafe fn check_variable_reference(
@@ -1681,7 +1658,15 @@ pub unsafe fn restore_file_context_id(
         ctx.reading_file.0.set(oldfloc);
     }
 }
-unsafe extern "C" fn merge_variable_sets(
+/// Move every variable of `from_set` into `to_set`. A variable `to_set`
+/// already defines wins: the `from_set` duplicate is freed instead.
+///
+/// # Safety
+///
+/// `to_set` must point at a live variable set distinct from `from_set`;
+/// `from_set` is either null or a live set whose variables the caller hands
+/// over (each is either moved into `to_set` or freed).
+unsafe fn merge_variable_sets(
     ctx: &ExecContext,
     to_set: *mut variable_set,
     from_set: *mut variable_set,
@@ -1689,43 +1674,25 @@ unsafe extern "C" fn merge_variable_sets(
     let Some(from_set_ref) = from_set.as_ref() else {
         return;
     };
-    let mut from_var_slot: *mut *mut variable = from_set_ref.table.ht_vec as *mut *mut variable;
-    let from_var_end: *mut *mut variable =
-        from_var_slot.offset(from_set_ref.table.ht_size as isize);
-    let inc: i32 = if to_set == ctx.variable_globals.global_variable_set.as_ptr() {
-        1
-    } else {
-        0
-    };
-    while from_var_slot < from_var_end {
-        if let Some(&from_var) = from_var_slot.as_ref().filter(|slot| {
-            !slot.is_null()
-                && !::core::ptr::eq(**slot as *const ::core::ffi::c_void, hash_deleted_item)
-        }) {
-            let to_var_slot: *mut *mut variable = hash_find_slot(
-                &raw mut (*to_set).table,
-                from_var as *const ::core::ffi::c_void,
-            ) as *mut *mut variable;
-            if (*to_var_slot).is_null()
-                || *to_var_slot as *mut ::core::ffi::c_void
-                    == hash_deleted_item as *mut ::core::ffi::c_void
-            {
-                hash_insert_at(
-                    &raw mut (*to_set).table,
-                    from_var as *const ::core::ffi::c_void,
-                    to_var_slot as *const ::core::ffi::c_void,
-                );
-                ctx.variable_changenum
-                    .0
-                    .fetch_add(inc as u64, ::std::sync::atomic::Ordering::Relaxed);
-            } else {
-                if let Some(fv) = from_var.as_ref() {
-                    free(fv.value as *mut ::core::ffi::c_void);
-                }
-                free(from_var as *mut ::core::ffi::c_void);
-            }
+    let inc = u64::from(to_set == ctx.variable_globals.global_variable_set.as_ptr());
+    let to_table = &raw mut (*to_set).table;
+    for from_var in live_variables(&from_set_ref.table) {
+        let from_var_ptr = ::core::ptr::from_ref(from_var).cast::<::core::ffi::c_void>();
+        let to_var_slot = hash_find_slot(to_table, from_var_ptr);
+        if crate::hash::is_real_item(*to_var_slot) {
+            // `to_set` already defines this name: drop the incoming duplicate.
+            free(from_var.value.cast::<::core::ffi::c_void>());
+            free(from_var_ptr.cast_mut());
+        } else {
+            hash_insert_at(
+                to_table,
+                from_var_ptr,
+                to_var_slot.cast_const().cast::<::core::ffi::c_void>(),
+            );
+            ctx.variable_changenum
+                .0
+                .fetch_add(inc, ::std::sync::atomic::Ordering::Relaxed);
         }
-        from_var_slot = from_var_slot.offset(1_i32 as isize);
     }
 }
 /// # Safety
@@ -3094,28 +3061,23 @@ unsafe fn print_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi
         crate::output::trace_out(b"\n");
     };
 }
-unsafe fn print_auto_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi::c_void) {
-    let v: *const variable = item as *const variable;
-    if (*v).origin() as i32 == o_automatic as i32 {
-        print_variable(item, arg);
-    }
-}
-unsafe extern "C" fn print_variable_set(
-    set: *mut variable_set,
-    prefix: *const ::core::ffi::c_char,
-    pauto: i32,
-) {
-    hash_map_arg(
-        &raw mut (*set).table,
-        if pauto != 0 {
-            Some(print_auto_variable)
-        } else {
-            Some(print_variable)
-        },
-        prefix as *mut ::core::ffi::c_void,
-    );
+/// Print every variable in `set` (unprefixed), followed by the set's
+/// hash-table statistics.
+///
+/// The C original also took a line prefix and an "automatic variables only"
+/// flag, but its sole remaining caller ([`print_variable_data_base`]) always
+/// passed `""` and `0`; per-target sets are printed from
+/// [`FileNode::variables`] by [`print_file_variables`] instead.
+///
+/// # Safety
+///
+/// `set` must point at a live, initialised [`variable_set`] whose table
+/// holds valid `variable` records.
+unsafe fn print_variable_set(set: *mut variable_set) {
+    let table = &raw mut (*set).table;
+    hash_map_arg(table, Some(print_variable), c"".as_ptr().cast_mut().cast());
     crate::output::trace_out(b"# variable set hash-table stats:\n# ");
-    hash_print_stats(&raw mut (*set).table);
+    hash_print_stats(table);
     crate::output::trace_out(b"\n");
 }
 /// # Safety
@@ -3124,11 +3086,7 @@ unsafe extern "C" fn print_variable_set(
 /// translation; all pointer arguments must be valid for the call.
 pub unsafe fn print_variable_data_base(ctx: &ExecContext) {
     crate::output::trace_out(b"\n# Variables\n\n");
-    print_variable_set(
-        ctx.variable_globals.global_variable_set.as_ptr(),
-        b"\0" as *const u8 as *const ::core::ffi::c_char,
-        0,
-    );
+    print_variable_set(ctx.variable_globals.global_variable_set.as_ptr());
     crate::output::trace_out(b"\n# Pattern-specific Variable Values\n");
     let mut p: *mut PatternVar;
     let mut rules: ::core::ffi::c_uint = 0;
@@ -4161,6 +4119,31 @@ mod global_variables_tests {
         vars.iter().find(|v| v.name == name.as_bytes())
     }
 
+    /// `print_variable_set` walks the whole global table (printing each
+    /// variable and the table stats) without disturbing its contents.
+    #[test]
+    fn print_variable_set_leaves_the_table_intact() {
+        let ctx = ctx_with_globals();
+        let set = ctx.variable_globals.global_variable_set.as_ptr();
+        let before = ctx
+            .variable_globals
+            .global_variable_set
+            .0
+            .get()
+            .table
+            .ht_fill;
+        // SAFETY: `set` is the context's initialised global set, populated
+        // above through make's own definition path.
+        unsafe { super::print_variable_set(set) };
+        let after = ctx.variable_globals.global_variable_set.0.get().table;
+        assert_eq!(after.ht_fill, before);
+        assert_eq!(
+            after.ht_in_map(),
+            0,
+            "hash_map_arg must clear its in-map flag"
+        );
+    }
+
     /// The safe slice walk and the preserved pointer-cursor oracle report the
     /// same records, in the same order, over a real populated set — which is
     /// the whole claim the conversion makes.
@@ -4280,5 +4263,342 @@ mod c_variable_from_target_tests {
         };
         let (cv, _name, _value) = c_variable_from_target(&ctx, &synthetic);
         assert!(cv.fileinfo.filenm.is_none(), "no source file, no name");
+    }
+}
+
+#[cfg(test)]
+mod lookup_special_var_tests {
+    //! Differential test for [`lookup_special_var`]: the pointer-cursor
+    //! c2rust translation is kept verbatim below as an oracle, and both
+    //! rebuild `.VARIABLES` over the same global set.
+
+    use {
+        super::*,
+        std::{ffi::CStr, ffi::CString, sync::atomic::Ordering},
+    };
+
+    /// The c2rust translation `lookup_special_var` replaced, kept verbatim.
+    unsafe fn lookup_special_var_unsafe_oracle(
+        ctx: &ExecContext,
+        var: *mut variable,
+    ) -> *mut variable {
+        if variable_changenum(ctx)
+            != ctx
+                .last_changenum
+                .0
+                .load(::std::sync::atomic::Ordering::Relaxed)
+            && (*(*var).name as i32
+                == *(b".VARIABLES\0" as *const u8 as *const ::core::ffi::c_char) as i32
+                && (*(*var).name as i32 == 0
+                    || strcmp(
+                        (*var).name.offset(1_i32 as isize),
+                        (b".VARIABLES\0" as *const u8 as *const ::core::ffi::c_char)
+                            .offset(1_i32 as isize),
+                    ) == 0))
+        {
+            let mut max: size_t = (strlen((*var).value) as size_t)
+                .wrapping_div(500)
+                .wrapping_add(1)
+                .wrapping_mul(500);
+            let mut len: size_t;
+            let mut p: *mut ::core::ffi::c_char;
+            let gvs = ctx.variable_globals.global_variable_set.as_ptr();
+            let mut vp: *mut *mut variable = (*gvs).table.ht_vec as *mut *mut variable;
+            let end: *mut *mut variable = vp.offset((*gvs).table.ht_size as isize);
+            (*var).value =
+                xrealloc((*var).value as *mut ::core::ffi::c_void, max) as *mut ::core::ffi::c_char;
+            p = (*var).value;
+            len = 0;
+            while vp < end {
+                if !((*vp).is_null()
+                    || *vp as *mut ::core::ffi::c_void
+                        == hash_deleted_item as *mut ::core::ffi::c_void)
+                {
+                    let v: *mut variable = *vp;
+                    let l: i32 = (*v).length as i32;
+                    len = len.wrapping_add((l + 1) as size_t);
+                    if len > max {
+                        let off: size_t =
+                            p.offset_from((*var).value) as ::core::ffi::c_long as size_t;
+                        max = max.wrapping_add((((l + 1) / 500 + 1) * 500) as size_t);
+                        (*var).value = xrealloc((*var).value as *mut ::core::ffi::c_void, max)
+                            as *mut ::core::ffi::c_char;
+                        p = (*var).value.offset(off as isize) as *mut ::core::ffi::c_char;
+                    }
+                    p = mempcpy(
+                        p as *mut ::core::ffi::c_void,
+                        (*v).name as *const ::core::ffi::c_void,
+                        l as size_t,
+                    ) as *mut ::core::ffi::c_char;
+                    let fresh4 = p;
+                    p = p.offset(1_i32 as isize);
+                    *fresh4 = ' ' as i32 as ::core::ffi::c_char;
+                }
+                vp = vp.offset(1_i32 as isize);
+            }
+            *p.offset(-(1_i32 as isize)) = 0;
+            ctx.last_changenum.0.store(
+                variable_changenum(ctx),
+                ::std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        var
+    }
+
+    fn fresh_ctx() -> ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// Define `name = value` in the global set and return the record.
+    ///
+    /// # Safety
+    /// `ctx` must have its global variable set initialized.
+    unsafe fn define_global(ctx: &ExecContext, name: &str, value: &str) -> *mut variable {
+        let cname = CString::new(name).unwrap();
+        let cvalue = CString::new(value).unwrap();
+        define_variable_in_set(
+            ctx,
+            cname.as_ptr(),
+            cname.as_bytes().len(),
+            cvalue.as_ptr(),
+            o_file,
+            0,
+            ctx.variable_globals.global_variable_set.as_ptr(),
+            ::core::ptr::null::<crate::floc::Floc>(),
+        ).expect("valid variable name")
+    }
+
+    /// Force the next lookup to rebuild, as if the set had changed.
+    fn invalidate(ctx: &ExecContext) {
+        ctx.last_changenum.0.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    /// # Safety
+    /// `var` must be a live record with a NUL-terminated value.
+    unsafe fn value_of(var: *mut variable) -> Vec<u8> {
+        CStr::from_ptr((*var).value).to_bytes().to_vec()
+    }
+
+    #[test]
+    fn variables_listing_matches_oracle() {
+        let ctx = fresh_ctx();
+        // SAFETY: single-threaded fresh context; every record comes from the
+        // initialized global set and stays live for the test.
+        unsafe {
+            let special = define_global(&ctx, ".VARIABLES", "");
+            // Enough long names to push the oracle through its grow path.
+            for i in 0..80 {
+                define_global(&ctx, &format!("SOME_RATHER_LONG_VARIABLE_NAME_{i}"), "x");
+            }
+            assert!(lookup_special_var(&ctx, special) == special);
+            let safe = value_of(special);
+            assert_eq!(
+                ctx.last_changenum.0.load(Ordering::Relaxed),
+                variable_changenum(&ctx)
+            );
+
+            invalidate(&ctx);
+            assert!(lookup_special_var_unsafe_oracle(&ctx, special) == special);
+            let oracle = value_of(special);
+
+            assert_eq!(safe, oracle);
+            assert!(safe.len() > 500, "listing exercised the grow path");
+            let names: Vec<&[u8]> = safe.split(|&b| b == b' ').collect();
+            assert!(names.contains(&&b".VARIABLES"[..]));
+            assert!(names.contains(&&b"SOME_RATHER_LONG_VARIABLE_NAME_79"[..]));
+        }
+    }
+
+    #[test]
+    fn unchanged_set_and_other_names_are_left_alone() {
+        let ctx = fresh_ctx();
+        // SAFETY: as above.
+        unsafe {
+            let special = define_global(&ctx, ".VARIABLES", "stale");
+            let other = define_global(&ctx, ".FEATURES", "keep");
+
+            // A name other than `.VARIABLES` is never rewritten.
+            invalidate(&ctx);
+            lookup_special_var(&ctx, other);
+            assert_eq!(value_of(other), b"keep");
+            lookup_special_var_unsafe_oracle(&ctx, other);
+            assert_eq!(value_of(other), b"keep");
+
+            // Memoized: with the change number current, nothing is rebuilt.
+            ctx.last_changenum
+                .0
+                .store(variable_changenum(&ctx), Ordering::Relaxed);
+            lookup_special_var(&ctx, special);
+            assert_eq!(value_of(special), b"stale");
+            lookup_special_var_unsafe_oracle(&ctx, special);
+            assert_eq!(value_of(special), b"stale");
+        }
+    }
+}
+
+/// `merge_variable_sets` walks the incoming set through [`live_variables`]
+/// instead of an `.offset()` cursor; the c2rust body is kept here as an oracle.
+#[cfg(test)]
+mod merge_variable_sets_tests {
+    use super::*;
+    use ::std::ffi::{CStr, CString};
+
+    unsafe fn merge_variable_sets_unsafe_oracle(
+        ctx: &ExecContext,
+        to_set: *mut variable_set,
+        from_set: *mut variable_set,
+    ) {
+        let Some(from_set_ref) = from_set.as_ref() else {
+            return;
+        };
+        let mut from_var_slot: *mut *mut variable = from_set_ref.table.ht_vec as *mut *mut variable;
+        let from_var_end: *mut *mut variable =
+            from_var_slot.offset(from_set_ref.table.ht_size as isize);
+        let inc: i32 = if to_set == ctx.variable_globals.global_variable_set.as_ptr() {
+            1
+        } else {
+            0
+        };
+        while from_var_slot < from_var_end {
+            if let Some(&from_var) = from_var_slot.as_ref().filter(|slot| {
+                !slot.is_null()
+                    && !::core::ptr::eq(**slot as *const ::core::ffi::c_void, hash_deleted_item)
+            }) {
+                let to_var_slot: *mut *mut variable = hash_find_slot(
+                    &raw mut (*to_set).table,
+                    from_var as *const ::core::ffi::c_void,
+                ) as *mut *mut variable;
+                if (*to_var_slot).is_null()
+                    || *to_var_slot as *mut ::core::ffi::c_void
+                        == hash_deleted_item as *mut ::core::ffi::c_void
+                {
+                    hash_insert_at(
+                        &raw mut (*to_set).table,
+                        from_var as *const ::core::ffi::c_void,
+                        to_var_slot as *const ::core::ffi::c_void,
+                    );
+                    ctx.variable_changenum
+                        .0
+                        .fetch_add(inc as u64, ::std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    if let Some(fv) = from_var.as_ref() {
+                        free(fv.value as *mut ::core::ffi::c_void);
+                    }
+                    free(from_var as *mut ::core::ffi::c_void);
+                }
+            }
+            from_var_slot = from_var_slot.offset(1_i32 as isize);
+        }
+    }
+
+    fn fresh_ctx() -> ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    fn define(ctx: &ExecContext, set: *mut variable_set, name: &str, value: &str) {
+        let n = CString::new(name).unwrap();
+        let v = CString::new(value).unwrap();
+        // SAFETY: both strings outlive the call, the length is exact and
+        // `set` is a live, initialized variable set.
+        unsafe {
+            define_variable_in_set(
+                ctx,
+                n.as_ptr(),
+                size_t::try_from(name.len()).unwrap(),
+                v.as_ptr(),
+                o_file,
+                0,
+                set,
+                ::core::ptr::null::<Floc>(),
+            )
+        }.expect("well-formed definition");
+    }
+
+    type Contents = (Vec<(Vec<u8>, Vec<u8>)>, u64);
+
+    /// Sorted `(name, value)` pairs of `set`, plus the change number.
+    fn contents(ctx: &ExecContext, set: *mut variable_set) -> Contents {
+        // SAFETY: `set` is a live set held still for the walk; a live
+        // variable's name and value are NUL-terminated.
+        let mut pairs: Vec<_> = unsafe {
+            live_variables(&(*set).table)
+                .map(|v| {
+                    (
+                        CStr::from_ptr(v.name).to_bytes().to_vec(),
+                        CStr::from_ptr(v.value).to_bytes().to_vec(),
+                    )
+                })
+                .collect()
+        };
+        pairs.sort();
+        let n = ctx
+            .variable_changenum
+            .0
+            .load(::std::sync::atomic::Ordering::Relaxed);
+        (pairs, n)
+    }
+
+    type Merge = unsafe fn(&ExecContext, *mut variable_set, *mut variable_set);
+
+    fn run(merge: Merge, into_global: bool, null_from: bool) -> Contents {
+        let ctx = fresh_ctx();
+        // SAFETY: the context's tables are initialized; every set used is
+        // live, `to` and `from` are distinct, and `from`'s variables are
+        // handed over to `merge` and not touched again.
+        unsafe {
+            let to = if into_global {
+                ctx.variable_globals.global_variable_set.as_ptr()
+            } else {
+                (*create_new_variable_set(&ctx)).set
+            };
+            let from = (*create_new_variable_set(&ctx)).set;
+            define(&ctx, to, "KEEP", "to-only");
+            define(&ctx, to, "BOTH", "to-wins");
+            define(&ctx, from, "BOTH", "from-loses");
+            for i in 0..40 {
+                define(&ctx, from, &format!("FROM_{i}"), &format!("v{i}"));
+            }
+            let from = if null_from {
+                ::core::ptr::null_mut()
+            } else {
+                from
+            };
+            merge(&ctx, to, from);
+            contents(&ctx, to)
+        }
+    }
+
+    #[test]
+    fn safe_matches_oracle() {
+        for into_global in [false, true] {
+            for null_from in [false, true] {
+                let safe = run(merge_variable_sets, into_global, null_from);
+                let oracle = run(merge_variable_sets_unsafe_oracle, into_global, null_from);
+                assert_eq!(
+                    safe, oracle,
+                    "into_global={into_global} null_from={null_from}"
+                );
+                if !null_from {
+                    assert!(safe.0.contains(&(b"BOTH".to_vec(), b"to-wins".to_vec())));
+                    assert!(safe.0.contains(&(b"FROM_39".to_vec(), b"v39".to_vec())));
+                }
+            }
+        }
     }
 }

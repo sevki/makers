@@ -644,7 +644,7 @@ pub struct ExecContext<Out: ::std::io::Write = StdoutSink, Err: ::std::io::Write
 
     /// `build_target_list`'s memoized target-list length, the former
     /// `file.rs` function-local `static mut last_targ_count`.
-    pub last_targ_count: ::core::cell::Cell<::core::ffi::c_ulong>,
+    pub last_targ_count: ::core::cell::Cell<usize>,
 
     /// One-shot `.WAIT`-as-a-prerequisite warning flags, the former
     /// `read.rs` function-local `static WPRE`/`static WCMD` atomics inside
@@ -1640,6 +1640,17 @@ impl VariableBuffer {
     pub fn set_byte_at(&self, off: crate::ffi_types::size_t, b: ::core::ffi::c_char) {
         let v: &mut Vec<u8> = unsafe { &mut *self.0.as_ptr() };
         v[off] = b as u8;
+    }
+
+    /// Copy `bytes` to `off` and write a NUL right after them
+    /// (bounds-checked via `Vec` indexing; panics if the buffer is too short).
+    pub fn write_nul_terminated_at(&self, off: crate::ffi_types::size_t, bytes: &[u8]) {
+        // SAFETY: see the module-level note on `Cell::as_ptr` vs. `RefCell`
+        // guards; this is a single, non-reentrant access.
+        let v: &mut Vec<u8> = unsafe { &mut *self.0.as_ptr() };
+        let end = off + bytes.len();
+        v[off..end].copy_from_slice(bytes);
+        v[end] = 0;
     }
 
     /// Detach the current contents as a raw, `free`-compatible allocation

@@ -18,7 +18,7 @@ pub use crate::ffi_types::{
 #[cfg(test)]
 use std::ffi::CStr;
 use {
-    crate::misc::{xcalloc, xrealloc},
+    crate::misc::xcalloc,
     libc::{__errno_location, free},
     std::{
         ffi::CString,
@@ -28,11 +28,6 @@ use {
 extern "C" {
     fn __ctype_b_loc() -> *mut *const ::core::ffi::c_ushort;
     fn memmove(
-        __dest: *mut ::core::ffi::c_void,
-        __src: *const ::core::ffi::c_void,
-        __n: size_t,
-    ) -> *mut ::core::ffi::c_void;
-    fn mempcpy(
         __dest: *mut ::core::ffi::c_void,
         __src: *const ::core::ffi::c_void,
         __n: size_t,
@@ -2588,17 +2583,16 @@ pub unsafe fn verify_file_data_base(ctx: &crate::execctx::ExecContext) {
         verify_file(ctx, &n);
     });
 }
-/// # Safety
+/// Rebuild the space-separated list of every target name (the value of
+/// `.TARGETS`-style variables), or return `value` unchanged when the file
+/// table has not grown since the last rebuild.
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn build_target_list(
-    ctx: &crate::execctx::ExecContext,
-    mut value: *mut ::core::ffi::c_char,
-) -> *mut ::core::ffi::c_char {
-    // Snapshot the targets from the arena: lock the map, grab `Arc` handles,
-    // release the map lock, then read each node's `is_target`/`name` under its
-    // own lock and drop the guard.
+/// The memo is the number of entries in the file arena, kept on `ctx`
+/// (`ExecContext::last_targ_count`), exactly like GNU make's function-local
+/// `static unsigned long last_targ_count`.
+pub fn build_target_list(ctx: &crate::execctx::ExecContext, value: Vec<u8>) -> Vec<u8> {
+    // Snapshot the nodes under the map lock, then drop it before taking each
+    // node's own lock.
     let nodes: Vec<::std::sync::Arc<::std::sync::Mutex<FileNode>>> = ctx
         .filenodes
         .0
@@ -2607,56 +2601,19 @@ pub unsafe fn build_target_list(
         .values()
         .map(::std::sync::Arc::clone)
         .collect();
-    let fill = nodes.len() as ::core::ffi::c_ulong;
-    if fill != ctx.last_targ_count.get() {
-        let target_names: Vec<Vec<u8>> = nodes
-            .iter()
-            .filter_map(|node| {
-                let n = node.lock().expect("file node lock poisoned");
-                if n.is_target {
-                    Some(n.name.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut max: size_t = (strlen(value) as size_t)
-            .wrapping_div(500)
-            .wrapping_add(1)
-            .wrapping_mul(500);
-        let mut len: size_t;
-        let mut p: *mut ::core::ffi::c_char;
-        value = xrealloc(value as *mut ::core::ffi::c_void, max) as *mut ::core::ffi::c_char;
-        p = value;
-        len = 0;
-        for name in &target_names {
-            let l: size_t = name.len() as size_t;
-            len = len.wrapping_add(l.wrapping_add(1));
-            if len > max {
-                let off: size_t = p.offset_from(value) as ::core::ffi::c_long as size_t;
-                max = max.wrapping_add(
-                    l.wrapping_add(1)
-                        .wrapping_div(500)
-                        .wrapping_add(1)
-                        .wrapping_mul(500),
-                );
-                value =
-                    xrealloc(value as *mut ::core::ffi::c_void, max) as *mut ::core::ffi::c_char;
-                p = value.offset(off as isize) as *mut ::core::ffi::c_char;
-            }
-            p = mempcpy(
-                p as *mut ::core::ffi::c_void,
-                name.as_ptr() as *const ::core::ffi::c_void,
-                l as size_t,
-            ) as *mut ::core::ffi::c_char;
-            let fresh4 = p;
-            p = p.offset(1_i32 as isize);
-            *fresh4 = ' ' as i32 as ::core::ffi::c_char;
-        }
-        *p.offset(-(1_i32 as isize)) = 0;
-        ctx.last_targ_count.set(fill);
+    let fill = nodes.len();
+    if fill == ctx.last_targ_count.get() {
+        return value;
     }
-    value
+    let target_names: Vec<Vec<u8>> = nodes
+        .iter()
+        .filter_map(|node| {
+            let n = node.lock().expect("file node lock poisoned");
+            n.is_target.then(|| n.name.clone())
+        })
+        .collect();
+    ctx.last_targ_count.set(fill);
+    target_names.join(&b' ')
 }
 pub const FILE_TIMESTAMP_HI_RES: i32 = 1;
 
@@ -3684,5 +3641,137 @@ mod arena_helper_coverage_tests {
         unsafe {
             verify_file_data_base(&ctx);
         }
+    }
+
+    use crate::misc::xrealloc;
+    extern "C" {
+        fn mempcpy(
+            __dest: *mut ::core::ffi::c_void,
+            __src: *const ::core::ffi::c_void,
+            __n: size_t,
+        ) -> *mut ::core::ffi::c_void;
+    }
+
+    /// The c2rust `build_target_list`, preserved as a test oracle. Only the
+    /// memo comparison changed (`last_targ_count` is now a `usize`); the
+    /// buffer handling is verbatim. Callers must pass at least one target:
+    /// with none, the trailing `*p.offset(-1)` writes before the buffer.
+    unsafe fn build_target_list_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut value: *mut ::core::ffi::c_char,
+    ) -> *mut ::core::ffi::c_char {
+        let nodes: Vec<::std::sync::Arc<::std::sync::Mutex<FileNode>>> = ctx
+            .filenodes
+            .0
+            .lock()
+            .expect("file arena poisoned")
+            .values()
+            .map(::std::sync::Arc::clone)
+            .collect();
+        let fill = nodes.len();
+        if fill != ctx.last_targ_count.get() {
+            let target_names: Vec<Vec<u8>> = nodes
+                .iter()
+                .filter_map(|node| {
+                    let n = node.lock().expect("file node lock poisoned");
+                    if n.is_target {
+                        Some(n.name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut max: size_t = (strlen(value) as size_t)
+                .wrapping_div(500)
+                .wrapping_add(1)
+                .wrapping_mul(500);
+            let mut len: size_t;
+            let mut p: *mut ::core::ffi::c_char;
+            value = xrealloc(value as *mut ::core::ffi::c_void, max) as *mut ::core::ffi::c_char;
+            p = value;
+            len = 0;
+            for name in &target_names {
+                let l: size_t = name.len() as size_t;
+                len = len.wrapping_add(l.wrapping_add(1));
+                if len > max {
+                    let off: size_t = p.offset_from(value) as ::core::ffi::c_long as size_t;
+                    max = max.wrapping_add(
+                        l.wrapping_add(1)
+                            .wrapping_div(500)
+                            .wrapping_add(1)
+                            .wrapping_mul(500),
+                    );
+                    value = xrealloc(value as *mut ::core::ffi::c_void, max)
+                        as *mut ::core::ffi::c_char;
+                    p = value.offset(off as isize) as *mut ::core::ffi::c_char;
+                }
+                p = mempcpy(
+                    p as *mut ::core::ffi::c_void,
+                    name.as_ptr() as *const ::core::ffi::c_void,
+                    l as size_t,
+                ) as *mut ::core::ffi::c_char;
+                let fresh4 = p;
+                p = p.offset(1_i32 as isize);
+                *fresh4 = ' ' as i32 as ::core::ffi::c_char;
+            }
+            *p.offset(-(1_i32 as isize)) = 0;
+            ctx.last_targ_count.set(fill);
+        }
+        value
+    }
+
+    /// Run the oracle on a fresh `malloc`ed copy of `old`, returning the
+    /// resulting C string's bytes.
+    fn run_build_target_list_oracle(ctx: &crate::execctx::ExecContext, old: &[u8]) -> Vec<u8> {
+        let c = std::ffi::CString::new(old).unwrap();
+        unsafe {
+            let buf = crate::misc::xmalloc(old.len() + 1).cast::<::core::ffi::c_char>();
+            std::ptr::copy_nonoverlapping(c.as_ptr(), buf, old.len() + 1);
+            let out = build_target_list_unsafe_oracle(ctx, buf);
+            let bytes = std::ffi::CStr::from_ptr(out).to_bytes().to_vec();
+            libc::free(out.cast());
+            bytes
+        }
+    }
+
+    /// Differential check: the safe `build_target_list` matches the preserved
+    /// c2rust oracle on rebuilds (including a list longer than the 500-byte
+    /// growth step) and on the memoized no-change path.
+    #[test]
+    fn build_target_list_matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        let long_name = vec![b'x'; 700];
+        let names: [&[u8]; 4] = [b"all", b"foo.o", b"bar.o", &long_name];
+        for name in names {
+            let fid = enter_file(&ctx, name);
+            ctx.filenodes.get(fid).unwrap().lock().unwrap().is_target = true;
+        }
+        // A non-target entry: counted by the memo, absent from the list.
+        let _ = enter_file(&ctx, b"not-a-target.c");
+
+        for old in [&b""[..], b"stale value"] {
+            ctx.last_targ_count.set(0);
+            let want = run_build_target_list_oracle(&ctx, old);
+            ctx.last_targ_count.set(0);
+            let got = build_target_list(&ctx, old.to_vec());
+            assert_eq!(got, want);
+            assert_eq!(ctx.last_targ_count.get(), 5);
+
+            // Memo hit: both return the incoming value untouched.
+            let want = run_build_target_list_oracle(&ctx, b"cached");
+            let got = build_target_list(&ctx, b"cached".to_vec());
+            assert_eq!(got, want);
+            assert_eq!(got, b"cached");
+        }
+    }
+
+    /// With entries but no targets the safe version yields an empty list
+    /// (the oracle would write before its buffer here, so it is not run).
+    #[test]
+    fn build_target_list_without_targets_is_empty() {
+        let ctx = crate::execctx::ExecContext::default();
+        let _ = enter_file(&ctx, b"plain.c");
+        assert_eq!(build_target_list(&ctx, b"old".to_vec()), b"");
+        assert_eq!(ctx.last_targ_count.get(), 1);
     }
 }

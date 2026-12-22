@@ -134,7 +134,7 @@ pub unsafe fn decode_switches_oracle(
         max: 0,
     };
     let mut c: i32;
-    let mut found_wait: ::core::ffi::c_uint = 0;
+    let mut found_wait = false;
     let mut a: *mut *const ::core::ffi::c_char;
     targets.max = (argc + 1) as ::core::ffi::c_uint;
     alloca_allocations.push(::std::vec::from_elem(
@@ -314,9 +314,11 @@ pub unsafe fn decode_switches_oracle(
                                                     Some(name.clone());
                                                 name
                                             } else {
-                                                ::core::ffi::CStr::from_ptr(
-                                                    expand_command_line_file(ctx, coptarg)?,
-                                                ).to_owned()
+                                                expand_command_line_file(
+                                                    ctx,
+                                                    ::core::ffi::CStr::from_ptr(coptarg),
+                                                )?
+                                                .to_owned()
                                             };
                                             list.push(stored);
                                             if let Some(oc) = cs_origin {
@@ -422,9 +424,10 @@ pub unsafe fn decode_switches_oracle(
     *fresh23 = ::core::ptr::null::<::core::ffi::c_char>();
     a = targets.list;
     while !(*a).is_null() {
-        let prior_found_wait: i32 = found_wait as i32;
-        found_wait = handle_non_switch_argument(ctx, options, *a, origin)?;
-        if prior_found_wait != 0 {
+        let prior_found_wait = found_wait;
+        found_wait =
+            handle_non_switch_argument(ctx, options, ::std::ffi::CStr::from_ptr(*a), origin)?;
+        if prior_found_wait {
             if let Some(last) = options.goals.borrow_mut().last_mut() {
                 last.dep.wait_here = true;
             }

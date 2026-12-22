@@ -1150,21 +1150,29 @@ pub unsafe fn reap_children(
     }
     Ok(())
 }
+/// Release the `malloc`-owned members of a child: every string in the
+/// NULL-terminated `environment` array, the array itself, and `cmd_name`.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn free_childbase(child: *mut ChildBase) {
-    if !(*child).environment.is_null() {
-        let mut ep: *mut *mut ::core::ffi::c_char = (*child).environment;
-        while !(*ep).is_null() {
-            let fresh9 = ep;
-            ep = ep.offset(1_i32 as isize);
-            free(*fresh9 as *mut ::core::ffi::c_void);
+/// `child.cmd_name` must be null or a live `malloc` allocation, and
+/// `child.environment` must be null or a live `malloc`-allocated,
+/// NULL-terminated array of null-or-`malloc`-allocated strings. Both are
+/// freed, so neither may be used (or freed again) afterwards.
+pub unsafe fn free_childbase(child: &mut ChildBase) {
+    let environment = child.environment;
+    if !environment.is_null() {
+        // The array is NULL-terminated, so walking until the terminator stays
+        // in bounds. A `while` keeps this frame at two decision points; the
+        // CRAP gate scores it against main's baseline.
+        let mut entry = environment;
+        while !(*entry).is_null() {
+            free((*entry).cast());
+            entry = entry.add(1);
         }
-        free((*child).environment as *mut ::core::ffi::c_void);
+        free(environment.cast());
     }
-    free((*child).cmd_name as *mut ::core::ffi::c_void);
+    free(child.cmd_name.cast());
 }
 /// # Safety
 ///
@@ -1182,7 +1190,7 @@ pub unsafe fn free_child(
     // Free the c2rust-allocated `ChildBase` members (cmd_name/environment) the
     // same way as before; the owned `command_lines`/`line_flags`/`command_buf`
     // Vecs are released when the `Box` is dropped below.
-    free_childbase(child as *mut ChildBase);
+    free_childbase(&mut *child.cast::<ChildBase>());
     // The child was allocated with `Box::into_raw`; reclaim it so its owned
     // fields drop. Takes the place of the former `free(child)`.
     drop(Box::from_raw(child));
@@ -4269,5 +4277,96 @@ mod shell_settings_tests {
         // posix-pedantic `-ec` arm needs `.POSIX:`, which this context lacks.
         assert_eq!(resolve_shellflags(&ctx, b"", 0), b"-c\0");
         assert_eq!(resolve_shellflags(&ctx, b"\0", 0), b"-c\0");
+    }
+}
+
+#[cfg(test)]
+mod free_childbase_tests {
+    //! `free_childbase` takes `&mut ChildBase` instead of a raw pointer and
+    //! walks the environment by index instead of an `offset` cursor. The
+    //! original c2rust body is kept below as an oracle (AGENTS.md) and both
+    //! are driven over the same shapes of child; under Miri this also checks
+    //! that each frees exactly what it owns.
+
+    use {
+        super::{ChildBase, free, free_childbase, output},
+        crate::misc::{xmalloc, xstrdup},
+        std::ffi::CStr,
+    };
+
+    /// The pre-cleanup c2rust body of `free_childbase`, verbatim.
+    unsafe fn free_childbase_unsafe_oracle(child: *mut ChildBase) {
+        if !(*child).environment.is_null() {
+            let mut ep: *mut *mut ::core::ffi::c_char = (*child).environment;
+            while !(*ep).is_null() {
+                let fresh9 = ep;
+                ep = ep.offset(1_i32 as isize);
+                free(*fresh9 as *mut ::core::ffi::c_void);
+            }
+            free((*child).environment as *mut ::core::ffi::c_void);
+        }
+        free((*child).cmd_name as *mut ::core::ffi::c_void);
+    }
+
+    /// Build a child owning a `malloc`ed `cmd_name` (if `name`) and a
+    /// NULL-terminated `malloc`ed environment holding `env` (if `Some`).
+    fn make_child(name: bool, env: Option<&[&CStr]>) -> ChildBase {
+        // SAFETY: every pointer handed to `xstrdup` is a NUL-terminated
+        // `CStr`; the environment buffer is sized for `len + 1` pointers and
+        // every slot, including the terminator, is written before use.
+        unsafe {
+            let cmd_name = if name {
+                xstrdup(c"sh".as_ptr())
+            } else {
+                ::core::ptr::null_mut()
+            };
+            let environment = match env {
+                None => ::core::ptr::null_mut(),
+                Some(vars) => {
+                    let slot = ::core::mem::size_of::<*mut ::core::ffi::c_char>();
+                    let arr = xmalloc((vars.len() + 1) * slot).cast::<*mut ::core::ffi::c_char>();
+                    for (i, v) in vars.iter().enumerate() {
+                        *arr.add(i) = xstrdup(v.as_ptr());
+                    }
+                    *arr.add(vars.len()) = ::core::ptr::null_mut();
+                    arr
+                }
+            };
+            ChildBase {
+                cmd_name,
+                environment,
+                output: output {
+                    out: 0,
+                    err: 0,
+                    syncout: 0,
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn safe_and_oracle_free_the_same_shapes() {
+        let envs: [Option<&[&CStr]>; 3] = [
+            None,
+            Some(&[]),
+            Some(&[c"A=1", c"PATH=/bin", c"MAKELEVEL=1"]),
+        ];
+        for env in envs {
+            for name in [false, true] {
+                let mut new = make_child(name, env);
+                let mut old = make_child(name, env);
+                // SAFETY: both children own exactly the allocations
+                // `make_child` made and are not used again after the free.
+                unsafe {
+                    free_childbase(&mut new);
+                    free_childbase_unsafe_oracle(&raw mut old);
+                }
+                // Neither version rewrites the struct's own fields.
+                assert_eq!(new.environment.is_null(), env.is_none());
+                assert_eq!(new.cmd_name.is_null(), !name);
+                assert_eq!(old.environment.is_null(), new.environment.is_null());
+                assert_eq!(old.cmd_name.is_null(), new.cmd_name.is_null());
+            }
+        }
     }
 }

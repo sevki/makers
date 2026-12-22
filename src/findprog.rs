@@ -13,45 +13,46 @@
 //! function remains a faithful drop-in for the C ABI symbol.
 
 use ::core::ffi::{CStr, c_char};
+use std::ffi::CString;
 
 /// True if `path` is executable (`X_OK`) and is not a directory, matching the
 /// gnulib check that skips directories whose search bit happens to be set.
-unsafe fn is_executable_file(path: *const c_char) -> bool {
+fn is_executable_file(path: &CStr) -> bool {
     #[cfg(unix)]
     let eaccess = libc::eaccess;
     #[cfg(target_family = "wasm")]
     let eaccess = crate::compat::eaccess;
-    if eaccess(path, libc::X_OK) != 0 {
+    // SAFETY: `path` is a valid NUL-terminated C string for the whole call.
+    if unsafe { eaccess(path.as_ptr(), libc::X_OK) } != 0 {
         return false;
     }
     // An unreadable path is not executable, so a metadata failure is a plain
     // `false` here, exactly as the `stat < 0` arm was.
-    crate::fs::metadata(crate::fs::path_from_c(path)).is_ok_and(|m| !m.is_dir())
+    crate::fs::metadata(crate::fs::path(path.to_bytes())).is_ok_and(|m| !m.is_dir())
 }
 
-/// Copy a NUL-terminated C string into a fresh `malloc`ed buffer so the caller
-/// can release it with `free`. Returns NULL on allocation failure.
-unsafe fn dup_cstr(s: *const c_char) -> *mut c_char {
-    let len = libc::strlen(s);
-    let buf = libc::malloc(len + 1) as *mut c_char;
-    if !buf.is_null() {
-        libc::memcpy(buf as *mut _, s as *const _, len + 1);
-    }
-    buf
+/// Copy `s` into a fresh `malloc`ed, NUL-terminated buffer the C-facing caller
+/// releases with `free`. Returns NULL (with `errno` set by `malloc`) on
+/// allocation failure.
+fn malloc_copy(s: &CStr) -> *mut c_char {
+    // `strdup` is exactly `malloc` + copy-through-NUL and returns NULL on OOM.
+    // SAFETY: `s` is a valid NUL-terminated C string for the whole call.
+    unsafe { libc::strdup(s.as_ptr()) }
 }
 
-/// Build `"[base/]dir/progname"` in a freshly `malloc`ed, NUL-terminated
-/// buffer the caller releases with `free`. `base` is prepended (with a
-/// separating `/`) only when `Some`, matching gnulib's resolution of relative
-/// path elements against `directory`. Returns NULL on allocation failure.
-fn join_path(base: Option<&CStr>, dir: &[u8], progname: &CStr) -> *mut c_char {
+/// Build `"[base/]dir/progname"` as an owned C string. `base` is prepended
+/// (with a separating `/`) only when `Some`, matching gnulib's resolution of
+/// relative path elements against `directory`. Returns `None` on allocation
+/// failure.
+fn join_path(base: Option<&CStr>, dir: &[u8], progname: &CStr) -> Option<CString> {
     const SEP: &[u8] = b"/";
     const NUL: &[u8] = b"\0";
     // The path pieces in order: optional `base` + `/`, then `dir` + `/` +
     // `progname` + NUL. Reserve and append each piece *fallibly* so OOM yields
-    // NULL exactly as the C `malloc` path did, rather than aborting through
-    // Rust's infallible allocator. Reserving per piece (rather than a single
-    // precomputed total) keeps the size logic free of standalone arithmetic.
+    // `None` exactly as the C `malloc` failure did, rather than aborting
+    // through Rust's infallible allocator. Reserving per piece (rather than a
+    // single precomputed total) keeps the size logic free of standalone
+    // arithmetic.
     let mut buf: Vec<u8> = Vec::new();
     let pieces = base
         .map(CStr::to_bytes)
@@ -59,18 +60,12 @@ fn join_path(base: Option<&CStr>, dir: &[u8], progname: &CStr) -> *mut c_char {
         .flat_map(|b| [b, SEP])
         .chain([dir, SEP, progname.to_bytes(), NUL]);
     for piece in pieces {
-        if buf.try_reserve(piece.len()).is_err() {
-            return ::core::ptr::null_mut();
-        }
+        buf.try_reserve(piece.len()).ok()?;
         buf.extend_from_slice(piece);
     }
-
-    // Hand the assembled bytes to the C caller in a `malloc`ed buffer it frees.
-    // `strdup` is exactly `malloc` + copy-through-NUL and returns NULL on OOM,
-    // as the C code did. Every piece but the trailing NUL comes from a C string
-    // or a sub-slice of one, so the first NUL is the terminator we appended.
-    // SAFETY: `buf` is a live, NUL-terminated byte buffer for the whole call.
-    unsafe { libc::strdup(buf.as_ptr().cast()) }
+    // Every piece but the trailing NUL comes from a C string or a sub-slice of
+    // one, so the only NUL is the terminator we appended and this never fails.
+    CString::from_vec_with_nul(buf).ok()
 }
 
 /// Split a `:`-separated search `path` into its directory elements, mapping
@@ -86,6 +81,54 @@ fn path_dir_elements(path: &[u8]) -> impl Iterator<Item = &[u8]> {
             elem
         }
     })
+}
+
+/// Safe core of [`find_in_given_path`].
+///
+/// Returns the pointer [`find_in_given_path`] hands back (a `malloc`ed
+/// pathname, `progname` itself, or NULL if that final copy ran out of memory),
+/// or `Err(errno)` when nothing executable is found.
+fn find_in_path(
+    progname: &CStr,
+    path: Option<&CStr>,
+    directory: Option<&CStr>,
+    optimize_for_exec: bool,
+) -> Result<*const c_char, i32> {
+    let name = progname.to_bytes();
+    // A name containing a slash is a path itself; it is never searched in PATH.
+    if name.contains(&b'/') {
+        if optimize_for_exec {
+            return Ok(progname.as_ptr());
+        }
+        let found = match directory {
+            // Relative name resolved against `directory`: "directory/progname".
+            Some(dir) if !name.starts_with(b"/") => {
+                malloc_copy(&join_path(None, dir.to_bytes(), progname).ok_or(libc::ENOMEM)?)
+            }
+            _ => malloc_copy(progname),
+        };
+        return Ok(found.cast_const());
+    }
+
+    let path = path.ok_or(libc::ENOENT)?;
+    // ENOENT unless we hit an existing-but-non-executable match (EACCES).
+    let mut failure_errno = libc::ENOENT;
+    for elem in path_dir_elements(path.to_bytes()) {
+        // `elem` is never empty (empty PATH entries map to "."), so a relative
+        // element is exactly one that does not start with '/'.
+        let base = directory.filter(|_| !elem.starts_with(b"/"));
+        // An allocation failure skips this element, as the C port did.
+        let Some(candidate) = join_path(base, elem, progname) else {
+            continue;
+        };
+        if is_executable_file(&candidate) {
+            return Ok(malloc_copy(&candidate).cast_const());
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES) {
+            failure_errno = libc::EACCES;
+        }
+    }
+    Err(failure_errno)
 }
 
 /// Locate `progname` using the directory list `path` (a `:`-separated string).
@@ -105,52 +148,16 @@ pub unsafe fn find_in_given_path(
     directory: *const c_char,
     optimize_for_exec: bool,
 ) -> *const c_char {
-    // A name containing a slash is a path itself; it is never searched in PATH.
-    if !libc::strchr(progname, b'/' as i32).is_null() {
-        if optimize_for_exec {
-            return progname;
-        }
-        if !directory.is_null() && *progname != b'/' as c_char {
-            // Relative name resolved against `directory`: "directory/progname".
-            return join_path(
-                None,
-                CStr::from_ptr(directory).to_bytes(),
-                CStr::from_ptr(progname),
-            ) as *const c_char;
-        }
-        return dup_cstr(progname) as *const c_char;
-    }
-
-    if path.is_null() {
-        *libc::__errno_location() = libc::ENOENT;
-        return ::core::ptr::null();
-    }
-
-    // ENOENT unless we hit an existing-but-non-executable match (EACCES).
-    let mut failure_errno = libc::ENOENT;
-    let path_bytes = ::core::ffi::CStr::from_ptr(path).to_bytes();
-    for elem in path_dir_elements(path_bytes) {
-        // `elem` is never empty (empty PATH entries map to "."), so it is a
-        // valid `dir` slice for join_path.
-        let base = if !directory.is_null() && elem[0] != b'/' {
-            Some(CStr::from_ptr(directory))
-        } else {
-            None
-        };
-        let candidate = join_path(base, elem, CStr::from_ptr(progname));
-        if !candidate.is_null() {
-            if is_executable_file(candidate) {
-                return candidate as *const c_char;
-            }
-            if *libc::__errno_location() == libc::EACCES {
-                failure_errno = libc::EACCES;
-            }
-            libc::free(candidate as *mut _);
-        }
-    }
-
-    *libc::__errno_location() = failure_errno;
-    ::core::ptr::null()
+    let found = find_in_path(
+        CStr::from_ptr(progname),
+        (!path.is_null()).then(|| CStr::from_ptr(path)),
+        (!directory.is_null()).then(|| CStr::from_ptr(directory)),
+        optimize_for_exec,
+    );
+    found.unwrap_or_else(|errno| {
+        crate::entry::set_errno(errno);
+        ::core::ptr::null()
+    })
 }
 
 #[cfg(test)]
@@ -198,30 +205,22 @@ mod join_path_unsafe_oracle {
 
     /// Drive both implementations and assert identical built paths.
     fn check(base: Option<&CStr>, dir: &[u8], progname: &CStr) {
-        let safe = join_path(base, dir, progname);
+        let safe = join_path(base, dir, progname).expect("allocation");
         // SAFETY: the oracle returns a `malloc`ed NUL-terminated buffer.
         let oracle_buf = unsafe {
             oracle(
                 base.map_or(::core::ptr::null(), CStr::as_ptr),
-                dir.as_ptr() as *const c_char,
+                dir.as_ptr().cast(),
                 dir.len(),
                 progname.as_ptr(),
             )
         };
-        assert!(!safe.is_null() && !oracle_buf.is_null());
-        // SAFETY: both are NUL-terminated; copy the bytes out before freeing.
-        let (s, o) = unsafe {
-            (
-                CStr::from_ptr(safe).to_bytes().to_vec(),
-                CStr::from_ptr(oracle_buf).to_bytes().to_vec(),
-            )
-        };
-        assert_eq!(s, o, "dir={dir:?}");
-        // SAFETY: both buffers came from `malloc`.
-        unsafe {
-            libc::free(safe.cast());
-            libc::free(oracle_buf.cast());
-        }
+        assert!(!oracle_buf.is_null());
+        // SAFETY: NUL-terminated; copy the bytes out before freeing.
+        let o = unsafe { CStr::from_ptr(oracle_buf).to_bytes().to_vec() };
+        assert_eq!(safe.to_bytes(), o.as_slice(), "dir={dir:?}");
+        // SAFETY: the buffer came from `malloc`.
+        unsafe { libc::free(oracle_buf.cast()) };
     }
 
     #[test]
@@ -233,6 +232,197 @@ mod join_path_unsafe_oracle {
         // With base: "base/dir/prog".
         check(Some(c"/work"), b"src", c"cc");
         check(Some(c"/a/b"), b"rel", c"prog");
+    }
+}
+
+#[cfg(test)]
+mod find_in_given_path_unsafe_oracle {
+    //! `find_in_given_path` now delegates to the safe `find_in_path` core over
+    //! `&CStr`s. This keeps the previous raw-pointer implementation (and the
+    //! helpers it used) verbatim as a differential oracle and asserts both
+    //! return the same pathname / identity pointer / NULL and the same `errno`
+    //! (AGENTS rule 3).
+    use super::{find_in_given_path, path_dir_elements};
+    use ::core::ffi::{CStr, c_char};
+    use std::ffi::CString;
+    use std::os::unix::fs::PermissionsExt;
+
+    unsafe fn is_executable_file(path: *const c_char) -> bool {
+        #[cfg(unix)]
+        let eaccess = libc::eaccess;
+        #[cfg(target_family = "wasm")]
+        let eaccess = crate::compat::eaccess;
+        if eaccess(path, libc::X_OK) != 0 {
+            return false;
+        }
+        crate::fs::metadata(crate::fs::path_from_c(path)).is_ok_and(|m| !m.is_dir())
+    }
+
+    unsafe fn dup_cstr(s: *const c_char) -> *mut c_char {
+        let len = libc::strlen(s);
+        let buf = libc::malloc(len + 1) as *mut c_char;
+        if !buf.is_null() {
+            libc::memcpy(buf as *mut _, s as *const _, len + 1);
+        }
+        buf
+    }
+
+    fn join_path(base: Option<&CStr>, dir: &[u8], progname: &CStr) -> *mut c_char {
+        const SEP: &[u8] = b"/";
+        const NUL: &[u8] = b"\0";
+        let mut buf: Vec<u8> = Vec::new();
+        let pieces = base
+            .map(CStr::to_bytes)
+            .into_iter()
+            .flat_map(|b| [b, SEP])
+            .chain([dir, SEP, progname.to_bytes(), NUL]);
+        for piece in pieces {
+            if buf.try_reserve(piece.len()).is_err() {
+                return ::core::ptr::null_mut();
+            }
+            buf.extend_from_slice(piece);
+        }
+        unsafe { libc::strdup(buf.as_ptr().cast()) }
+    }
+
+    /// Verbatim previous implementation of `find_in_given_path`.
+    unsafe fn oracle(
+        progname: *const c_char,
+        path: *const c_char,
+        directory: *const c_char,
+        optimize_for_exec: bool,
+    ) -> *const c_char {
+        if !libc::strchr(progname, b'/' as i32).is_null() {
+            if optimize_for_exec {
+                return progname;
+            }
+            if !directory.is_null() && *progname != b'/' as c_char {
+                return join_path(
+                    None,
+                    CStr::from_ptr(directory).to_bytes(),
+                    CStr::from_ptr(progname),
+                ) as *const c_char;
+            }
+            return dup_cstr(progname) as *const c_char;
+        }
+
+        if path.is_null() {
+            *libc::__errno_location() = libc::ENOENT;
+            return ::core::ptr::null();
+        }
+
+        let mut failure_errno = libc::ENOENT;
+        let path_bytes = ::core::ffi::CStr::from_ptr(path).to_bytes();
+        for elem in path_dir_elements(path_bytes) {
+            let base = if !directory.is_null() && elem[0] != b'/' {
+                Some(CStr::from_ptr(directory))
+            } else {
+                None
+            };
+            let candidate = join_path(base, elem, CStr::from_ptr(progname));
+            if !candidate.is_null() {
+                if is_executable_file(candidate) {
+                    return candidate as *const c_char;
+                }
+                if *libc::__errno_location() == libc::EACCES {
+                    failure_errno = libc::EACCES;
+                }
+                libc::free(candidate as *mut _);
+            }
+        }
+
+        *libc::__errno_location() = failure_errno;
+        ::core::ptr::null()
+    }
+
+    /// What one call produced: the returned pathname (or whether it was the
+    /// `progname` pointer itself), plus `errno` when NULL came back.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Identity,
+        Found(Vec<u8>),
+        Missing(i32),
+    }
+
+    fn observe(
+        f: unsafe fn(*const c_char, *const c_char, *const c_char, bool) -> *const c_char,
+        progname: &CStr,
+        path: Option<&CStr>,
+        directory: Option<&CStr>,
+        optimize_for_exec: bool,
+    ) -> Outcome {
+        crate::entry::set_errno(0);
+        // SAFETY: every pointer is NULL or a live NUL-terminated C string.
+        let r = unsafe {
+            f(
+                progname.as_ptr(),
+                path.map_or(::core::ptr::null(), CStr::as_ptr),
+                directory.map_or(::core::ptr::null(), CStr::as_ptr),
+                optimize_for_exec,
+            )
+        };
+        if r.is_null() {
+            return Outcome::Missing(std::io::Error::last_os_error().raw_os_error().unwrap());
+        }
+        if r == progname.as_ptr() {
+            return Outcome::Identity;
+        }
+        // SAFETY: a non-identity, non-NULL result is a `malloc`ed C string.
+        let bytes = unsafe { CStr::from_ptr(r) }.to_bytes().to_vec();
+        // SAFETY: the caller owns the `malloc`ed result.
+        unsafe { libc::free(r.cast_mut().cast()) };
+        Outcome::Found(bytes)
+    }
+
+    #[test]
+    fn differential() {
+        let root = std::env::temp_dir().join(format!("findprog-oracle-{}", std::process::id()));
+        let bin = root.join("bin");
+        let noexec = root.join("noexec");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&noexec).unwrap();
+        std::fs::create_dir_all(bin.join("subdir")).unwrap();
+        let tool = bin.join("tool");
+        std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plain = noexec.join("tool");
+        std::fs::write(&plain, b"data").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let c = |s: &str| CString::new(s).unwrap();
+        let root_c = c(root.to_str().unwrap());
+        let bin_c = c(bin.to_str().unwrap());
+        let noexec_c = c(noexec.to_str().unwrap());
+        let both = c(&format!("{}:{}", noexec.display(), bin.display()));
+        let rel = c("noexec:bin");
+        let missing = c("/nonexistent-findprog-dir:");
+        let abs_tool = c(tool.to_str().unwrap());
+
+        let progs = [c("tool"), c("subdir"), c("nope"), c("bin/tool"), abs_tool];
+        let paths = [
+            None,
+            Some(&*bin_c),
+            Some(&*noexec_c),
+            Some(&*both),
+            Some(&*rel),
+            Some(&*missing),
+        ];
+        let dirs = [None, Some(&*root_c)];
+        for prog in &progs {
+            for path in paths {
+                for dir in dirs {
+                    for opt in [false, true] {
+                        let safe = observe(find_in_given_path, prog, path, dir, opt);
+                        let old = observe(oracle, prog, path, dir, opt);
+                        assert_eq!(
+                            safe, old,
+                            "prog={prog:?} path={path:?} dir={dir:?} opt={opt}"
+                        );
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 

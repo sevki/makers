@@ -432,15 +432,20 @@ fn strncmp_eq(a: &[u8], b: &[u8], n: usize) -> bool {
     }
     true
 }
+/// [`ar_scan`] callback: the header offset of the member matching `name`, or
+/// `0` to keep scanning.
+///
+/// # Safety
+///
+/// `name` must point to a NUL-terminated C string that stays valid for the
+/// call. The raw-pointer signature is dictated by [`ar_member_func_t`].
 unsafe fn ar_member_pos(member: &ArMember<'_>, name: *const ::core::ffi::c_void) -> intmax_t {
-    if !ar_name_equal(
-        ::core::ffi::CStr::from_ptr(name as *const ::core::ffi::c_char),
-        member.name,
-        member.truncated,
-    ) {
-        return 0 as intmax_t;
+    let name = ::core::ffi::CStr::from_ptr(name.cast());
+    if ar_name_equal(name, member.name, member.truncated) {
+        intmax_t::from(member.hdrpos)
+    } else {
+        0
     }
-    member.hdrpos as intmax_t
 }
 /// # Safety
 ///
@@ -633,6 +638,39 @@ mod ar_member_pos_tests {
         assert_eq!(pos(&m, c"abcdefghijklmno1"), 68);
         let m = member(c"abcdefghijklmno2", false);
         assert_eq!(pos(&m, c"abcdefghijklmno1"), 0);
+    }
+
+    /// Verbatim pre-cleanup implementation, kept as a differential oracle.
+    unsafe fn ar_member_pos_unsafe_oracle(
+        member: &ArMember<'_>,
+        name: *const ::core::ffi::c_void,
+    ) -> super::intmax_t {
+        if !super::ar_name_equal(
+            ::core::ffi::CStr::from_ptr(name as *const ::core::ffi::c_char),
+            member.name,
+            member.truncated,
+        ) {
+            return 0 as super::intmax_t;
+        }
+        member.hdrpos as super::intmax_t
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let cases: [(&::core::ffi::CStr, bool, &::core::ffi::CStr); 6] = [
+            (c"foo.o", false, c"foo.o"),
+            (c"foo.o", false, c"dir/foo.o"),
+            (c"bar.o", false, c"foo.o"),
+            (c"abcdefghijklmno2", true, c"abcdefghijklmno1"),
+            (c"abcdefghijklmno2", false, c"abcdefghijklmno1"),
+            (c"", false, c""),
+        ];
+        for (mem, truncated, wanted) in cases {
+            let m = member(mem, truncated);
+            // SAFETY: `wanted` is a valid NUL-terminated C string for the call.
+            let old = unsafe { ar_member_pos_unsafe_oracle(&m, wanted.as_ptr().cast()) };
+            assert_eq!(pos(&m, wanted), old, "mem={mem:?} wanted={wanted:?}");
+        }
     }
 }
 
