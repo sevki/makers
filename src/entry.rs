@@ -1836,7 +1836,7 @@ pub unsafe fn decode_output_sync_flags(
     }
     if let Some(mtx) = options.sync_mutex.borrow().as_ref() {
         let c = ::std::ffi::CString::new(mtx.as_bytes()).unwrap_or_default();
-        osync_parse_mutex(ctx, c.as_ptr())?;
+        osync_parse_mutex(ctx, &c)?;
     }
     Ok(())
 }
@@ -2951,7 +2951,7 @@ pub unsafe fn main_0(
         } else {
             let mtx = options.sync_mutex.borrow().clone().unwrap();
             let mtx_c = ::std::ffi::CString::new(mtx.as_bytes()).unwrap_or_default();
-            if osync_parse_mutex(&ctx, mtx_c.as_ptr())? == 0 {
+            if !osync_parse_mutex(&ctx, &mtx_c)? {
                 osync_clear();
                 *options.sync_mutex.borrow_mut() = None;
             }
