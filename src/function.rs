@@ -412,7 +412,7 @@ pub(crate) fn patsubst_bytes(
 /// Locate the first unquoted `%` in an argument and drop the backslashes that
 /// quoted it, as `find_percent` does in place: the unquoted bytes and the `%`
 /// offset within them. Borrows `s` unchanged unless it held an escaped `%`.
-fn unquote_percent(s: &[u8]) -> (::std::borrow::Cow<'_, [u8]>, Option<usize>) {
+pub(crate) fn unquote_percent(s: &[u8]) -> (::std::borrow::Cow<'_, [u8]>, Option<usize>) {
     use crate::parser::{FindPercentCached, find_percent_cached};
     match find_percent_cached(s) {
         FindPercentCached::AsIs(idx) => (::std::borrow::Cow::Borrowed(s), idx),
