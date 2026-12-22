@@ -1777,23 +1777,15 @@ unsafe fn write_make_version(ctx: &crate::execctx::ExecContext, buf: *mut ::core
 unsafe fn seed_shell_and_makefiles(
     ctx: &crate::execctx::ExecContext,
 ) -> Result<(), crate::build_result::BuildError> {
-    let v = define_named(ctx, b"SHELL\0", default_shell, o_default, 0)?;
-    if *(*v).value as i32 == 0
-        || (*v).origin() as i32 == o_env as i32
-        || (*v).origin() as i32 == o_env_override as i32
-    {
-        free((*v).value as *mut ::core::ffi::c_void);
-        (*v).set_origin(o_file as variable_origin);
-        (*v).value = xstrdup(default_shell);
+    // `define_named` hands back the live, non-null entry in the global set.
+    let shell = &mut *define_named(ctx, b"SHELL\0", default_shell, o_default, 0)?;
+    if *shell.value == 0 || matches!(shell.origin(), o_env | o_env_override) {
+        free(shell.value.cast());
+        shell.set_origin(o_file);
+        shell.value = xstrdup(default_shell);
     }
-    let v = define_named(
-        ctx,
-        b"MAKEFILES\0",
-        b"\0" as *const u8 as *const ::core::ffi::c_char,
-        o_default,
-        0,
-    )?;
-    (*v).set_export(v_ifset as variable_export);
+    let makefiles = &mut *define_named(ctx, b"MAKEFILES\0", c"".as_ptr(), o_default, 0)?;
+    makefiles.set_export(v_ifset);
     Ok(())
 }
 /// NUL-terminated so they can be handed straight to the variable layer.
@@ -4983,5 +4975,115 @@ mod merge_variable_sets_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod seed_shell_and_makefiles_tests {
+    use super::{
+        default_shell, define_named, free, lookup_variable, o_default, o_env, o_env_override,
+        o_file, seed_shell_and_makefiles, v_ifset, variable_export, variable_origin, xstrdup,
+    };
+    use crate::execctx::ExecContext;
+    use std::ffi::CStr;
+
+    /// The c2rust shape of [`seed_shell_and_makefiles`], preserved verbatim as
+    /// the differential oracle for the reference-based rewrite.
+    ///
+    /// # Safety
+    /// As the original: `ctx` must have its global variable set initialized.
+    unsafe fn seed_shell_and_makefiles_unsafe_oracle(
+        ctx: &ExecContext,
+    ) -> Result<(), crate::build_result::BuildError> {
+        let v = define_named(ctx, b"SHELL\0", default_shell, o_default, 0)?;
+        if *(*v).value as i32 == 0
+            || (*v).origin() as i32 == o_env as i32
+            || (*v).origin() as i32 == o_env_override as i32
+        {
+            free((*v).value as *mut ::core::ffi::c_void);
+            (*v).set_origin(o_file as variable_origin);
+            (*v).value = xstrdup(default_shell);
+        }
+        let v = define_named(
+            ctx,
+            b"MAKEFILES\0",
+            b"\0" as *const u8 as *const ::core::ffi::c_char,
+            o_default,
+            0,
+        )?;
+        (*v).set_export(v_ifset as variable_export);
+        Ok(())
+    }
+
+    /// `(value, origin, export)` of a variable after seeding.
+    type Seen = (Vec<u8>, variable_origin, variable_export);
+
+    fn seen(ctx: &ExecContext, name: &CStr) -> Seen {
+        // SAFETY: `name` is NUL-terminated and the context's global set is
+        // initialized; the returned entry is live for the context's lifetime.
+        unsafe {
+            let v = &*lookup_variable(ctx, name.as_ptr(), name.count_bytes()).expect("lookup");
+            (
+                CStr::from_ptr(v.value).to_bytes().to_vec(),
+                v.origin(),
+                v.export(),
+            )
+        }
+    }
+
+    /// Run `seed` on a fresh context whose `SHELL` was optionally pre-set to
+    /// `preset` at `origin`, and report what `SHELL` and `MAKEFILES` became.
+    fn run(
+        preset: Option<(&CStr, variable_origin)>,
+        seed: unsafe fn(&ExecContext) -> Result<(), crate::build_result::BuildError>,
+    ) -> (Seen, Seen) {
+        crate::entry::initialize_stopchar_map();
+        let ctx = ExecContext::default();
+        // SAFETY: the standard prelude — initialize the function table and the
+        // global variable set before defining anything through make's own
+        // entry point.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            super::init_hash_global_variable_set(&ctx);
+            if let Some((value, origin)) = preset {
+                define_named(&ctx, b"SHELL\0", value.as_ptr(), origin, 0).expect("preset SHELL");
+            }
+            seed(&ctx).expect("seed");
+        }
+        (seen(&ctx, c"SHELL"), seen(&ctx, c"MAKEFILES"))
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let cases: [Option<(&CStr, variable_origin)>; 6] = [
+            None,
+            Some((c"", o_file)),
+            Some((c"/bin/zsh", o_env)),
+            Some((c"/bin/zsh", o_env_override)),
+            Some((c"/bin/zsh", o_file)),
+            Some((c"", o_env)),
+        ];
+        for preset in cases {
+            let new = run(preset, seed_shell_and_makefiles);
+            let old = run(preset, seed_shell_and_makefiles_unsafe_oracle);
+            assert_eq!(new, old, "preset {preset:?}");
+        }
+    }
+
+    #[test]
+    fn environment_shell_is_replaced_by_default() {
+        let ((shell, origin, _), (makefiles, _, export)) =
+            run(Some((c"/bin/zsh", o_env)), seed_shell_and_makefiles);
+        assert_eq!(shell, b"/bin/sh");
+        assert_eq!(origin, o_file);
+        assert!(makefiles.is_empty());
+        assert_eq!(export, v_ifset);
+    }
+
+    #[test]
+    fn makefile_shell_is_kept() {
+        let ((shell, origin, _), _) = run(Some((c"/bin/zsh", o_file)), seed_shell_and_makefiles);
+        assert_eq!(shell, b"/bin/zsh");
+        assert_eq!(origin, o_file);
     }
 }
