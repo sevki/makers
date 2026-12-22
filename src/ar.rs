@@ -123,16 +123,30 @@ pub fn ar_name_err(
     }
 }
 
+/// [`ar_scan`] callback for [`ar_member_date`]: the date of the member whose
+/// name matches `name`, or `0` to keep scanning.
+///
+/// # Safety
+///
+/// `name` must point at a NUL-terminated member name that outlives the call.
+/// The raw-pointer signature is dictated by [`ar_member_func_t`].
 unsafe fn ar_member_date_1(member: &ArMember<'_>, name: *const ::core::ffi::c_void) -> intmax_t {
-    if ar_name_equal(
-        ::core::ffi::CStr::from_ptr(name as *const ::core::ffi::c_char),
-        member.name,
-        member.truncated,
-    ) {
+    let name = ::core::ffi::CStr::from_ptr(name.cast());
+    if ar_name_equal(name, member.name, member.truncated) {
         member.date
     } else {
-        0 as intmax_t
+        0
     }
+}
+
+/// Map an [`ar_scan`] result onto a member date: only a positive value that
+/// fits in `time_t` is a real date; anything else (no such archive or member,
+/// an I/O error, an out-of-range date) is the `-1` "no date" sentinel.
+fn member_date_from_scan(val: intmax_t) -> time_t {
+    time_t::try_from(val)
+        .ok()
+        .filter(|&date| date > 0)
+        .unwrap_or(-1)
 }
 /// Owns a parsed `archive(member)` name split into two NUL-terminated C
 /// strings inside a single buffer.
@@ -207,10 +221,17 @@ impl ParsedArName {
     }
 }
 
+/// The modification date recorded for the archive member named by `name`, an
+/// `archive(member)` reference (as accepted by [`ar_name_err`]), or `-1` when
+/// the archive or member does not exist or has no usable date.
+///
+/// The archive itself is entered into the file store (when it exists) and its
+/// own mtime resolved first, as make does; an `Err` only carries a fatal
+/// condition raised while doing so.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers; all pointer arguments must be
-/// valid (NUL-terminated where strings are expected) for the call.
+/// `name` must point at a valid NUL-terminated string.
 pub unsafe fn ar_member_date(
     ctx: &crate::execctx::ExecContext,
     name: *const ::core::ffi::c_char,
@@ -218,41 +239,23 @@ pub unsafe fn ar_member_date(
     // `name` is `archive(member)`; own the split buffer here so it drops on
     // return (replacing the old `ar_parse_name` xstrdup + `free`).
     let parsed = ParsedArName::parse(::core::ffi::CStr::from_ptr(name));
-    let arname = parsed.arname();
-    let memname = parsed.memname();
-    let val: intmax_t;
-    let arname_bytes = ::core::ffi::CStr::from_ptr(arname).to_bytes();
-    let mut arfile = lookup_file(ctx, arname_bytes);
-    if arfile.is_none() && file_exists_p(ctx, arname)? != 0 {
-        arfile = Some(enter_file(ctx, arname_bytes));
-    }
+    let arname = parsed.archive();
+    let arname_bytes = arname.to_bytes();
+    let arfile = match lookup_file(ctx, arname_bytes) {
+        Some(fid) => Some(fid),
+        None if file_exists_p(ctx, arname.as_ptr())? != 0 => Some(enter_file(ctx, arname_bytes)),
+        None => None,
+    };
     if let Some(fid) = arfile {
         f_mtime(ctx, fid, false)?;
     }
-    val = ar_scan(
+    let val = ar_scan(
         ctx,
-        arname,
+        arname.as_ptr(),
         Some(ar_member_date_1),
-        memname as *const ::core::ffi::c_void,
+        parsed.member().as_ptr().cast(),
     );
-    if (0 as intmax_t) < val
-        && val
-            <= (if (0_i32 as time_t) < -1_i32 as time_t {
-                -1_i32 as time_t
-            } else {
-                (((1_i32 as time_t)
-                    << (::core::mem::size_of::<time_t>() as usize)
-                        .wrapping_mul(CHAR_BIT as usize)
-                        .wrapping_sub(2_usize))
-                    - 1 as time_t)
-                    * 2 as time_t
-                    + 1 as time_t
-            }) as intmax_t
-    {
-        Ok(val as time_t)
-    } else {
-        Ok(-1_i32 as time_t)
-    }
+    Ok(member_date_from_scan(val))
 }
 /// Update the date of the archive member named by `name`, an
 /// `archive(member)` reference (as accepted by [`ar_name_err`]).
@@ -878,6 +881,75 @@ mod ar_date_touch_rejection_tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         assert!(touched, "an existing member is touched");
         assert_ne!(&date[..], format!("{:<12}", 0).as_bytes(), "date rewritten");
+    }
+
+    /// A present member reports its header date once it is nonzero; a member
+    /// missing from the same archive has none.
+    #[test]
+    fn present_member_has_a_date_missing_member_has_none() {
+        let ctx = fresh_ctx();
+        let path = one_member_archive("date");
+        let present = CString::new(format!("{}(a.o)", path.display())).unwrap();
+        let missing = CString::new(format!("{}(b.o)", path.display())).unwrap();
+        // SAFETY: NUL-terminated `archive(member)` names; fresh context.
+        let zero = unsafe { ar_member_date(&ctx, present.as_ptr()) }.unwrap();
+        // SAFETY: `ar_touch` has no caller obligations; fresh context.
+        let touched = unsafe { ar_touch(&ctx, &present) }.unwrap();
+        // SAFETY: as above.
+        let date = unsafe { ar_member_date(&ctx, present.as_ptr()) }.unwrap();
+        // SAFETY: as above.
+        let absent = unsafe { ar_member_date(&ctx, missing.as_ptr()) }.unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(zero, -1, "a zero header date is no date");
+        assert!(touched);
+        assert!(date > 0, "a touched member has a real date, got {date}");
+        assert_eq!(absent, -1, "an absent member has no date");
+    }
+
+    /// The original c2rust range check on `ar_scan`'s result, kept verbatim
+    /// as an oracle for [`super::member_date_from_scan`].
+    fn member_date_from_scan_unsafe_oracle(val: super::intmax_t) -> super::time_t {
+        use super::{CHAR_BIT, intmax_t, time_t};
+        if (0 as intmax_t) < val
+            && val
+                <= (if (0_i32 as time_t) < -1_i32 as time_t {
+                    -1_i32 as time_t
+                } else {
+                    (((1_i32 as time_t)
+                        << (::core::mem::size_of::<time_t>() as usize)
+                            .wrapping_mul(CHAR_BIT as usize)
+                            .wrapping_sub(2_usize))
+                        - 1 as time_t)
+                        * 2 as time_t
+                        + 1 as time_t
+                }) as intmax_t
+        {
+            val as time_t
+        } else {
+            -1_i32 as time_t
+        }
+    }
+
+    #[test]
+    fn member_date_from_scan_matches_oracle() {
+        for val in [
+            super::intmax_t::MIN,
+            -2,
+            -1,
+            0,
+            1,
+            1_700_000_000,
+            i64::from(i32::MAX),
+            i64::from(i32::MAX) + 1,
+            super::intmax_t::MAX - 1,
+            super::intmax_t::MAX,
+        ] {
+            assert_eq!(
+                super::member_date_from_scan(val),
+                member_date_from_scan_unsafe_oracle(val),
+                "scan result {val}"
+            );
+        }
     }
 
     /// A member missing from a valid archive is reported, not touched.
