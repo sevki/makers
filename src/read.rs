@@ -807,32 +807,35 @@ fn vpath_pattern_token(token: &[u8]) -> Vec<u8> {
 /// name in `list`, defining any name that does not exist yet so the flag has
 /// somewhere to live.
 ///
+///
+/// Names are the maximal runs of bytes outside make's `MAP_SPACE` class, the
+/// same tokens `find_next_token` yields.
+///
 /// # Safety
 ///
-/// `list` must be a NUL-terminated buffer that stays live for the call, and
-/// `fstart` must point to the location definitions made here should record.
+/// `fstart` must be null or point to the location definitions made here
+/// should record, and the global variable set in `ctx` must be initialized.
 unsafe fn mark_exported_names(
     ctx: &crate::execctx::ExecContext,
-    list: *const ::core::ffi::c_char,
-    exporting: i32,
+    list: &CStr,
+    exporting: bool,
     fstart: *const Floc,
 ) -> Result<(), crate::build_result::BuildError> {
-    let mut cp: *const ::core::ffi::c_char = list;
-    let mut l: size_t = 0;
-    let mut p = find_next_token(&raw mut cp, &raw mut l);
-    let flag = (if exporting != 0 {
-        v_export as i32
-    } else {
-        v_noexport as i32
-    }) as variable_export;
-    while !p.is_null() {
-        let mut v: *mut variable = lookup_variable(ctx, p, l)?;
+    let is_space = |b: &u8| {
+        i32::from(crate::entry::stopchar_map()[usize::from(*b)])
+            & (crate::entry::MAP_BLANK | crate::entry::MAP_NEWLINE)
+            != 0
+    };
+    let flag = if exporting { v_export } else { v_noexport };
+    for name in list.to_bytes().split(is_space).filter(|w| !w.is_empty()) {
+        let name_ptr = name.as_ptr().cast::<::core::ffi::c_char>();
+        let mut v: *mut variable = lookup_variable(ctx, name_ptr, name.len())?;
         if v.is_null() {
             v = define_variable_in_set(
                 ctx,
-                p,
-                l,
-                b"\0" as *const u8 as *const ::core::ffi::c_char,
+                name_ptr,
+                name.len(),
+                c"".as_ptr(),
                 o_file,
                 0,
                 ::core::ptr::null_mut::<variable_set>(),
@@ -840,7 +843,6 @@ unsafe fn mark_exported_names(
             )?;
         }
         v.as_mut().expect("export: null variable").set_export(flag);
-        p = find_next_token(&raw mut cp, &raw mut l);
     }
     Ok(())
 }
@@ -1172,7 +1174,12 @@ pub unsafe fn eval(
                                 p2,
                                 ::core::ptr::null_mut::<File>(),
                             )?;
-                            let marked = mark_exported_names(ctx, ap, exporting, fstart);
+                            let marked = mark_exported_names(
+                                ctx,
+                                CStr::from_ptr(ap),
+                                exporting != 0,
+                                fstart,
+                            );
                             // The expansion buffer is released before the
                             // rejection escapes, so a bad reference inside the
                             // name list does not leak it (#561).
@@ -4204,6 +4211,131 @@ mod get_next_mword_unsafe_oracle {
                 "case {case:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod mark_exported_names_tests {
+    use {
+        super::*,
+        crate::{expand::VARIABLE_BUFFER_TEST_LOCK, misc::find_next_token},
+        std::ffi::CString,
+    };
+
+    /// Original c2rust implementation, preserved verbatim as a differential
+    /// oracle for the slice-tokenizing [`mark_exported_names`].
+    unsafe fn mark_exported_names_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        list: *const ::core::ffi::c_char,
+        exporting: i32,
+        fstart: *const Floc,
+    ) -> Result<(), crate::build_result::BuildError> {
+        let mut cp: *const ::core::ffi::c_char = list;
+        let mut l: size_t = 0;
+        let mut p = find_next_token(&raw mut cp, &raw mut l);
+        let flag = (if exporting != 0 {
+            v_export as i32
+        } else {
+            v_noexport as i32
+        }) as variable_export;
+        while !p.is_null() {
+            let mut v: *mut variable = lookup_variable(ctx, p, l)?;
+            if v.is_null() {
+                v = define_variable_in_set(
+                    ctx,
+                    p,
+                    l,
+                    b"\0" as *const u8 as *const ::core::ffi::c_char,
+                    o_file,
+                    0,
+                    ::core::ptr::null_mut::<variable_set>(),
+                    fstart,
+                )?;
+            }
+            v.as_mut().expect("export: null variable").set_export(flag);
+            p = find_next_token(&raw mut cp, &raw mut l);
+        }
+        Ok(())
+    }
+
+    fn fresh_ctx() -> crate::execctx::ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// Run a sequence of `(list, exporting)` steps in a fresh context, then
+    /// report `(name, export flag)` for every name in `probe`.
+    fn run(steps: &[(&str, bool)], probe: &[&str], safe: bool) -> Vec<(String, Option<u32>)> {
+        let ctx = fresh_ctx();
+        for &(list, exporting) in steps {
+            let c = CString::new(list).unwrap();
+            // SAFETY: `c` is a live NUL-terminated buffer; the context's global
+            // set is initialized; a null `fstart` is accepted by definitions.
+            let res = unsafe {
+                if safe {
+                    mark_exported_names(&ctx, &c, exporting, ::core::ptr::null())
+                } else {
+                    mark_exported_names_unsafe_oracle(
+                        &ctx,
+                        c.as_ptr(),
+                        i32::from(exporting),
+                        ::core::ptr::null(),
+                    )
+                }
+            };
+            res.expect("plain names are accepted");
+        }
+        probe
+            .iter()
+            .map(|&name| {
+                // SAFETY: `name` points to `name.len()` live bytes.
+                let v = unsafe { lookup_variable(&ctx, name.as_ptr().cast(), name.len()) }
+                    .expect("plain name");
+                // SAFETY: a non-null result is a live variable in `ctx`.
+                let flag = unsafe { v.as_ref() }.map(variable::export);
+                (name.to_owned(), flag)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let probe = ["A", "B", "C", "D", "E", "F", "x\u{a0}y"];
+        let cases: &[&[(&str, bool)]] = &[
+            &[("", true)],
+            &[("   \t ", false)],
+            &[("A", true)],
+            &[("A B\tC", true)],
+            &[("  A \n B\r\x0b\x0cC  ", false)],
+            &[("A B C", true), ("B", false)],
+            &[("D E", false), ("E F", true)],
+            &[("x\u{a0}y A", true)],
+        ];
+        for &steps in cases {
+            assert_eq!(
+                run(steps, &probe, true),
+                run(steps, &probe, false),
+                "{steps:?}"
+            );
+        }
+        assert_eq!(
+            run(&[("A B", true), ("B", false)], &["A", "B", "C"], true),
+            vec![
+                ("A".to_owned(), Some(v_export)),
+                ("B".to_owned(), Some(v_noexport)),
+                ("C".to_owned(), None),
+            ]
+        );
     }
 }
 
