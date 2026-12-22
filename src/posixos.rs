@@ -15,8 +15,8 @@ use std::sync::atomic::Ordering;
 
 use libc::{
     __errno_location, EAGAIN, EBADF, EINTR, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, FD_SET,
-    FD_ZERO, O_APPEND, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, SEEK_SET, close, fcntl, free,
-    open, perror, read, sigset_t, sprintf, sscanf, strcmp, strerror, strncmp, timespec, write,
+    O_APPEND, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, SEEK_SET, close, fcntl, free, open,
+    perror, read, sigset_t, sprintf, sscanf, strcmp, strerror, strncmp, timespec, write,
 };
 // `flock`/`mkfifo`/`pipe`/`pselect`/`sigemptyset` and the `F_SETLKW`/
 // `F_UNLCK`/`F_WRLCK`/`O_TMPFILE` constants are part of the jobserver/
@@ -653,42 +653,47 @@ pub unsafe fn jobserver_pre_acquire(
     Ok(())
 }
 
-/// Wait (with pselect) for a token; with `timeout` nonzero give up after a
-/// second. Returns `Ok(1)` if a token was read, `Ok(0)` on timeout/
-/// interrupt, or `Err(BuildError::Failure)` on a fatal jobserver failure —
-/// same non-diverging rule as [`jobserver_pre_acquire`] (#432 Phase B, #540).
+/// The calling thread's current `errno`, read through std rather than a raw
+/// `__errno_location()` dereference.
+fn last_errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Wait (with pselect) for a token; with `timeout` set, give up after a
+/// second. Returns `Ok(true)` if a token was read, `Ok(false)` on timeout/
+/// interrupt/EOF, or `Err(BuildError::Failure)` on a fatal jobserver
+/// failure — same non-diverging rule as [`jobserver_pre_acquire`] (#432
+/// Phase B, #540).
 ///
 /// # Safety
 /// The jobserver must be set up; must run single-threaded.
 pub unsafe fn jobserver_acquire(
     ctx: &crate::execctx::ExecContext,
-    timeout: i32,
-) -> Result<c_uint, crate::build_result::BuildError> {
-    let mut spec = timespec {
-        tv_sec: 0,
+    timeout: bool,
+) -> Result<bool, crate::build_result::BuildError> {
+    // Alarms don't interrupt pselect, so use its own timeout instead.
+    let one_second = timespec {
+        tv_sec: 1,
         tv_nsec: 0,
     };
-    let mut specp: *mut timespec = null_mut();
+    let specp: *const timespec = if timeout {
+        ::core::ptr::from_ref(&one_second)
+    } else {
+        null()
+    };
     let mut empty: sigset_t = ::core::mem::zeroed();
     sigemptyset(&mut empty);
 
-    if timeout != 0 {
-        // Alarms don't interrupt pselect, so use its own timeout instead.
-        spec.tv_sec = 1;
-        spec.tv_nsec = 0;
-        specp = &mut spec;
-    }
-
     let rfd = ctx.job_fds.0.get()[0];
     loop {
+        // An all-zero `fd_set` is already the empty set (`FD_ZERO`).
         let mut readfds: libc::fd_set = ::core::mem::zeroed();
-        FD_ZERO(&mut readfds);
         FD_SET(rfd, &mut readfds);
 
-        let mut r = pselect(rfd + 1, &mut readfds, null_mut(), null_mut(), specp, &empty);
+        let r = pselect(rfd + 1, &mut readfds, null_mut(), null_mut(), specp, &empty);
         if r < 0 {
-            match *__errno_location() {
-                EINTR => return Ok(0),
+            match last_errno() {
+                EINTR => return Ok(false),
                 EBADF => {
                     // The read side was closed by jobserver_signal().
                     return Err(fatal_err(
@@ -703,25 +708,25 @@ pub unsafe fn jobserver_acquire(
             }
         }
         if r == 0 {
-            return Ok(0);
+            return Ok(false);
         }
 
-        let mut intake: c_char = 0;
-        loop {
-            r = read(rfd, &mut intake as *mut c_char as *mut c_void, 1) as i32;
-            if !(r == -1 && *__errno_location() == EINTR) {
-                break;
+        let mut intake = [0u8; 1];
+        let n = loop {
+            let n = read(rfd, intake.as_mut_ptr().cast(), intake.len());
+            if n != -1 || last_errno() != EINTR {
+                break n;
             }
-        }
-        if r < 0 {
+        };
+        if n < 0 {
             // The token was taken by another instance between the pselect
             // and the read; wait again.
-            if *__errno_location() == EAGAIN {
+            if last_errno() == EAGAIN {
                 continue;
             }
             return Err(pfatal_with_name_err(ctx, c"read jobs pipe".as_ptr()));
         }
-        return Ok((r > 0) as c_uint);
+        return Ok(n > 0);
     }
 }
 
@@ -1330,7 +1335,7 @@ mod tests {
         fds[0] = high;
         ctx.job_fds.0.set(fds);
 
-        let result = unsafe { jobserver_acquire(&ctx, 0) };
+        let result = unsafe { jobserver_acquire(&ctx, false) };
 
         assert_eq!(result, Err(crate::build_result::BuildError::Failure));
 
@@ -1357,8 +1362,8 @@ mod tests {
         );
 
         assert_eq!(
-            unsafe { jobserver_acquire(&ctx, 0) },
-            Ok(1),
+            unsafe { jobserver_acquire(&ctx, false) },
+            Ok(true),
             "token was read"
         );
 
@@ -1381,8 +1386,8 @@ mod tests {
         unsafe { close(fds[1]) };
 
         assert_eq!(
-            unsafe { jobserver_acquire(&ctx, 0) },
-            Ok(0),
+            unsafe { jobserver_acquire(&ctx, false) },
+            Ok(false),
             "EOF is not a token"
         );
 
@@ -1408,14 +1413,139 @@ mod tests {
         );
 
         assert_eq!(
-            unsafe { jobserver_acquire(&ctx, 1) },
-            Ok(1),
+            unsafe { jobserver_acquire(&ctx, true) },
+            Ok(true),
             "token was read under the armed timeout"
         );
 
         unsafe {
             close(fds[0]);
             close(fds[1]);
+        }
+    }
+
+    /// The c2rust-shaped `jobserver_acquire`, preserved verbatim as a
+    /// differential oracle for the cleaned-up version.
+    unsafe fn jobserver_acquire_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        timeout: i32,
+    ) -> Result<c_uint, crate::build_result::BuildError> {
+        let mut spec = timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut specp: *mut timespec = null_mut();
+        let mut empty: sigset_t = ::core::mem::zeroed();
+        sigemptyset(&mut empty);
+
+        if timeout != 0 {
+            spec.tv_sec = 1;
+            spec.tv_nsec = 0;
+            specp = &mut spec;
+        }
+
+        let rfd = ctx.job_fds.0.get()[0];
+        loop {
+            let mut readfds: libc::fd_set = ::core::mem::zeroed();
+            libc::FD_ZERO(&mut readfds);
+            FD_SET(rfd, &mut readfds);
+
+            let mut r = pselect(rfd + 1, &mut readfds, null_mut(), null_mut(), specp, &empty);
+            if r < 0 {
+                match *__errno_location() {
+                    EINTR => return Ok(0),
+                    EBADF => {
+                        return Err(fatal_err(
+                            ctx,
+                            null::<Floc>(),
+                            0,
+                            c"job server shut down".as_ptr(),
+                            &[],
+                        ));
+                    }
+                    _ => return Err(pfatal_with_name_err(ctx, c"pselect jobs pipe".as_ptr())),
+                }
+            }
+            if r == 0 {
+                return Ok(0);
+            }
+
+            let mut intake: c_char = 0;
+            loop {
+                r = read(rfd, &mut intake as *mut c_char as *mut c_void, 1) as i32;
+                if !(r == -1 && *__errno_location() == EINTR) {
+                    break;
+                }
+            }
+            if r < 0 {
+                if *__errno_location() == EAGAIN {
+                    continue;
+                }
+                return Err(pfatal_with_name_err(ctx, c"read jobs pipe".as_ptr()));
+            }
+            return Ok((r > 0) as c_uint);
+        }
+    }
+
+    /// Drive the same pipe states (token pending, EOF, closed read fd,
+    /// empty pipe with the 1s timeout) through both the cleaned-up
+    /// `jobserver_acquire` and the preserved oracle; the results must agree.
+    #[test]
+    fn jobserver_acquire_matches_unsafe_oracle() {
+        // (bytes to seed, close write end, close read end, timeout)
+        let cases: [(usize, bool, bool, bool); 6] = [
+            (1, false, false, false),
+            (2, false, false, true),
+            (0, true, false, false),
+            (1, true, false, true),
+            (0, false, true, false),
+            (0, false, false, true),
+        ];
+        for (seed, close_w, close_r, timeout) in cases {
+            let run = |oracle: bool| {
+                let ctx = crate::execctx::ExecContext::default();
+                let mut fds = [-1i32; 2];
+                assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+                let tokens = [b'+'; 2];
+                assert_eq!(
+                    unsafe { write(fds[1], tokens.as_ptr().cast(), seed) },
+                    isize::try_from(seed).unwrap()
+                );
+                if close_w {
+                    unsafe { close(fds[1]) };
+                }
+                if close_r {
+                    // Relocate above the busy range before closing, as in
+                    // `jobserver_acquire_fatals_on_closed_read_fd`.
+                    let high = unsafe { libc::fcntl(fds[0], libc::F_DUPFD, 900) };
+                    unsafe {
+                        close(fds[0]);
+                        close(high);
+                    }
+                    fds[0] = high;
+                }
+                ctx.job_fds.0.set(fds);
+                let got = if oracle {
+                    unsafe { jobserver_acquire_unsafe_oracle(&ctx, i32::from(timeout)) }
+                        .map(|t| t == 1)
+                } else {
+                    unsafe { jobserver_acquire(&ctx, timeout) }
+                };
+                unsafe {
+                    if !close_r {
+                        close(fds[0]);
+                    }
+                    if !close_w {
+                        close(fds[1]);
+                    }
+                }
+                got
+            };
+            assert_eq!(
+                run(false),
+                run(true),
+                "case seed={seed} close_w={close_w} close_r={close_r} timeout={timeout}"
+            );
         }
     }
 

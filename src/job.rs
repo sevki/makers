@@ -1915,11 +1915,8 @@ pub unsafe fn new_job(
                     &[],
                 ));
             }
-            let got_token: i32 = jobserver_acquire(
-                ctx,
-                (ctx.waiting_jobs.0.get() != NULL as *mut Child) as i32,
-            )? as i32;
-            if !(got_token == 1) {
+            let got_token = jobserver_acquire(ctx, !ctx.waiting_jobs.0.get().is_null())?;
+            if !got_token {
                 continue;
             }
             if 0x4_i32 & db_level(ctx) != 0 {
