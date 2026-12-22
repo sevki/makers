@@ -351,23 +351,15 @@ unsafe fn append_override_parent(
 /// defined, null otherwise, having first announced an undefined reference
 /// under the `undefined-var` warning. Since #442 that announcement can be a
 /// rejection, which travels out instead of ending the process.
-///
-/// # Safety
-///
-/// `name` must point to `length` readable bytes that stay live for the call.
-unsafe fn lookup_for_output(
+fn lookup_for_output(
     ctx: &crate::execctx::ExecContext,
-    name: *const ::core::ffi::c_char,
-    length: size_t,
+    name: &[u8],
 ) -> Result<*mut variable, crate::build_result::BuildError> {
-    let v = lookup_variable(ctx, name, length)?;
+    // SAFETY: `name` is a live slice, so its pointer addresses `name.len()`
+    // readable bytes for the duration of the lookup.
+    let v = unsafe { lookup_variable(ctx, name.as_ptr().cast(), name.len()) }?;
     if v.is_null() {
-        // SAFETY: `name` points to `length` valid bytes (caller contract);
-        // read-only bridge to the safe `warn_undefined`.
-        warn_undefined(
-            ctx,
-            ::core::slice::from_raw_parts(name as *const u8, length),
-        )?;
+        warn_undefined(ctx, name)?;
     }
     Ok(v)
 }
@@ -386,7 +378,10 @@ pub unsafe fn expand_variable_output(
     name: *const ::core::ffi::c_char,
     length: size_t,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let v = lookup_for_output(ctx, name, length)?;
+    let v = lookup_for_output(
+        ctx,
+        ::core::slice::from_raw_parts(name.cast::<u8>(), length),
+    )?;
     let Some(var) = v.as_ref() else {
         return Ok(ptr);
     };
@@ -1696,7 +1691,10 @@ mod expand_variable_output_oracle {
         name: *const ::core::ffi::c_char,
         length: size_t,
     ) -> Result<*mut ::core::ffi::c_char, BuildError> {
-        let v = lookup_for_output(ctx, name, length)?;
+        let v = lookup_for_output(
+            ctx,
+            ::core::slice::from_raw_parts(name.cast::<u8>(), length),
+        )?;
         if v.is_null() || *(*v).value.offset(0_i32 as isize) as i32 == 0 && (*v).append() == 0 {
             return Ok(ptr);
         }
@@ -1800,5 +1798,67 @@ mod expand_variable_output_oracle {
             Some((b"pre:".to_vec(), 4))
         );
         assert_eq!(run(expand_variable_output, defs, "SELF", ""), None);
+    }
+}
+
+#[cfg(test)]
+mod lookup_for_output_oracle {
+    //! The pre-cleanup `lookup_for_output`, kept verbatim as a differential
+    //! oracle for the slice-taking safe version.
+
+    use {
+        super::lookup_for_output,
+        crate::{
+            build_result::BuildError,
+            ffi_types::size_t,
+            variable::{define_variable_in_set, lookup_variable, o_file, variable, warn_undefined},
+        },
+        std::ffi::CString,
+    };
+
+    unsafe fn lookup_for_output_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: *const ::core::ffi::c_char,
+        length: size_t,
+    ) -> Result<*mut variable, BuildError> {
+        let v = lookup_variable(ctx, name, length)?;
+        if v.is_null() {
+            warn_undefined(
+                ctx,
+                ::core::slice::from_raw_parts(name as *const u8, length),
+            )?;
+        }
+        Ok(v)
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh single-threaded context; every name handed across is
+        // a `CString` that outlives the call.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            let (cn, cv) = (CString::new("DEFINED").unwrap(), CString::new("v").unwrap());
+            define_variable_in_set(
+                &ctx,
+                cn.as_ptr(),
+                7,
+                cv.as_ptr(),
+                o_file,
+                0,
+                ctx.variable_globals.global_variable_set.as_ptr(),
+                ::core::ptr::null::<crate::floc::Floc>(),
+            ).expect("well-formed name");
+            for name in ["DEFINED", "UNDEFINED", "DEF", "DEFINEDX", "CURDIR"] {
+                let c = CString::new(name).unwrap();
+                let new = lookup_for_output(&ctx, name.as_bytes()).ok();
+                let old = lookup_for_output_unsafe_oracle(&ctx, c.as_ptr(), name.len()).ok();
+                assert_eq!(new, old, "name = {name}");
+            }
+            assert!(!lookup_for_output(&ctx, b"DEFINED").unwrap().is_null());
+            assert!(lookup_for_output(&ctx, b"UNDEFINED").unwrap().is_null());
+        }
     }
 }
