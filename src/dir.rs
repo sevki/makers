@@ -779,44 +779,70 @@ pub extern "C" fn read_dirstream(stream: *mut c_void) -> *mut dirent {
     // callback's C-ABI signature cannot carry an `&ExecContext`, so it reaches
     // the live context through the `CTX_PTR` borrow channel, exactly as the
     // sibling `gl_opendir` callback `open_dirstream` does.
-    crate::entry::with_exec_context(|ctx| unsafe {
-        let ds = (stream as *mut DirStream)
-            .as_mut()
-            .expect("read_dirstream: null stream");
-
-        // O(1): index straight into the snapshot taken by `open_dirstream`.
-        let Some((name, kind)) = ds.entries.get(ds.index) else {
-            return null_mut();
-        };
-        ds.index += 1;
-
-        // Grow the dirent buffer to hold the name plus its NUL (the d_name
-        // field's declared 256 bytes are replaced by the real length).
-        let len = name.len() + 1;
-        let sz = ::core::mem::size_of::<dirent>() as size_t
-            - ::core::mem::size_of::<[c_char; 256]>() as size_t
-            + len;
-        // The buffer is a `Vec<dirent>`, so grow it in whole `dirent`s (which
-        // also keeps `dirent`'s alignment); like the byte block it replaces it
-        // only ever grows, doubling.
+    crate::entry::with_exec_context(|ctx| {
         let mut buf = ctx.read_dirstream_buf.borrow_mut();
-        let needed = sz.div_ceil(::core::mem::size_of::<dirent>());
-        if buf.len() < needed {
-            let grown = (buf.len() * 2).max(needed);
-            buf.resize(grown, EMPTY_DIRENT);
+        // SAFETY: glob only hands back the non-null `stream` `open_dirstream`
+        // produced via `Box::into_raw`, live until `close_dirstream`, and does
+        // not alias it during this call. `fill_dirent` returns a pointer to
+        // `name.len() + 1` writable bytes inside `buf`'s allocation.
+        unsafe {
+            let ds = stream
+                .cast::<DirStream>()
+                .as_mut()
+                .expect("read_dirstream: null stream");
+            let Some((name, kind)) = ds.next_entry() else {
+                return null_mut();
+            };
+            let (d, d_name) = fill_dirent(&mut buf, name.len(), kind);
+            let d_name = ::core::slice::from_raw_parts_mut(d_name, name.len() + 1);
+            // Copy the name and NUL-terminate it (the snapshot name has no
+            // terminator).
+            for (dst, &b) in d_name.iter_mut().zip(name.iter().chain([&0])) {
+                dst.write(b);
+            }
+            d
         }
-        // Derive the pointer from the whole allocation, not from `buf[0]`: a
-        // name longer than `d_name` is written past element 0, into the
-        // elements allocated for it.
-        let d = buf.as_mut_ptr();
-        (*d).d_ino = 1;
-        (*d).d_type = d_type_of(*kind);
-        let d_name = (&raw mut (*d).d_name).cast::<u8>();
-        ::core::ptr::copy_nonoverlapping(name.as_ptr(), d_name, name.len());
-        // NUL-terminate (the snapshot name has no terminator).
-        *d_name.add(name.len()) = 0;
-        d
     })
+}
+
+impl DirStream {
+    /// The next snapshot entry, advancing the cursor; O(1).
+    fn next_entry(&mut self) -> Option<(&[u8], Option<crate::fs::FileKind>)> {
+        let (name, kind) = self.entries.get(self.index)?;
+        self.index += 1;
+        Some((name, *kind))
+    }
+}
+
+/// Size `buf` for a `name_len`-byte name and fill in the `dirent` header.
+///
+/// Returns the `dirent` (element 0) and a pointer to its `d_name`, both
+/// derived from the whole allocation, since a name longer than `d_name` runs
+/// past element 0 into the elements grown for it. At least `name_len + 1`
+/// bytes are writable from the `d_name` pointer.
+fn fill_dirent(
+    buf: &mut Vec<dirent>,
+    name_len: usize,
+    kind: Option<crate::fs::FileKind>,
+) -> (*mut dirent, *mut ::core::mem::MaybeUninit<u8>) {
+    // Bytes needed: the header plus the name and its NUL (the d_name field's
+    // declared 256 bytes are replaced by the real length).
+    let sz =
+        ::core::mem::size_of::<dirent>() - ::core::mem::size_of::<[c_char; 256]>() + name_len + 1;
+    // The buffer is a `Vec<dirent>`, so grow it in whole `dirent`s (which also
+    // keeps `dirent`'s alignment); it only ever grows, doubling.
+    let needed = sz.div_ceil(::core::mem::size_of::<dirent>());
+    if buf.len() < needed {
+        let grown = (buf.len() * 2).max(needed);
+        buf.resize(grown, EMPTY_DIRENT);
+    }
+    buf[0].d_ino = 1;
+    buf[0].d_type = d_type_of(kind);
+    let d = buf.as_mut_ptr();
+    let d_name = d
+        .cast::<::core::mem::MaybeUninit<u8>>()
+        .wrapping_add(::core::mem::offset_of!(dirent, d_name));
+    (d, d_name)
 }
 
 /// glob `closedir` callback: free the cursor [`open_dirstream`] allocated.
