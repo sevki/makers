@@ -696,10 +696,16 @@ pub unsafe fn expand_string_buf(
     }
     Ok(ctx.variable_buffer.ptr().add(line_offset))
 }
+/// Expand the argument text `[str, end)` in the global context.
+///
+/// Returns a freshly `malloc`ed, NUL-terminated string the caller owns and
+/// must `free`. A null `end`, or one sitting on the terminating NUL, means
+/// "to the end of `str`", so the text is expanded in place without a copy.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `str` must point to a NUL-terminated string, and `end` must be null or
+/// point into that same string at or after `str`.
 pub unsafe fn expand_argument(
     ctx: &crate::execctx::ExecContext,
     str: *const ::core::ffi::c_char,
@@ -708,19 +714,25 @@ pub unsafe fn expand_argument(
     if str == end {
         return Ok(xstrdup(c"".as_ptr()));
     }
-    if end.is_null() || *end.as_ref().unwrap() == 0 {
-        return allocated_expand_string_for_file(ctx, str, ::core::ptr::null_mut::<file>());
-    }
-    // Copy the [str, end) slice into an owned, NUL-terminated buffer (the C
-    // code chose alloca vs xmalloc by length; an owned Vec covers both).
-    let len = end.offset_from(str) as usize;
-    let mut tmp_buf = ::core::slice::from_raw_parts(str as *const u8, len).to_vec();
-    tmp_buf.push(0);
-    allocated_expand_string_for_file(
-        ctx,
-        tmp_buf.as_ptr() as *const ::core::ffi::c_char,
-        ::core::ptr::null_mut::<file>(),
-    )
+    // Owned, NUL-terminated copy of `[str, end)` when `end` stops short of
+    // the NUL (the C code chose alloca vs xmalloc by length; a Vec covers
+    // both). It must outlive the expansion that reads it.
+    let tmp_buf: Vec<u8>;
+    let source = match end.as_ref() {
+        None | Some(&0) => str,
+        Some(_) => {
+            // `end` lies at or after `str` in the same string, so the address
+            // difference is the span length.
+            let len = end.addr() - str.addr();
+            tmp_buf = ::core::slice::from_raw_parts(str.cast::<u8>(), len)
+                .iter()
+                .copied()
+                .chain(::core::iter::once(0))
+                .collect();
+            tmp_buf.as_ptr().cast()
+        }
+    };
+    allocated_expand_string_for_file(ctx, source, ::core::ptr::null_mut())
 }
 /// # Safety
 ///
@@ -1720,6 +1732,77 @@ mod expander_cleanup_path_tests {
             let empty = expand_argument(&ctx, beg, beg).expect("str == end is the empty string");
             assert_eq!(::std::ffi::CStr::from_ptr(empty).to_bytes(), b"");
             libc::free(empty as *mut ::core::ffi::c_void);
+        }
+    }
+
+    /// The pre-cleanup `expand_argument`, kept verbatim as a differential
+    /// oracle for the restructured version.
+    unsafe fn expand_argument_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        str: *const ::core::ffi::c_char,
+        end: *const ::core::ffi::c_char,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        use super::{file, xstrdup};
+        if str == end {
+            return Ok(xstrdup(c"".as_ptr()));
+        }
+        if end.is_null() || *end.as_ref().unwrap() == 0 {
+            return allocated_expand_string_for_file(ctx, str, ::core::ptr::null_mut::<file>());
+        }
+        let len = end.offset_from(str) as usize;
+        let mut tmp_buf = ::core::slice::from_raw_parts(str as *const u8, len).to_vec();
+        tmp_buf.push(0);
+        allocated_expand_string_for_file(
+            ctx,
+            tmp_buf.as_ptr() as *const ::core::ffi::c_char,
+            ::core::ptr::null_mut::<file>(),
+        )
+    }
+
+    /// Drive every route of `expand_argument` — `str == end`, null `end`,
+    /// `end` on the NUL, and a proper sub-span — through both the cleaned-up
+    /// function and the oracle, and require identical expansions.
+    #[test]
+    fn expand_argument_matches_unsafe_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ctx = fresh_ctx();
+        let take = |r: Result<*mut ::core::ffi::c_char, BuildError>| -> Vec<u8> {
+            let p = r.expect("well-formed source");
+            // SAFETY: `p` is a fresh NUL-terminated malloc'd buffer we own.
+            unsafe {
+                let out = ::std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
+                libc::free(p.cast::<::core::ffi::c_void>());
+                out
+            }
+        };
+        let src = CString::new("$(subst a,b,banana) tail").unwrap();
+        let beg = src.as_ptr();
+        let total = src.as_bytes().len();
+        for (start, stop) in [
+            (0, None),
+            (0, Some(total)),
+            (0, Some(19)),
+            (3, Some(10)),
+            (5, Some(5)),
+            (20, Some(24)),
+        ] {
+            // SAFETY: `start`/`stop` index within `src` (including its NUL).
+            let (s, e) = unsafe {
+                (
+                    beg.add(start),
+                    stop.map_or(::core::ptr::null(), |n| beg.add(n)),
+                )
+            };
+            // SAFETY: `s` is NUL-terminated and `e` is null or points into it.
+            let (got, want) = unsafe {
+                (
+                    expand_argument(&ctx, s, e),
+                    expand_argument_unsafe_oracle(&ctx, s, e),
+                )
+            };
+            assert_eq!(take(got), take(want), "span {start}..{stop:?}");
         }
     }
 
