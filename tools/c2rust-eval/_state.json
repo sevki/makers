@@ -1,0 +1,121 @@
+{
+ "current_round": 2,
+ "reps": 2,
+ "goal": {
+  "target": "pass",
+  "direction": "higher",
+  "hold": [
+   "builds",
+   "tests",
+   "clippy_clean",
+   "no_lint_regress",
+   "no_new_allow",
+   "scoped"
+  ]
+ },
+ "approve_each_round": false,
+ "train_ids": [
+  "allow_construct_command_argv_internal",
+  "allow_record_files",
+  "allow_second_expansion_deps",
+  "allow_write_oom_message",
+  "live_allocated_expand_variable",
+  "live_ar_member_pos",
+  "live_debug_signal_handler",
+  "live_func_findstring",
+  "live_join_path",
+  "live_lookup_for_output",
+  "live_variable_buffer_output",
+  "live_vpath_lookup",
+  "live_working_directory_line",
+  "live_quote_for_env"
+ ],
+ "test_ids": [
+  "allow_apply_value_switch",
+  "allow_ar_glob_match",
+  "allow_define_variable_in_set",
+  "allow_do_variable_definition",
+  "allow_finish_no_rule",
+  "live_cwd_buffer_path",
+  "live_file_exists_p",
+  "live_file_timestamp_now",
+  "live_find_next_token",
+  "live_getcwd_into",
+  "live_hash_rehash",
+  "live_normalize_lookup_name_bytes",
+  "live_read_dirstream",
+  "live_split_prereqs",
+  "live_close_stdout",
+  "live_fatal_error_signal",
+  "live_child_handler"
+ ],
+ "harness_paths": [
+  "tools/c2rust-eval/run_eval.py",
+  "tools/c2rust-eval/grade.py",
+  "tools/c2rust-eval/cases.json",
+  "Cargo.lock"
+ ],
+ "metrics": [
+  {
+   "id": "pass",
+   "kind": "binary",
+   "label": "Pass"
+  },
+  {
+   "id": "improved",
+   "kind": "binary",
+   "label": "Improved"
+  },
+  {
+   "id": "builds",
+   "kind": "binary",
+   "label": "Builds"
+  },
+  {
+   "id": "tests",
+   "kind": "binary",
+   "label": "Tests"
+  },
+  {
+   "id": "clippy_clean",
+   "kind": "binary",
+   "label": "Clippy clean"
+  },
+  {
+   "id": "no_lint_regress",
+   "kind": "binary",
+   "label": "No lint regress"
+  },
+  {
+   "id": "no_new_allow",
+   "kind": "binary",
+   "label": "No new allow"
+  },
+  {
+   "id": "scoped",
+   "kind": "binary",
+   "label": "Scoped"
+  },
+  {
+   "id": "lint_delta",
+   "kind": "float",
+   "label": "Lints removed"
+  },
+  {
+   "id": "allows_removed",
+   "kind": "float",
+   "label": "Allows removed"
+  }
+ ],
+ "perf_fields": [
+  {
+   "id": "latency_s",
+   "label": "Latency",
+   "unit": "s"
+  },
+  {
+   "id": "tool_calls",
+   "label": "Tool calls"
+  }
+ ]
+}
