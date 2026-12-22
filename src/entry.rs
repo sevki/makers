@@ -23,7 +23,7 @@ use {
         vpath::{build_vpath_lists, print_vpath_data_base},
     },
     libc::{
-        self, __errno_location, _exit, atof, exit, free, isatty, putenv, setlocale, sprintf, strchr,
+        self, __errno_location, _exit, atof, free, isatty, putenv, setlocale, sprintf, strchr,
         strcmp, strerror, tolower,
     },
     std::sync::atomic::Ordering,
@@ -1468,44 +1468,44 @@ pub fn initialize_stopchar_map() {
     }
     let _ = STOPCHAR_MAP.set(map);
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe extern "C" fn close_stdout() {
+/// The diagnostic `close_stdout` prints, NUL-terminated, or `None` when
+/// stdout is healthy. An error first discovered by the final flush gets the
+/// strerror form (falling back to `EIO` when it carries no OS code); one
+/// already recorded during the run (`stdout_failed`) gets the plain form.
+fn close_stdout_message(stdout_failed: bool, flush_err: Option<std::io::Error>) -> Option<Vec<u8>> {
+    let mut msg = Vec::new();
+    match flush_err {
+        Some(e) => {
+            let os = std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(libc::EIO));
+            crate::output::pump_perror(&mut msg, "write error: stdout", &os);
+        }
+        None if stdout_failed => msg.extend_from_slice(b"write error: stdout\n"),
+        None => return None,
+    }
+    msg.push(0);
+    Some(msg)
+}
+
+/// `atexit` handler: report a stdout write failure and exit with
+/// `MAKE_TROUBLE`.
+pub extern "C" fn close_stdout() {
     // The libc pattern was sticky-`ferror` + `fclose`; every make writer now
     // goes through Rust stdout, whose write failures land in the sticky
     // errno (`output::record_stdout_error`). The final flush here plays
-    // fclose's part: an error first discovered by it gets the strerror form,
-    // one already recorded during the run the plain form.
+    // fclose's part.
     use std::io::Write;
-    let prev_fail: i32 = crate::output::stdout_error();
+    let stdout_failed = crate::output::stdout_error() != 0;
     let flush_err = std::io::stdout().flush().err();
-    if prev_fail != 0 || flush_err.is_some() {
-        // This is the `atexit`-registered handler: it cannot be passed the
-        // owned `ExecContext` and there is deliberately no global to read it
-        // from, so it must not route through a `ctx`-taking printer. Write the
-        // bare diagnostic (no `make[N]:` prefix) straight to stderr.
-        let msg = if let Some(e) = flush_err {
-            let err = libc::strerror(e.raw_os_error().unwrap_or(libc::EIO));
-            format!(
-                "write error: stdout: {}\n",
-                std::ffi::CStr::from_ptr(err).to_string_lossy()
-            )
-        } else {
-            "write error: stdout\n".to_string()
-        };
-        let mut bytes = msg.into_bytes();
-        bytes.push(0);
-        // Prefix-free path (atexit handler): a default ctx yields no `make[N]:`
-        // prefix and reads no global.
-        crate::output::outputs(
-            &crate::execctx::ExecContext::default(),
-            1,
-            bytes.as_ptr() as *const ::core::ffi::c_char,
-        );
-        exit(MAKE_TROUBLE);
-    }
+    let Some(msg) = close_stdout_message(stdout_failed, flush_err) else {
+        return;
+    };
+    // This is the `atexit`-registered handler: it cannot be passed the owned
+    // `ExecContext` and there is deliberately no global to read it from, so
+    // a default ctx yields the bare diagnostic (no `make[N]:` prefix).
+    let ctx = crate::execctx::ExecContext::default();
+    // SAFETY: `msg` is a live, NUL-terminated buffer for the whole call.
+    unsafe { crate::output::outputs(&ctx, 1, msg.as_ptr().cast()) };
+    std::process::exit(MAKE_TROUBLE);
 }
 unsafe fn expand_command_line_file(
     ctx: &crate::execctx::ExecContext,
@@ -1987,7 +1987,7 @@ pub unsafe fn main_0(
     initialize_variable_output(&ctx);
     spin(b"main-entry\0" as *const u8 as *const ::core::ffi::c_char);
     if check_io_state(&ctx) & 0x8 as ::core::ffi::c_uint != 0 {
-        atexit(Some(close_stdout as unsafe extern "C" fn() -> ()));
+        atexit(Some(close_stdout));
     }
     crate::output::output_init(&ctx, ctx.make_sync.as_ptr());
     initialize_stopchar_map();
@@ -7411,5 +7411,67 @@ mod decode_switches_error_paths {
         // `Ok` -- the error surface stays exactly where it was pre-conversion.
         assert_eq!(decode_switches(&ctx, &options, &tokens, o_env), Ok(()));
         assert!(options.makefiles.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod close_stdout_tests {
+    use super::close_stdout_message;
+
+    /// The pre-cleanup message construction from `close_stdout`, kept
+    /// verbatim (minus the `outputs`/`exit` tail) as a differential oracle.
+    unsafe fn close_stdout_message_unsafe_oracle(
+        prev_fail: i32,
+        flush_err: Option<std::io::Error>,
+    ) -> Option<Vec<u8>> {
+        if prev_fail != 0 || flush_err.is_some() {
+            let msg = if let Some(e) = flush_err {
+                let err = libc::strerror(e.raw_os_error().unwrap_or(libc::EIO));
+                format!(
+                    "write error: stdout: {}\n",
+                    std::ffi::CStr::from_ptr(err).to_string_lossy()
+                )
+            } else {
+                "write error: stdout\n".to_string()
+            };
+            let mut bytes = msg.into_bytes();
+            bytes.push(0);
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn close_stdout_message_matches_oracle() {
+        let errs: [fn() -> Option<std::io::Error>; 5] = [
+            || None,
+            || Some(std::io::Error::from_raw_os_error(libc::EPIPE)),
+            || Some(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+            || Some(std::io::Error::from_raw_os_error(libc::EIO)),
+            || Some(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+        ];
+        for prev_fail in [0, libc::EPIPE] {
+            for mk in errs {
+                // SAFETY: the oracle only calls `strerror` and reads its
+                // static NUL-terminated result.
+                let want = unsafe { close_stdout_message_unsafe_oracle(prev_fail, mk()) };
+                assert_eq!(close_stdout_message(prev_fail != 0, mk()), want);
+            }
+        }
+    }
+
+    #[test]
+    fn close_stdout_message_forms() {
+        assert_eq!(close_stdout_message(false, None), None);
+        assert_eq!(
+            close_stdout_message(true, None).as_deref(),
+            Some(&b"write error: stdout\n\0"[..])
+        );
+        let custom = Some(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        assert_eq!(
+            close_stdout_message(true, custom).as_deref(),
+            Some(&b"write error: stdout: Input/output error\n\0"[..])
+        );
     }
 }

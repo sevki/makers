@@ -291,7 +291,7 @@ fn working_directory_line(ctx: &ExecContext, entering: i32) -> Vec<u8> {
 /// whose pump destination *is* the stderr sink can reuse that same already
 /// -borrowed handle instead of taking a second, conflicting `RefCell`
 /// borrow of it.
-fn pump_perror<W: std::io::Write>(w: &mut W, what: &str, err: &std::io::Error) {
+pub(crate) fn pump_perror<W: std::io::Write>(w: &mut W, what: &str, err: &std::io::Error) {
     // SAFETY: `strerror` returns a static NUL-terminated message for any
     // errno value.
     let es = unsafe { ::core::ffi::CStr::from_ptr(strerror(err.raw_os_error().unwrap_or(0))) };
