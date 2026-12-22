@@ -849,13 +849,17 @@ fn fill_dirent(
 ///
 /// Replaces the former `gl_closedir = free`: the snapshot owns heap data, so it
 /// must be dropped through `Box`, not `free`d as a POD.
+///
+/// Registered as `glob_t::gl_closedir` by [`dir_setup_glob`], and libc's
+/// `glob` (with `GLOB_ALTDIRFUNC`) calls it through that pointer, so it must
+/// be a C-ABI function.
 extern "C" fn close_dirstream(stream: *mut c_void) {
     if stream.is_null() {
         return;
     }
     // SAFETY: a non-null `stream` was produced by `Box::into_raw` in
     // `open_dirstream`; glob hands each one back here exactly once.
-    drop(unsafe { Box::from_raw(stream as *mut DirStream) });
+    drop(unsafe { Box::from_raw(stream.cast::<DirStream>()) });
 }
 
 /// Point `gl` at the directory cache so glob() reads from it instead of
@@ -872,6 +876,25 @@ pub unsafe fn dir_setup_glob(gl: *mut glob_t) {
     gl.gl_closedir = Some(close_dirstream);
     gl.gl_lstat = Some(lstat);
     gl.gl_stat = Some(stat);
+}
+
+#[cfg(test)]
+mod close_dirstream_tests {
+    use super::{DirStream, close_dirstream};
+
+    #[test]
+    fn null_stream_is_ignored() {
+        close_dirstream(::core::ptr::null_mut());
+    }
+
+    #[test]
+    fn frees_boxed_snapshot() {
+        let ds = DirStream {
+            entries: vec![(Box::from(&b"a.c"[..]), None)],
+            index: 0,
+        };
+        close_dirstream(Box::into_raw(Box::new(ds)).cast());
+    }
 }
 
 #[cfg(test)]
