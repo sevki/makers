@@ -498,7 +498,7 @@ pub unsafe fn output_init(ctx: &ExecContext, out: *mut output) {
 /// `out` must be null or point to a valid `output`; must run
 /// single-threaded.
 pub unsafe fn output_close(ctx: &ExecContext, out: *mut output) {
-    if out.is_null() {
+    let Some(out) = out.as_mut() else {
         if stdio_traced(ctx) {
             log_working_directory(ctx, 0);
         }
@@ -511,13 +511,13 @@ pub unsafe fn output_close(ctx: &ExecContext, out: *mut output) {
             ctx.stderr_flags.0.load(Ordering::Relaxed),
         );
         return;
-    }
+    };
     output_dump(ctx, out);
-    if (*out).out >= 0 {
-        close((*out).out);
+    if out.out >= 0 {
+        close(out.out);
     }
-    if (*out).err >= 0 && (*out).err != (*out).out {
-        close((*out).err);
+    if out.err >= 0 && out.err != out.out {
+        close(out.err);
     }
     output_init(ctx, out);
 }
@@ -1560,6 +1560,91 @@ mod outputs_tests {
     fn null_output_uses_stdio() {
         let ctx = ExecContext::default();
         _outputs(&ctx, None, false, c"");
+    }
+}
+
+#[cfg(test)]
+mod output_close_unsafe_oracle {
+    //! `output_close` now borrows `out` once via `as_mut()` instead of
+    //! dereferencing the raw pointer at every field access. This keeps the
+    //! verbatim c2rust body as a differential oracle (AGENTS rule 3).
+
+    use super::{ExecContext, OUTPUT_NONE, close, output, output_dump, output_init};
+
+    /// Original c2rust non-null branch of `output_close`, preserved verbatim.
+    unsafe fn output_close_unsafe_oracle(ctx: &ExecContext, out: *mut output) {
+        output_dump(ctx, out);
+        if (*out).out >= 0 {
+            close((*out).out);
+        }
+        if (*out).err >= 0 && (*out).err != (*out).out {
+            close((*out).err);
+        }
+        output_init(ctx, out);
+    }
+
+    /// An empty unlinked temp file, so `output_dump` has nothing to print.
+    fn empty_fd() -> i32 {
+        use std::os::fd::IntoRawFd;
+        let path = std::env::temp_dir().join(format!(
+            "output-close-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create temp file");
+        let _ = std::fs::remove_file(&path);
+        f.into_raw_fd()
+    }
+
+    /// Run one closer on a fresh `output` built from `shape` (has out, has
+    /// err, err shares out's fd) and report the resulting fields.
+    fn run(
+        shape: (bool, bool, bool),
+        close_fn: unsafe fn(&ExecContext, *mut output),
+    ) -> (i32, i32, ::core::ffi::c_uint) {
+        let (has_out, has_err, shared) = shape;
+        let ctx = ExecContext::default();
+        let out_fd = if has_out { empty_fd() } else { OUTPUT_NONE };
+        let err_fd = if shared {
+            out_fd
+        } else if has_err {
+            empty_fd()
+        } else {
+            OUTPUT_NONE
+        };
+        // SAFETY: an all-zero `output` is a valid value of this plain struct.
+        let mut o: output = unsafe { ::core::mem::zeroed() };
+        o.out = out_fd;
+        o.err = err_fd;
+        o.set_syncout(1);
+        // SAFETY: `o` is a live, exclusively borrowed `output`.
+        unsafe { close_fn(&ctx, &raw mut o) };
+        (o.out, o.err, o.syncout())
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let shapes = [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, true, true),
+        ];
+        for shape in shapes {
+            let safe = run(shape, super::output_close);
+            let oracle = run(shape, output_close_unsafe_oracle);
+            assert_eq!(safe, oracle, "mismatch for shape {shape:?}");
+            assert_eq!((safe.0, safe.1), (OUTPUT_NONE, OUTPUT_NONE));
+        }
     }
 }
 
