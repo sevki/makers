@@ -237,26 +237,32 @@ pub unsafe fn hash_insert_at(
     item: *const c_void,
     slot: *const c_void,
 ) -> *mut c_void {
-    let slot = (slot as *mut *const c_void)
+    let slot = slot
+        .cast_mut()
+        .cast::<*const c_void>()
         .as_mut()
         .expect("hash_insert_at: null slot");
-    let old_item: *const c_void = *slot;
+    let old_item = *slot;
 
-    assert!((*ht).ht_in_map() == 0, "hash table modified during mapping");
+    // `slot` lives in the slot vector, not in the `HashTable` header, so the
+    // two borrows do not alias.
+    let table = ht.as_mut().expect("hash table pointer is null");
+    assert!(table.ht_in_map() == 0, "hash table modified during mapping");
 
     if !is_real_item(old_item) {
-        (*ht).ht_fill = (*ht).ht_fill.wrapping_add(1);
+        table.ht_fill = table.ht_fill.wrapping_add(1);
         if old_item.is_null() {
-            (*ht).ht_empty_slots = (*ht).ht_empty_slots.wrapping_sub(1);
+            table.ht_empty_slots = table.ht_empty_slots.wrapping_sub(1);
         }
     }
     *slot = item;
 
-    if (*ht).ht_empty_slots < (*ht).ht_size - (*ht).ht_capacity {
+    if table.ht_empty_slots < table.ht_size - table.ht_capacity {
+        // The rehash moves every item, so `slot` is stale; look it up again.
         hash_rehash(ht);
-        hash_find_slot(ht, item) as *mut c_void
+        hash_find_slot(ht, item).cast()
     } else {
-        (&raw mut *slot) as *mut c_void
+        ::core::ptr::from_mut(slot).cast()
     }
 }
 
@@ -1047,6 +1053,82 @@ mod tests {
                     unsafe { hash_free(ht, false) };
                 }
             }
+        }
+    }
+
+    /// The pre-cleanup `hash_insert_at`, kept verbatim as a differential oracle.
+    unsafe fn hash_insert_at_unsafe_oracle(
+        ht: *mut HashTable,
+        item: *const c_void,
+        slot: *const c_void,
+    ) -> *mut c_void {
+        let slot = (slot as *mut *const c_void)
+            .as_mut()
+            .expect("hash_insert_at: null slot");
+        let old_item: *const c_void = *slot;
+
+        assert!((*ht).ht_in_map() == 0, "hash table modified during mapping");
+
+        if !is_real_item(old_item) {
+            (*ht).ht_fill = (*ht).ht_fill.wrapping_add(1);
+            if old_item.is_null() {
+                (*ht).ht_empty_slots = (*ht).ht_empty_slots.wrapping_sub(1);
+            }
+        }
+        *slot = item;
+
+        if (*ht).ht_empty_slots < (*ht).ht_size - (*ht).ht_capacity {
+            hash_rehash(ht);
+            hash_find_slot(ht, item) as *mut c_void
+        } else {
+            (&raw mut *slot) as *mut c_void
+        }
+    }
+
+    #[test]
+    fn hash_insert_at_matches_unsafe_oracle() {
+        // The second half holds equal-valued copies, which replace existing
+        // items via the comparator.
+        let all: Vec<u64> = (0..128u64).map(|i| (i % 64) * 13 + 5).collect();
+        let (keys, copies) = all.split_at(64);
+        let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+        for ht in &mut tables {
+            unsafe { hash_init(ht, 8, Some(test_hash_1), Some(test_hash_2), Some(test_cmp)) };
+        }
+        let [a, b] = &mut tables;
+        // Insert enough to force several rehashes, delete some to leave
+        // tombstones, then reinsert (reusing deleted slots) and replace.
+        let ops = keys
+            .iter()
+            .map(|k| (k, false))
+            .chain(keys[..20].iter().map(|k| (k, true)))
+            .chain(keys[..30].iter().map(|k| (k, false)))
+            .chain(copies[..40].iter().map(|k| (k, false)));
+        for (n, (key, delete)) in ops.enumerate() {
+            let p = ::core::ptr::from_ref(key).cast::<c_void>();
+            if delete {
+                unsafe {
+                    hash_delete(a, p);
+                    hash_delete(b, p);
+                }
+                continue;
+            }
+            let (got, want) = unsafe {
+                let sa = hash_find_slot(a, p).cast_const().cast::<c_void>();
+                let sb = hash_find_slot(b, p).cast_const().cast::<c_void>();
+                (
+                    hash_insert_at(a, p, sa),
+                    hash_insert_at_unsafe_oracle(b, p, sb),
+                )
+            };
+            let got_idx = got.addr() - a.ht_vec.addr();
+            let want_idx = want.addr() - b.ht_vec.addr();
+            assert_eq!(got_idx, want_idx, "op {n}");
+            assert_eq!(table_snapshot(a, &all), table_snapshot(b, &all), "op {n}");
+        }
+        assert!(a.ht_rehashes > 0, "test must exercise the rehash path");
+        for ht in &mut tables {
+            unsafe { hash_free(ht, 0) };
         }
     }
 
