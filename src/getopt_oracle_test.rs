@@ -314,9 +314,11 @@ pub unsafe fn decode_switches_oracle(
                                                     Some(name.clone());
                                                 name
                                             } else {
-                                                ::core::ffi::CStr::from_ptr(
-                                                    expand_command_line_file(ctx, coptarg)?,
-                                                ).to_owned()
+                                                expand_command_line_file(
+                                                    ctx,
+                                                    ::core::ffi::CStr::from_ptr(coptarg),
+                                                )?
+                                                .to_owned()
                                             };
                                             list.push(stored);
                                             if let Some(oc) = cs_origin {

@@ -1530,39 +1530,46 @@ pub extern "C" fn close_stdout() {
     // `std::process::exit` here aborts (it re-enters Rust's own exit machinery).
     unsafe { libc::exit(MAKE_TROUBLE) }
 }
-unsafe fn expand_command_line_file(
+/// Normalize a file name given on the command line (a goal, or a `-f`
+/// makefile): expand a leading `~`, strip leading `./` prefixes (an empty
+/// result becomes `./`), and intern the result in the strcache.
+fn expand_command_line_file(
     ctx: &crate::execctx::ExecContext,
-    mut name: *const ::core::ffi::c_char,
-) -> Result<*const ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut expanded: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    if *name.offset(0_i32 as isize) as i32 == 0 {
-        return Err(fatal_err(
+    name_c: &::std::ffi::CStr,
+) -> Result<&'static ::std::ffi::CStr, crate::build_result::BuildError> {
+    let name = name_c.to_bytes();
+    let Some(&first) = name.first() else {
+        return Err(crate::output::msg::fatal_err(
             ctx,
-            ::core::ptr::null_mut::<Floc>(),
-            0,
-            b"empty string invalid as file name\0" as *const u8 as *const ::core::ffi::c_char,
-            &[],
+            None,
+            "empty string invalid as file name",
         ));
-    }
-    if *name.offset(0_i32 as isize) as i32 == '~' as i32 {
-        expanded = tilde_expand(ctx, name)?;
-        if !expanded.is_null() && *expanded.offset(0_i32 as isize) as i32 != 0 {
-            name = expanded;
+    };
+    let expanded: Option<Vec<u8>> = if first == b'~' {
+        // SAFETY: `name_c.as_ptr()` is a valid NUL-terminated string;
+        // `tilde_expand` returns either null or a malloc'd NUL-terminated
+        // string that we copy out and then free exactly once (`free(NULL)`
+        // is a no-op).
+        unsafe {
+            let p = tilde_expand(ctx, name_c.as_ptr())?;
+            let owned = (!p.is_null()).then(|| ::std::ffi::CStr::from_ptr(p).to_bytes().to_vec());
+            free(p.cast());
+            owned
         }
-    }
-    // Strip leading `./` prefixes via the shared safe parser core; an empty
-    // result becomes `./`. `name.add(off)` stays inside the NUL-terminated
-    // buffer, so the tail it points at is still a valid C string.
-    let bytes = ::std::ffi::CStr::from_ptr(name).to_bytes();
-    let off = crate::parser::strip_dot_slash_prefix(bytes);
-    if off == bytes.len() {
-        name = b"./\0" as *const u8 as *const ::core::ffi::c_char;
     } else {
-        name = name.add(off);
-    }
-    let cp = strcache_add(ctx, name);
-    free(expanded as *mut ::core::ffi::c_void);
-    Ok(cp)
+        None
+    };
+    let name = match &expanded {
+        Some(e) if !e.is_empty() => e.as_slice(),
+        _ => name,
+    };
+    let off = crate::parser::strip_dot_slash_prefix(name);
+    let tail: &[u8] = if off == name.len() {
+        b"./"
+    } else {
+        &name[off..]
+    };
+    Ok(crate::strcache::strcache_intern(ctx, tail))
 }
 #[cfg(test)]
 mod expand_command_line_file_tests {
@@ -3636,7 +3643,7 @@ unsafe fn handle_non_switch_argument(
         if strcmp(arg, b".WAIT\0" as *const u8 as *const ::core::ffi::c_char) == 0 {
             return Ok(1);
         }
-        let fname_bytes = ::std::ffi::CStr::from_ptr(expand_command_line_file(ctx, arg)?)
+        let fname_bytes = expand_command_line_file(ctx, ::std::ffi::CStr::from_ptr(arg))?
             .to_bytes()
             .to_vec();
         let f = enter_file(ctx, &fname_bytes);
@@ -4064,11 +4071,7 @@ fn apply_value_switch(
                 *ctx.temp_stdin_name.borrow_mut() = Some(name.clone());
                 name
             } else {
-                // SAFETY: `expand_command_line_file` requires a valid
-                // NUL-terminated C string (`coptarg`, as above) and returns
-                // one.
-                unsafe { ::core::ffi::CStr::from_ptr(expand_command_line_file(ctx, coptarg)?) }
-                    .to_owned()
+                expand_command_line_file(ctx, &resolved)?.to_owned()
             };
             list.push(stored);
             if let Some(oc) = cs_origin {
@@ -7554,9 +7557,24 @@ mod decode_switches_error_paths {
     fn empty_file_name_is_an_error_not_an_exit() {
         let _ctx = install_default_exec_context_for_test();
         let ctx = ExecContext::default();
-        // SAFETY: `c""` is a valid NUL-terminated C string.
-        let r = unsafe { expand_command_line_file(&ctx, c"".as_ptr()) };
+        let r = expand_command_line_file(&ctx, c"");
         assert_eq!(r.err(), Some(BuildError::Failure));
+    }
+
+    #[test]
+    fn command_line_file_strips_dot_slash_prefixes() {
+        let _ctx = install_default_exec_context_for_test();
+        let ctx = ExecContext::default();
+        let cases: [(&::std::ffi::CStr, &::std::ffi::CStr); 5] = [
+            (c"foo", c"foo"),
+            (c"./foo", c"foo"),
+            (c".//.///foo/bar", c"foo/bar"),
+            (c"./", c"./"),
+            (c"././/", c"./"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(expand_command_line_file(&ctx, input), Ok(want), "{input:?}");
+        }
     }
 
     #[test]
