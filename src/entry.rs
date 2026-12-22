@@ -185,21 +185,41 @@ pub struct KillFields {
     pub si_pid: __pid_t,
     pub si_uid: __uid_t,
 }
+impl SigsetT {
+    /// The set holding exactly `sig`: what `sigemptyset` followed by
+    /// `sigaddset(set, sig)` produces on glibc (bit `sig - 1`, packed
+    /// little-end-first into `c_ulong` words). A signal number outside
+    /// `1..=64` — which `sigaddset` rejects with `EINVAL` — yields the empty
+    /// set.
+    fn only(sig: i32) -> Self {
+        let mut set = SigsetT { __val: [0; 16] };
+        let word_bits = usize::try_from(::core::ffi::c_ulong::BITS).ok();
+        let bit = sig
+            .checked_sub(1)
+            .and_then(|bit| usize::try_from(bit).ok())
+            .filter(|&bit| bit < 64);
+        if let (Some(bit), Some(word_bits)) = (bit, word_bits) {
+            let one: ::core::ffi::c_ulong = 1;
+            if let Some(word) = set.__val.get_mut(bit / word_bits) {
+                *word |= one << (bit % word_bits);
+            }
+        }
+        set
+    }
+}
 pub type SighandlerT = Option<unsafe extern "C" fn(i32) -> ()>;
+/// Kernel `struct sigaction`, handed to the real `sigaction(2)` and so kept
+/// `#[repr(C)]`. glibc overlays `sa_handler` and `sa_sigaction` in a union of
+/// two function pointers; only `sa_handler` is ever installed here, and any
+/// handler the kernel reports back is pointer-sized either way, so the field
+/// is a plain `SighandlerT` and reading it back needs no `unsafe`.
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct Sigaction {
-    pub __sigaction_handler: SigactionHandler,
+    pub sa_handler: SighandlerT,
     pub sa_mask: SigsetT,
     pub sa_flags: i32,
     pub sa_restorer: Option<unsafe extern "C" fn() -> ()>,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub union SigactionHandler {
-    pub sa_handler: SighandlerT,
-    pub sa_sigaction:
-        Option<unsafe extern "C" fn(i32, *mut SiginfoT, *mut ::core::ffi::c_void) -> ()>,
 }
 pub type CTypeMask = ::core::ffi::c_uint;
 pub const _ISalnum: CTypeMask = 8;
@@ -1375,29 +1395,28 @@ fn set_make_sync_syncout(ctx: &crate::execctx::ExecContext, value: ::core::ffi::
     ms.set_syncout(value & 1);
     ctx.make_sync.0.set(ms);
 }
-unsafe extern "C" fn bsd_signal(sig: i32, func: bsd_signal_ret_t) -> bsd_signal_ret_t {
-    let mut act: Sigaction = Sigaction {
-        __sigaction_handler: SigactionHandler { sa_handler: None },
+/// Install `func` for `sig` with BSD `signal` semantics — `SA_RESTART`, and
+/// `sig` itself blocked while the handler runs — and return the handler it
+/// replaced. Where C returned `SIG_ERR`, this returns the `sigaction` error.
+fn bsd_signal(sig: i32, func: SighandlerT) -> std::io::Result<SighandlerT> {
+    let act = Sigaction {
+        sa_handler: func,
+        sa_mask: SigsetT::only(sig),
+        sa_flags: SA_RESTART,
+        sa_restorer: None,
+    };
+    let mut oact = Sigaction {
+        sa_handler: None,
         sa_mask: SigsetT { __val: [0; 16] },
         sa_flags: 0,
         sa_restorer: None,
     };
-    let mut oact: Sigaction = Sigaction {
-        __sigaction_handler: SigactionHandler { sa_handler: None },
-        sa_mask: SigsetT { __val: [0; 16] },
-        sa_flags: 0,
-        sa_restorer: None,
-    };
-    act.__sigaction_handler.sa_handler = func as SighandlerT;
-    act.sa_flags = SA_RESTART;
-    sigemptyset(&raw mut act.sa_mask);
-    sigaddset(&raw mut act.sa_mask, sig);
-    if sigaction(sig, &raw mut act, &raw mut oact) != 0 {
-        return ::core::mem::transmute::<::libc::intptr_t, bsd_signal_ret_t>(
-            -1_i32 as ::libc::intptr_t,
-        );
+    // SAFETY: `act` and `oact` are live, `#[repr(C)]` `struct sigaction`s
+    // for the whole call; `sigaction` only reads `act` and only writes `oact`.
+    if unsafe { sigaction(sig, &raw const act, &raw mut oact) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    oact.__sigaction_handler.sa_handler as bsd_signal_ret_t
+    Ok(oact.sa_handler)
 }
 fn signal_handler_addr(handler: bsd_signal_ret_t) -> usize {
     handler.map_or(0, |handler| handler as usize)
@@ -1412,8 +1431,10 @@ unsafe fn install_fatal_signal(ctx: &crate::execctx::ExecContext, sig: i32) {
         sig,
         Some(fatal_error_signal as unsafe extern "C" fn(i32) -> ()),
     );
-    if signal_handler_addr(old_handler) == 1 {
-        bsd_signal(sig, sig_ign_handler());
+    // A failed install (C's `SIG_ERR`) is not `SIG_IGN`, so it falls through
+    // to recording the signal, as in C.
+    if old_handler.is_ok_and(|handler| signal_handler_addr(handler) == 1) {
+        let _ = bsd_signal(sig, sig_ign_handler());
     } else {
         let mut set = ctx.fatal_signal_set.0.get();
         sigaddset(&raw mut set, sig);
@@ -1603,6 +1624,9 @@ mod expand_command_line_file_tests {
 ///
 /// C-style API operating on raw pointers inherited from the c2rust
 /// translation; all pointer arguments must be valid for the call.
+///
+/// Registered with `sigaction` (via `bsd_signal`) as the `SIGUSR1` handler,
+/// so it must be a C-ABI function.
 pub unsafe extern "C" fn debug_signal_handler(mut _sig: i32) {
     // Real kernel-invoked signal handler: it cannot take an `&ExecContext`
     // parameter, so it reaches `main_0`'s live context through the `CTX_PTR`
@@ -2048,7 +2072,7 @@ pub unsafe fn main_0(
     install_fatal_signal(&ctx, 15);
     install_fatal_signal(&ctx, 24);
     install_fatal_signal(&ctx, 25);
-    bsd_signal(SIGCHLD, SIG_DFL);
+    let _ = bsd_signal(SIGCHLD, SIG_DFL);
     crate::output::output_init(&ctx, ::core::ptr::null_mut::<output>());
     if (*argv.offset(0_i32 as isize)).is_null() {
         let fresh33 = &mut (*argv.offset(0_i32 as isize));
@@ -2629,7 +2653,7 @@ pub unsafe fn main_0(
             guard.last_mtime = mtime;
         }
     }
-    bsd_signal(
+    let _ = bsd_signal(
         SIGCHLD,
         Some(child_handler as unsafe extern "C" fn(i32) -> ()),
     );
@@ -2647,7 +2671,7 @@ pub unsafe fn main_0(
             b"sigprocmask(SIG_SETMASK, SIGCHLD)\0" as *const u8 as *const ::core::ffi::c_char,
         ));
     }
-    bsd_signal(
+    let _ = bsd_signal(
         SIGUSR1,
         Some(debug_signal_handler as unsafe extern "C" fn(i32) -> ()),
     );
@@ -7620,5 +7644,147 @@ mod close_stdout_tests {
             close_stdout_message(true, custom).as_deref(),
             Some(&b"write error: stdout: Input/output error\n\0"[..])
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bsd_signal_tests {
+    use super::{
+        SA_RESTART, Sigaction, SighandlerT, SiginfoT, SigsetT, bsd_signal, sigaction, sigaddset,
+        sigemptyset, signal_handler_addr,
+    };
+
+    /// The pre-cleanup `struct sigaction` layout, with glibc's handler union,
+    /// kept so the oracle below can stay verbatim.
+    #[derive(Copy, Clone)]
+    #[repr(C)]
+    struct OracleSigaction {
+        __sigaction_handler: SigactionHandler,
+        sa_mask: SigsetT,
+        sa_flags: i32,
+        sa_restorer: Option<unsafe extern "C" fn() -> ()>,
+    }
+    #[derive(Copy, Clone)]
+    #[repr(C)]
+    union SigactionHandler {
+        sa_handler: SighandlerT,
+        sa_sigaction:
+            Option<unsafe extern "C" fn(i32, *mut SiginfoT, *mut ::core::ffi::c_void) -> ()>,
+    }
+    /// The real `sigaction`, taking the union-bearing layout the oracle uses
+    /// (identical in size and field offsets to `Sigaction`).
+    unsafe fn oracle_sigaction(
+        sig: i32,
+        act: *const OracleSigaction,
+        oact: *mut OracleSigaction,
+    ) -> i32 {
+        sigaction(sig, act.cast(), oact.cast())
+    }
+
+    /// The pre-cleanup `bsd_signal`, kept verbatim (modulo the layout copy
+    /// above) as a differential oracle.
+    unsafe fn bsd_signal_unsafe_oracle(sig: i32, func: SighandlerT) -> SighandlerT {
+        let mut act: OracleSigaction = OracleSigaction {
+            __sigaction_handler: SigactionHandler { sa_handler: None },
+            sa_mask: SigsetT { __val: [0; 16] },
+            sa_flags: 0,
+            sa_restorer: None,
+        };
+        let mut oact: OracleSigaction = OracleSigaction {
+            __sigaction_handler: SigactionHandler { sa_handler: None },
+            sa_mask: SigsetT { __val: [0; 16] },
+            sa_flags: 0,
+            sa_restorer: None,
+        };
+        act.__sigaction_handler.sa_handler = func as SighandlerT;
+        act.sa_flags = SA_RESTART;
+        sigemptyset(&raw mut act.sa_mask);
+        sigaddset(&raw mut act.sa_mask, sig);
+        if oracle_sigaction(sig, &raw mut act, &raw mut oact) != 0 {
+            return ::core::mem::transmute::<::libc::intptr_t, SighandlerT>(
+                -1_i32 as ::libc::intptr_t,
+            );
+        }
+        oact.__sigaction_handler.sa_handler as SighandlerT
+    }
+
+    /// Test handler only ever installed (never delivered); `sigaction`
+    /// stores its address, so it must be a C-ABI function.
+    extern "C" fn handler_a(_sig: i32) {}
+    /// Second test handler, distinguishable from `handler_a` by address;
+    /// installed with `sigaction`, so it must be a C-ABI function.
+    extern "C" fn handler_b(_sig: i32) {}
+    const HANDLER_A: SighandlerT = Some(handler_a);
+    const HANDLER_B: SighandlerT = Some(handler_b);
+
+    fn installed(sig: i32) -> Sigaction {
+        let mut q = Sigaction {
+            sa_handler: None,
+            sa_mask: SigsetT { __val: [0; 16] },
+            sa_flags: 0,
+            sa_restorer: None,
+        };
+        assert_eq!(unsafe { sigaction(sig, std::ptr::null(), &mut q) }, 0);
+        q
+    }
+
+    /// `SigsetT::only` builds the same mask as `sigemptyset` + `sigaddset`
+    /// for every signal glibc accepts and for out-of-range numbers. (32 and
+    /// 33 are glibc-internal: `sigaddset` refuses them, and so does
+    /// `sigaction`, so the mask built for them is never used.)
+    #[test]
+    fn only_matches_libc_sigaddset() {
+        for sig in (-1..=66).filter(|sig| !matches!(sig, 32 | 33)) {
+            let mut expected = SigsetT { __val: [0; 16] };
+            unsafe {
+                sigemptyset(&raw mut expected);
+                sigaddset(&raw mut expected, sig);
+            }
+            assert_eq!(SigsetT::only(sig).__val, expected.__val, "signal {sig}");
+        }
+    }
+
+    /// Installing through the safe `bsd_signal` and through the oracle leaves
+    /// the same disposition behind and reports the same previous handler.
+    #[test]
+    fn bsd_signal_matches_oracle() {
+        let sig = libc::SIGUSR2;
+        let original = unsafe { bsd_signal_unsafe_oracle(sig, HANDLER_A) };
+        let via_oracle = installed(sig);
+
+        let prev = bsd_signal(sig, HANDLER_B).expect("SIGUSR2 is installable");
+        assert_eq!(signal_handler_addr(prev), signal_handler_addr(HANDLER_A));
+        let via_safe = installed(sig);
+        assert_eq!(
+            signal_handler_addr(via_safe.sa_handler),
+            signal_handler_addr(HANDLER_B)
+        );
+        // Only the first 64 signal bits come from the kernel; the libc may
+        // copy stale stack bytes into the rest of the reported mask.
+        let kernel_words = 64 / usize::try_from(::core::ffi::c_ulong::BITS).unwrap();
+        assert_eq!(
+            via_safe.sa_mask.__val[..kernel_words],
+            via_oracle.sa_mask.__val[..kernel_words]
+        );
+        assert_eq!(
+            via_safe.sa_mask.__val[..kernel_words],
+            SigsetT::only(sig).__val[..kernel_words]
+        );
+        assert_eq!(via_safe.sa_flags, via_oracle.sa_flags);
+
+        let prev = unsafe { bsd_signal_unsafe_oracle(sig, original) };
+        assert_eq!(signal_handler_addr(prev), signal_handler_addr(HANDLER_B));
+    }
+
+    /// Where the oracle returned `SIG_ERR`, the safe version returns the
+    /// `sigaction` error instead.
+    #[test]
+    fn bsd_signal_reports_errors() {
+        for sig in [0, libc::SIGKILL, libc::SIGSTOP, 65] {
+            let oracle = unsafe { bsd_signal_unsafe_oracle(sig, HANDLER_A) };
+            assert_eq!(signal_handler_addr(oracle), usize::MAX, "signal {sig}");
+            let err = bsd_signal(sig, HANDLER_A).expect_err("sigaction must refuse");
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "signal {sig}");
+        }
     }
 }
