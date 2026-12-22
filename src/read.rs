@@ -144,9 +144,10 @@ use {
         posixos::fd_noinherit,
         rule::create_pattern_rule,
         variable::{
-            assign_variable_definition, create_pattern_var, define_variable_in_set,
-            do_variable_definition, initialize_file_variables, lookup_variable,
-            parse_variable_definition, try_variable_definition, undefine_variable_in_set,
+            VariableAssignment, assign_variable_definition, create_pattern_var,
+            define_variable_in_set, do_variable_definition, initialize_file_variables,
+            lookup_variable, parse_variable_definition, try_variable_definition,
+            undefine_variable_in_set,
         },
         vpath::construct_vpath_list,
     },
@@ -651,10 +652,12 @@ unsafe fn eval_makefile(
         &raw mut ebuf.floc,
         b"MAKEFILE_LIST\0" as *const u8 as *const ::core::ffi::c_char,
         filename,
-        o_file,
-        f_append_value,
-        0,
-        s_global,
+        VariableAssignment {
+            origin: o_file,
+            flavor: f_append_value,
+            conditional: false,
+            scope: s_global,
+        },
     )?;
     ebuf.size = 200;
     ebuf.bufstart = xmalloc(ebuf.size) as *mut ::core::ffi::c_char;
@@ -2213,10 +2216,12 @@ unsafe fn do_define(
         &raw mut defstart,
         name,
         definition,
-        origin,
-        var.flavor(),
-        var.conditional() as i32,
-        s_global,
+        VariableAssignment {
+            origin,
+            flavor: var.flavor(),
+            conditional: var.conditional() != 0,
+            scope: s_global,
+        },
     );
     free(n as *mut ::core::ffi::c_void);
     defined
