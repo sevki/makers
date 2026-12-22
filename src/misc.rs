@@ -6,16 +6,16 @@
 //! runner) are still C-shaped.
 
 #[cfg(target_family = "wasm")]
-use crate::compat::{getpid, mkstemp, stpcpy, umask};
+use crate::compat::{getpid, mkstemp, umask};
 use ::core::{
     ffi::{c_char, c_longlong, c_uint, c_ulonglong, c_void},
     ptr::{null, null_mut},
 };
 #[cfg(unix)]
-use libc::{getpid, mkstemp, stpcpy, umask};
+use libc::{getpid, mkstemp, umask};
 
 use libc::{
-    __errno_location, EINTR, calloc, free, getenv, malloc, realloc, sleep, sprintf, strcpy, strdup,
+    __errno_location, EINTR, calloc, free, getenv, malloc, realloc, sleep, sprintf, strdup,
     strerror, strlen, strndup,
 };
 
@@ -713,21 +713,21 @@ pub unsafe fn get_tmpdir(ctx: &crate::execctx::ExecContext) -> ::std::ffi::CStri
     dir
 }
 
-/// Build an `xmalloc`'d mkstemp template `<tmpdir>/GmXXXXXX`.
-/// # Safety
-/// Must run single-threaded (uses `get_tmpdir`); caller frees the result.
-pub unsafe fn get_tmptemplate(ctx: &crate::execctx::ExecContext) -> *mut c_char {
-    let tmpdir = get_tmpdir(ctx);
-
-    let template =
-        xmalloc(tmpdir.count_bytes() + DEFAULT_TMPFILE.to_bytes().len() + 2) as *mut c_char;
-    let mut cp = stpcpy(template, tmpdir.as_ptr());
-    if !stop_set(*cp.sub(1), MAP_DIRSEP) {
-        *cp = '/' as c_char;
-        cp = cp.add(1);
+/// Build the mkstemp template `<tmpdir>/GmXXXXXX`, joining with `/` unless
+/// the temporary directory already ends in a directory separator.
+pub fn get_tmptemplate(ctx: &crate::execctx::ExecContext) -> ::std::ffi::CString {
+    // SAFETY: `get_tmpdir` only reads the environment and `ctx`'s cache; the
+    // caller's `ExecContext` is borrowed for this single-threaded call.
+    let mut template = unsafe { get_tmpdir(ctx) }.into_bytes();
+    let ends_in_sep = template
+        .last()
+        .is_some_and(|&c| stop_set(c_char::from_ne_bytes([c]), MAP_DIRSEP));
+    if !ends_in_sep {
+        template.push(b'/');
     }
-    strcpy(cp, DEFAULT_TMPFILE.as_ptr());
-    template
+    template.extend_from_slice(DEFAULT_TMPFILE.to_bytes());
+    ::std::ffi::CString::new(template)
+        .expect("a C-string directory plus a literal file name has no interior NUL")
 }
 
 /// Create a temporary file and return its file descriptor, or -1 on failure
@@ -753,7 +753,9 @@ pub unsafe fn get_tmptemplate(ctx: &crate::execctx::ExecContext) -> *mut c_char 
 pub unsafe fn open_named_tmpfd(ctx: &crate::execctx::ExecContext) -> (i32, *mut c_char) {
     // Make sure the temporary file is never readable by other users.
     let mask: mode_t = umask(0o77);
-    let tmpnm = get_tmptemplate(ctx);
+    // `mkstemp` rewrites the template in place and the caller frees the name,
+    // so hand it an `xmalloc`'d copy.
+    let tmpnm = xstrdup(get_tmptemplate(ctx).as_ptr());
     let mut fd: i32;
     loop {
         fd = mkstemp(tmpnm);
@@ -905,9 +907,10 @@ mod bufio_tests {
 /// `TMPDIR` too.
 #[cfg(test)]
 mod tmpdir_tests {
-    use super::{get_tmpdir, get_tmptemplate};
+    use super::{DEFAULT_TMPFILE, MAP_DIRSEP, get_tmpdir, get_tmptemplate, stop_set, xmalloc};
     use crate::execctx::ExecContext;
-    use ::core::ffi::CStr;
+    use ::core::ffi::{CStr, c_char};
+    use libc::{stpcpy, strcpy};
 
     /// The algorithm `get_tmpdir` replaced, restated over `std`: the first of
     /// `$MAKE_TMPDIR`/`$TMPDIR` that is non-empty and names a directory, else
@@ -943,17 +946,45 @@ mod tmpdir_tests {
         *ctx.tmpdir.borrow_mut() = Some(c"/cached".to_owned());
         assert_eq!(unsafe { get_tmpdir(&ctx) }.as_c_str(), c"/cached");
 
-        // SAFETY: `get_tmptemplate` returns an `xmalloc`'d NUL-terminated
-        // string; it is read once and freed. (A trailing-'/' directory is not
-        // exercised: whether it is joined without a second '/' depends on the
-        // process-global `MAP_DIRSEP` stopchar map, which other tests set up.)
-        unsafe {
-            let template = get_tmptemplate(&ctx);
-            assert_eq!(
-                CStr::from_ptr(template).to_str().unwrap(),
-                "/cached/GmXXXXXX"
-            );
-            ::libc::free(template as *mut ::core::ffi::c_void);
+        // (A trailing-'/' directory is not pinned to one answer here: whether
+        // it is joined without a second '/' depends on the process-global
+        // `MAP_DIRSEP` stopchar map, which other tests set up. The oracle
+        // test below compares both versions against the same map instead.)
+        assert_eq!(get_tmptemplate(&ctx).as_c_str(), c"/cached/GmXXXXXX");
+    }
+
+    /// The c2rust `get_tmptemplate`, preserved verbatim as a differential
+    /// oracle for the safe rewrite.
+    unsafe fn get_tmptemplate_unsafe_oracle(ctx: &ExecContext) -> *mut c_char {
+        let tmpdir = get_tmpdir(ctx);
+
+        let template =
+            xmalloc(tmpdir.count_bytes() + DEFAULT_TMPFILE.to_bytes().len() + 2) as *mut c_char;
+        let mut cp = stpcpy(template, tmpdir.as_ptr());
+        if !stop_set(*cp.sub(1), MAP_DIRSEP) {
+            *cp = '/' as c_char;
+            cp = cp.add(1);
+        }
+        strcpy(cp, DEFAULT_TMPFILE.as_ptr());
+        template
+    }
+
+    #[test]
+    fn safe_template_matches_the_unsafe_oracle() {
+        for dir in [c"/cached", c"/cached/", c"/", c"rel/dir", c"/tmp"] {
+            let ctx = ExecContext::default();
+            *ctx.tmpdir.borrow_mut() = Some(dir.to_owned());
+            let safe = get_tmptemplate(&ctx);
+            // SAFETY: the oracle returns an `xmalloc`'d NUL-terminated string
+            // for a non-empty directory; it is copied out once and freed.
+            let oracle = unsafe {
+                let p = get_tmptemplate_unsafe_oracle(&ctx);
+                let owned = CStr::from_ptr(p).to_owned();
+                ::libc::free(p.cast());
+                owned
+            };
+            assert_eq!(safe, oracle, "template for {dir:?}");
+            assert!(safe.to_bytes().ends_with(b"GmXXXXXX"));
         }
     }
 
