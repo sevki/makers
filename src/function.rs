@@ -3298,55 +3298,135 @@ unsafe fn func_error(
     argv: *mut *mut ::core::ffi::c_char,
     funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    // Classify the diagnostic function (`error`/`warning`/`info`) through the
-    // typed AST layer instead of switching on the raw first byte of the name.
-    let logfn =
-        crate::parser::LogFunction::from_funcname(::std::ffi::CStr::from_ptr(funcname).to_bytes());
-    match logfn {
-        Some(crate::parser::LogFunction::Error) => {
-            return Err(fatal_err(
-                ctx,
-                ctx.reading_file.0.get(),
-                strlen(*argv.offset(0_i32 as isize)) as size_t,
-                b"%s\0" as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str(
-                    (*argv.offset(0_i32 as isize)) as *const ::core::ffi::c_char,
-                )],
-            ));
-        }
-        Some(crate::parser::LogFunction::Warning) => {
+    use crate::parser::LogFunction;
+    // The dispatcher passes a NUL-terminated `funcname` and an `argv` holding
+    // at least one NUL-terminated argument (`error`/`warning`/`info` all have
+    // min = max = 1); borrow both once as `CStr` so lengths come from the
+    // slice instead of repeated `strlen` walks.
+    let name = ::core::ffi::CStr::from_ptr(funcname);
+    let arg = ::core::ffi::CStr::from_ptr(*argv);
+    // Classify the diagnostic function through the typed AST layer instead of
+    // switching on the raw first byte of the name.
+    match LogFunction::from_funcname(name.to_bytes()) {
+        Some(LogFunction::Error) => Err(fatal_err(
+            ctx,
+            ctx.reading_file.0.get(),
+            arg.to_bytes().len(),
+            c"%s".as_ptr(),
+            &[FmtArg::Str(arg.as_ptr())],
+        )),
+        Some(LogFunction::Warning) => {
             error(
                 ctx,
                 ctx.reading_file.0.get(),
-                strlen(*argv.offset(0_i32 as isize)) as size_t,
-                b"%s\0" as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str(
-                    (*argv.offset(0_i32 as isize)) as *const ::core::ffi::c_char,
-                )],
+                arg.to_bytes().len(),
+                c"%s".as_ptr(),
+                &[FmtArg::Str(arg.as_ptr())],
             );
+            Ok(o)
         }
-        Some(crate::parser::LogFunction::Info) => {
-            // $(info ...): build "<arg>\n\0" in an owned buffer instead of a
-            // malloc/memcpy/free sequence.
-            let src = *argv.offset(0_i32 as isize);
-            let len = strlen(src) as usize;
-            let mut msg = Vec::<u8>::with_capacity(len + 2);
-            msg.extend_from_slice(::core::slice::from_raw_parts(src as *const u8, len));
-            msg.push(b'\n');
-            msg.push(0);
-            outputs(ctx, 0, msg.as_ptr() as *const ::core::ffi::c_char);
+        Some(LogFunction::Info) => {
+            // $(info ...): "<arg>\n" on stdout, built in an owned,
+            // NUL-terminated buffer for `outputs`.
+            let mut msg = Vec::with_capacity(arg.to_bytes().len() + 2);
+            msg.extend_from_slice(arg.to_bytes());
+            msg.extend_from_slice(b"\n\0");
+            outputs(ctx, 0, msg.as_ptr().cast());
+            Ok(o)
         }
-        _ => {
-            return Err(fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                strlen(funcname) as size_t,
-                b"INTERNAL: func_error: '%s'\0" as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str((funcname) as *const ::core::ffi::c_char)],
-            ));
+        None => Err(fatal_err(
+            ctx,
+            ctx.expanding_var_floc(),
+            name.to_bytes().len(),
+            c"INTERNAL: func_error: '%s'".as_ptr(),
+            &[FmtArg::Str(name.as_ptr())],
+        )),
+    }
+}
+#[cfg(test)]
+mod func_error_tests {
+    use super::*;
+
+    /// The pre-cleanup c2rust body, kept verbatim as a differential oracle.
+    unsafe fn func_error_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        o: *mut ::core::ffi::c_char,
+        argv: *mut *mut ::core::ffi::c_char,
+        funcname: *const ::core::ffi::c_char,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        let logfn = crate::parser::LogFunction::from_funcname(
+            ::std::ffi::CStr::from_ptr(funcname).to_bytes(),
+        );
+        match logfn {
+            Some(crate::parser::LogFunction::Error) => {
+                return Err(fatal_err(
+                    ctx,
+                    ctx.reading_file.0.get(),
+                    strlen(*argv.offset(0_i32 as isize)) as size_t,
+                    b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[FmtArg::Str(
+                        (*argv.offset(0_i32 as isize)) as *const ::core::ffi::c_char,
+                    )],
+                ));
+            }
+            Some(crate::parser::LogFunction::Warning) => {
+                error(
+                    ctx,
+                    ctx.reading_file.0.get(),
+                    strlen(*argv.offset(0_i32 as isize)) as size_t,
+                    b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[FmtArg::Str(
+                        (*argv.offset(0_i32 as isize)) as *const ::core::ffi::c_char,
+                    )],
+                );
+            }
+            Some(crate::parser::LogFunction::Info) => {
+                let src = *argv.offset(0_i32 as isize);
+                let len = strlen(src) as usize;
+                let mut msg = Vec::<u8>::with_capacity(len + 2);
+                msg.extend_from_slice(::core::slice::from_raw_parts(src as *const u8, len));
+                msg.push(b'\n');
+                msg.push(0);
+                outputs(ctx, 0, msg.as_ptr() as *const ::core::ffi::c_char);
+            }
+            _ => {
+                return Err(fatal_err(
+                    ctx,
+                    ctx.expanding_var_floc(),
+                    strlen(funcname) as size_t,
+                    b"INTERNAL: func_error: '%s'\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[FmtArg::Str((funcname) as *const ::core::ffi::c_char)],
+                ));
+            }
+        }
+        Ok(o)
+    }
+
+    /// The non-fatal arms (`warning`, `info`) print and hand back the output
+    /// cursor unchanged; the safe and oracle bodies must agree on that for
+    /// every argument shape. (The fatal arms run `die_cleanup`, which a unit
+    /// test must not trigger; the fixtures cover them against the C oracle.)
+    #[test]
+    fn func_error_matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        let mut buf = [0 as ::core::ffi::c_char; 4];
+        let o = buf.as_mut_ptr();
+        for name in [c"warning", c"info"] {
+            for arg in [c"", c"msg", c"two words", c"tab\there"] {
+                let mut argv = [arg.as_ptr().cast_mut(), ::core::ptr::null_mut()];
+                // SAFETY: `argv` holds one valid NUL-terminated argument and
+                // `name` is a NUL-terminated `error`/`warning`/`info` name.
+                let (got, want) = unsafe {
+                    (
+                        func_error(&ctx, o, argv.as_mut_ptr(), name.as_ptr()),
+                        func_error_unsafe_oracle(&ctx, o, argv.as_mut_ptr(), name.as_ptr()),
+                    )
+                };
+                assert_eq!(got.ok(), Some(o), "{name:?} {arg:?}");
+                assert_eq!(want.ok(), Some(o), "{name:?} {arg:?}");
+            }
         }
     }
-    Ok(o)
 }
 /// Alphabetically sort the whitespace-separated words of `bytes`, drop
 /// duplicates, and rejoin single-space-separated — the transformation
