@@ -2990,7 +2990,7 @@ unsafe fn record_files(
         are_also_makes,
         pattern,
         pattern_percent,
-        mut depstr,
+        depstr,
         cmds_started,
         commands,
         commands_idx,
@@ -3045,7 +3045,7 @@ unsafe fn record_files(
     // Build the prerequisite list as an owned `Vec<DepNode>`.
     let mut deps: Vec<crate::dep::DepNode> = Vec::new();
     if !depstr.is_null() {
-        depstr = unescape_char(depstr, ':' as i32);
+        unescape_char(depstr, b':');
         if second_expansion(ctx)
             && crate::parser::prereq_needs_second_expansion(
                 ::std::ffi::CStr::from_ptr(depstr).to_bytes(),
@@ -3481,18 +3481,21 @@ unsafe fn find_char_unquote(
     crate::parser::find_char_unquote_idx(buf, stop)
         .map_or(::core::ptr::null_mut(), |i| buf[i..].as_mut_ptr().cast())
 }
-unsafe extern "C" fn unescape_char(
-    string: *mut ::core::ffi::c_char,
-    c: i32,
-) -> *mut ::core::ffi::c_char {
-    let len = ::std::ffi::CStr::from_ptr(string).to_bytes().len();
-    // The pure routine reads the bytes and returns the (never longer)
-    // unescaped result; write it back in place over the original buffer.
-    let out = crate::parser::unescape_char(::std::ffi::CStr::from_ptr(string).to_bytes(), c as u8);
-    let buf = ::core::slice::from_raw_parts_mut(string as *mut u8, len + 1);
+/// Remove one level of `\` escaping in front of `c` in the NUL-terminated
+/// `string`, rewriting it in place.
+///
+/// # Safety
+///
+/// `string` must point to a valid, writable, NUL-terminated buffer that is
+/// not aliased by any live reference for the duration of the call.
+unsafe fn unescape_char(string: *mut ::core::ffi::c_char, c: u8) {
+    let len = ::std::ffi::CStr::from_ptr(string).count_bytes();
+    // Cover the string plus its NUL terminator. The pure routine returns a
+    // result that is never longer than its input, so it fits back in place.
+    let buf = ::core::slice::from_raw_parts_mut(string.cast::<u8>(), len + 1);
+    let out = crate::parser::unescape_char(&buf[..len], c);
     buf[..out.len()].copy_from_slice(&out);
     buf[out.len()] = 0;
-    string
 }
 /// # Safety
 ///
@@ -4106,6 +4109,52 @@ mod vpath_pattern_token_unsafe_oracle {
                 oracle.as_slice(),
                 "vpath_pattern_token mismatch for {token:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod unescape_char_unsafe_oracle {
+    use super::unescape_char;
+
+    /// The previous in-place wrapper, preserved verbatim (minus `extern "C"`)
+    /// as a differential oracle for [`super::unescape_char`].
+    unsafe fn unescape_char_unsafe_oracle(
+        string: *mut ::core::ffi::c_char,
+        c: i32,
+    ) -> *mut ::core::ffi::c_char {
+        let len = ::std::ffi::CStr::from_ptr(string).to_bytes().len();
+        let out =
+            crate::parser::unescape_char(::std::ffi::CStr::from_ptr(string).to_bytes(), c as u8);
+        let buf = ::core::slice::from_raw_parts_mut(string as *mut u8, len + 1);
+        buf[..out.len()].copy_from_slice(&out);
+        buf[out.len()] = 0;
+        string
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"a b c",
+            b"a\\:b",
+            b"a\\\\:b",
+            b"a\\\\\\:b",
+            b"\\",
+            b"trailing\\\\",
+            b"x\\y\\:z",
+            b"\\:\\:\\:",
+            b"::",
+        ];
+        for &case in cases {
+            let mut new = case.to_vec();
+            new.push(0);
+            let mut old = new.clone();
+            unsafe { unescape_char(new.as_mut_ptr().cast(), b':') };
+            let ret =
+                unsafe { unescape_char_unsafe_oracle(old.as_mut_ptr().cast(), i32::from(b':')) };
+            assert_eq!(ret, old.as_mut_ptr().cast());
+            assert_eq!(new, old, "case {case:?}");
         }
     }
 }
