@@ -1,0 +1,6 @@
+# run output: results, traces, diffs per variant
+/v[0-9]*/
+/dry/
+/pilot/
+/selftest_*/
+__pycache__/

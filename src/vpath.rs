@@ -21,7 +21,7 @@ use crate::{
     function::pattern_matches,
     misc::xmalloc,
     read::find_percent,
-    strcache::{strcache_add, strcache_add_len},
+    strcache::{strcache_add, strcache_add_len, strcache_intern},
 };
 
 /// Character-class bits in `stopchar_map` (see `makeint.h`).
@@ -474,14 +474,14 @@ mod gpath_search_unsafe_oracle {
 /// Search the given `Vpath` list for a directory where `file` exists. If it
 /// is found, return the cached full pathname, storing the file's modtime
 /// into `*mtime_ptr` (when non-null) and the index of the matching search
-/// path into `*path_index` (when non-null). Returns null if not found.
+/// path into `*path_index` (when non-null). Returns `None` if not found.
 unsafe fn selective_vpath_search(
     ctx: &crate::execctx::ExecContext,
     path: *mut Vpath,
     file: *const c_char,
     mut mtime_ptr: *mut uintmax_t,
     path_index: *mut c_uint,
-) -> Result<*const c_char, crate::build_result::BuildError> {
+) -> Result<Option<&'static CStr>, crate::build_result::BuildError> {
     let maxvpath = (*path).maxlen;
 
     // If and only if *FILE is NOT a target, accept prospective files that
@@ -595,11 +595,11 @@ unsafe fn selective_vpath_search(
             if let Some(slot) = path_index.as_mut() {
                 *slot = i as c_uint;
             }
-            return Ok(strcache_add_len(ctx, name, (p + 1 + flen) as size_t));
+            return Ok(Some(strcache_intern(ctx, &name_buf[..p + 1 + flen])));
         }
     }
 
-    Ok(null())
+    Ok(None)
 }
 
 /// Compose `"<entry>[/<dirprefix>]/<filename>\0"` into `name_buf` and return the
@@ -636,7 +636,7 @@ fn lay_down_vpath_name(
 /// Search the VPATH list whose pattern matches `file` for a directory where
 /// `file` exists. On success returns the cached full pathname and fills
 /// `*mtime_ptr`, `*vpath_index`, and `*path_index` as for
-/// [`selective_vpath_search`]; returns null if not found.
+/// [`selective_vpath_search`]; returns `None` if not found.
 ///
 /// # Safety
 /// `file` must be a valid nul-terminated string; `mtime_ptr`, `vpath_index`,
@@ -648,7 +648,7 @@ pub unsafe fn vpath_search(
     mtime_ptr: *mut uintmax_t,
     vpath_index: *mut c_uint,
     path_index: *mut c_uint,
-) -> Result<*const c_char, crate::build_result::BuildError> {
+) -> Result<Option<&'static CStr>, crate::build_result::BuildError> {
     // Absolute names need no vpath search.
     let file_ref = file
         .as_ref()
@@ -656,7 +656,7 @@ pub unsafe fn vpath_search(
     let vpaths = ctx.vpaths.0.get();
     let general_vpath = ctx.general_vpath.0.get();
     if *file_ref == '/' as c_char || (vpaths.is_null() && general_vpath.is_null()) {
-        return Ok(null());
+        return Ok(None);
     }
 
     if !vpath_index.is_null() {
@@ -672,9 +672,8 @@ pub unsafe fn vpath_search(
     let mut v = vpaths;
     while !v.is_null() {
         if pattern_matches((*v).pattern, (*v).percent, file) != 0 {
-            let p = selective_vpath_search(ctx, v, file, mtime_ptr, path_index)?;
-            if !p.is_null() {
-                return Ok(p);
+            if let Some(p) = selective_vpath_search(ctx, v, file, mtime_ptr, path_index)? {
+                return Ok(Some(p));
             }
         }
         if !vpath_index.is_null() {
@@ -684,13 +683,10 @@ pub unsafe fn vpath_search(
     }
 
     if !general_vpath.is_null() {
-        let p = selective_vpath_search(ctx, general_vpath, file, mtime_ptr, path_index)?;
-        if !p.is_null() {
-            return Ok(p);
-        }
+        return selective_vpath_search(ctx, general_vpath, file, mtime_ptr, path_index);
     }
 
-    Ok(null())
+    Ok(None)
 }
 
 /// Print the data base of VPATH search paths.

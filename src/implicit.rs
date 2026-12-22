@@ -165,21 +165,16 @@ fn vpath_lookup(
     buf.push(0);
     // SAFETY: NUL-terminated name; the out-params are all null (we only want the
     // resolved name). `vpath_search` is name-based.
-    let p = unsafe {
+    let found = unsafe {
         vpath_search(
             ctx,
             buf.as_ptr().cast(),
-            ::core::ptr::null_mut::<uintmax_t>(),
-            ::core::ptr::null_mut::<::core::ffi::c_uint>(),
-            ::core::ptr::null_mut::<::core::ffi::c_uint>(),
+            ::core::ptr::null_mut(),
+            ::core::ptr::null_mut(),
+            ::core::ptr::null_mut(),
         )
     }?;
-    Ok(if p.is_null() {
-        None
-    } else {
-        // SAFETY: non-null NUL-terminated string from vpath_search.
-        Some(unsafe { ::core::ffi::CStr::from_ptr(p).to_bytes().to_vec() })
-    })
+    Ok(found.map(|name| name.to_bytes().to_vec()))
 }
 
 /// Search the implicit-rule database for a rule that can build `file`,
@@ -330,6 +325,12 @@ pub fn pattern_search(
     recursions: u32,
     allow_compat_rules: i32,
 ) -> Result<bool, crate::build_result::BuildError> {
+    let params = SearchParams {
+        file,
+        archive,
+        recursions,
+        allow_compat_rules,
+    };
     // The full target name, and the matching slice (inside the parens for an
     // archive member reference).
     let full_name = file_name(ctx, file);
@@ -452,16 +453,7 @@ pub fn pattern_search(
     }
 
     if tryrules.is_empty() {
-        return finish_no_rule(
-            ctx,
-            depth,
-            &full_name,
-            found_compat_rule,
-            file,
-            archive,
-            recursions,
-            allow_compat_rules,
-        );
+        return finish_no_rule(ctx, depth, &full_name, found_compat_rule, params);
     }
 
     // Shortest-stem (most specific) candidates first, stable by order.
@@ -606,17 +598,14 @@ pub fn pattern_search(
                         ctx,
                         file,
                         dep,
-                        &name,
-                        stem_off,
-                        stemlen,
-                        check_lastslash,
-                        pathlen,
                         &stem_str,
-                        &pathdir,
+                        check_lastslash.then_some(pathdir.as_slice()),
                         &mut order_only,
-                        &mut deps_found,
                         &mut file_vars_initialized,
                     )?;
+                    for _ in &expanded {
+                        deps_found = deps_found.wrapping_add(1);
+                    }
                 }
                 if deps_found > max_deps {
                     let new_max = ctx.max_pattern_deps.get().max(deps_found);
@@ -775,16 +764,7 @@ pub fn pattern_search(
     }
 
     if !matched {
-        return finish_no_rule(
-            ctx,
-            depth,
-            &full_name,
-            found_compat_rule,
-            file,
-            archive,
-            recursions,
-            allow_compat_rules,
-        );
+        return finish_no_rule(ctx, depth, &full_name, found_compat_rule, params);
     }
 
     let found = found_rule_idx.expect("matched implies a found rule");
@@ -1010,17 +990,23 @@ fn rule_defn_of(ctx: &crate::execctx::ExecContext, idx: usize) -> Vec<u8> {
     with_pattern_rules_mut(ctx, |rules| rules[idx].rule_defn().to_vec())
 }
 
+/// The fixed inputs of one `pattern_search` call: everything needed to rerun
+/// the same search (with compatibility rules enabled) when no rule matched.
+#[derive(Clone, Copy)]
+struct SearchParams {
+    file: FileId,
+    archive: i32,
+    recursions: u32,
+    allow_compat_rules: i32,
+}
+
 /// Emit the "no rule found" trace, retrying once for a compatibility rule.
-#[allow(clippy::too_many_arguments)]
 fn finish_no_rule(
     ctx: &crate::execctx::ExecContext,
     depth: u32,
     full_name: &[u8],
     found_compat_rule: bool,
-    file: FileId,
-    archive: i32,
-    recursions: u32,
-    allow_compat_rules: i32,
+    params: SearchParams,
 ) -> Result<bool, crate::build_result::BuildError> {
     let depth = depth.wrapping_sub(1);
     if found_compat_rule {
@@ -1029,10 +1015,17 @@ fn finish_no_rule(
         msg.extend_from_slice(b"'.\n");
         dbs(ctx, depth, &msg);
         assert!(
-            allow_compat_rules == 0,
+            params.allow_compat_rules == 0,
             "compatibility-rule retry must not recurse"
         );
-        return pattern_search(ctx, file, archive, depth, recursions, 1);
+        return pattern_search(
+            ctx,
+            params.file,
+            params.archive,
+            depth,
+            params.recursions,
+            1,
+        );
     }
     let mut msg = b"No implicit rule found for '".to_vec();
     msg.extend_from_slice(full_name);
@@ -1049,20 +1042,18 @@ fn finish_no_rule(
 /// legacy `*mut File`-based (owned by commands.rs/variable.rs). The calls below
 /// are shaped per the pinned FileId-based signatures and will not type-check
 /// until those callees are converted.
-#[allow(clippy::too_many_arguments)]
+///
+/// `dir_prefix` is the NUL-terminated directory part of the target name when
+/// the rule matched with the directory stripped (C `check_lastslash`): `%`
+/// then becomes `$(*F)` and the prefix is re-applied to each parsed name.
+/// Every returned node counts towards the caller's `deps_found`.
 fn second_expansion_deps(
     ctx: &crate::execctx::ExecContext,
     file: FileId,
     dep: &DepNode,
-    _name: &[u8],
-    stem_off: usize,
-    stemlen: usize,
-    check_lastslash: bool,
-    pathlen: usize,
     stem_str: &[u8],
-    pathdir: &[u8],
+    dir_prefix: Option<&[u8]>,
     order_only: &mut bool,
-    deps_found: &mut u32,
     file_vars_initialized: &mut bool,
 ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
     let mut out: Vec<DepNode> = Vec::new();
@@ -1094,7 +1085,7 @@ fn second_expansion_deps(
                 let mut start = 0usize;
                 loop {
                     depname.extend_from_slice(&word[start..percent]);
-                    if check_lastslash {
+                    if dir_prefix.is_some() {
                         add_dir = true;
                         depname.extend_from_slice(b"$(*F)");
                     } else {
@@ -1146,10 +1137,9 @@ fn second_expansion_deps(
         if parsed_buf.last() != Some(&0) {
             parsed_buf.push(0);
         }
-        let prefix: *const ::core::ffi::c_char = if add_dir {
-            pathdir.as_ptr().cast()
-        } else {
-            ::core::ptr::null()
+        let prefix: *const ::core::ffi::c_char = match dir_prefix {
+            Some(dir) if add_dir => dir.as_ptr().cast(),
+            _ => ::core::ptr::null(),
         };
         let stopmap = if *order_only { MAP_NUL } else { MAP_PIPE };
         let mut p: *mut ::core::ffi::c_char = parsed_buf.as_mut_ptr().cast();
@@ -1160,14 +1150,12 @@ fn second_expansion_deps(
         for pn in parsed {
             let mut d = dep_with_name(pn.name);
             d.wait_here = pn.wait;
-            *deps_found = deps_found.wrapping_add(1);
             if *order_only {
                 d.ignore_mtime = true;
             }
             d.is_explicit = is_explicit;
             out.push(d);
         }
-        let _ = (stem_off, stemlen, pathlen);
     }
     Ok(out)
 }
@@ -1183,6 +1171,77 @@ mod streq_tests {
         assert!(!streq(b"foo.o", b"bar.o"));
         assert!(!streq(b"foo", b"foobar"));
         assert!(!streq(b"", b"x"));
+    }
+}
+
+#[cfg(test)]
+mod vpath_lookup_unsafe_oracle {
+    use {super::*, std::ffi::CString};
+
+    /// Pre-conversion implementation, preserved as a differential oracle: it
+    /// reads the resolved name back through a raw `CStr::from_ptr`. Adapted
+    /// only to the new `Option<&CStr>` return of `vpath_search`, which it
+    /// lowers straight back to the nullable pointer the original consumed.
+    fn vpath_lookup_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: &[u8],
+    ) -> Result<Option<Vec<u8>>, crate::build_result::BuildError> {
+        let mut buf = name.to_vec();
+        buf.push(0);
+        let p = unsafe {
+            vpath_search(
+                ctx,
+                buf.as_ptr().cast(),
+                ::core::ptr::null_mut::<uintmax_t>(),
+                ::core::ptr::null_mut::<::core::ffi::c_uint>(),
+                ::core::ptr::null_mut::<::core::ffi::c_uint>(),
+            )
+        }?
+        .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
+        Ok(if p.is_null() {
+            None
+        } else {
+            Some(unsafe { ::core::ffi::CStr::from_ptr(p).to_bytes().to_vec() })
+        })
+    }
+
+    fn both(ctx: &crate::execctx::ExecContext, name: &[u8]) -> Option<Vec<u8>> {
+        let safe = vpath_lookup(ctx, name).expect("vpath_lookup failed");
+        let oracle = vpath_lookup_oracle(ctx, name).expect("oracle failed");
+        assert_eq!(safe, oracle, "name {:?}", String::from_utf8_lossy(name));
+        safe
+    }
+
+    /// With no vpaths configured nothing resolves, absolute or relative.
+    #[test]
+    fn no_vpaths_resolves_nothing() {
+        let ctx = crate::execctx::ExecContext::default();
+        assert_eq!(both(&ctx, b"foo.c"), None);
+        assert_eq!(both(&ctx, b"/abs/foo.c"), None);
+    }
+
+    /// A `vpath %.vlk <dir>` directive resolves an existing file into `<dir>`,
+    /// and leaves misses, non-matching patterns and absolute names alone.
+    #[test]
+    fn pattern_vpath_resolves_existing_file() {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let dir = std::env::temp_dir().join(format!("vpath_lookup_oracle_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hit.vlk"), b"").unwrap();
+        let pattern = CString::new("%.vlk").unwrap();
+        let dirpath = CString::new(dir.to_str().unwrap()).unwrap();
+        unsafe {
+            crate::vpath::construct_vpath_list(&ctx, pattern.into_raw(), dirpath.into_raw())
+                .unwrap();
+        }
+        let mut want = dir.to_str().unwrap().as_bytes().to_vec();
+        want.extend_from_slice(b"/hit.vlk");
+        assert_eq!(both(&ctx, b"hit.vlk"), Some(want));
+        assert_eq!(both(&ctx, b"miss.vlk"), None);
+        assert_eq!(both(&ctx, b"hit.other"), None);
+        assert_eq!(both(&ctx, b"/hit.vlk"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1256,5 +1315,30 @@ mod try_implicit_rule_tests {
             probe(b"tir_probe_lib.a((nested.o))"),
             Err(BuildError::Failure)
         ));
+    }
+
+    /// `finish_no_rule` with a compatibility rule pending reruns the search
+    /// with compatibility rules allowed; with no rules defined it still finds
+    /// nothing. Without one pending it reports no rule directly.
+    #[test]
+    fn finish_no_rule_retries_for_compat_rule() {
+        let _g = IMPLICIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; the global set is initialized once here.
+        unsafe { crate::variable::init_hash_global_variable_set(&ctx) };
+        let f = enter_file(&ctx, b"fnr_probe");
+        let params = super::SearchParams {
+            file: f,
+            archive: 0,
+            recursions: 0,
+            allow_compat_rules: 0,
+        };
+        for compat in [false, true] {
+            assert!(
+                !super::finish_no_rule(&ctx, 1, b"fnr_probe", compat, params)
+                    .expect("search rejected")
+            );
+        }
     }
 }

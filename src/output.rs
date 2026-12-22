@@ -209,7 +209,7 @@ fn _outputs(ctx: &ExecContext, out: Option<&mut output>, is_err: bool, msg: &::c
 }
 /// Print an entering/leaving-directory line (returns 1).
 pub fn log_working_directory(ctx: &ExecContext, entering: i32) -> i32 {
-    let line = working_directory_line(ctx, entering);
+    let line = working_directory_line(ctx, entering != 0);
     // `line` was built with exactly one trailing NUL and no interior one (the
     // format strings never embed one), so this always succeeds.
     let line = ::core::ffi::CStr::from_bytes_with_nul(&line).expect("no interior NUL");
@@ -219,69 +219,39 @@ pub fn log_working_directory(ctx: &ExecContext, entering: i32) -> i32 {
 
 /// The text [`log_working_directory`] prints, NUL-terminated, split out so
 /// the format ladder can be checked without capturing process stdout.
-fn working_directory_line(ctx: &ExecContext, entering: i32) -> Vec<u8> {
-    let makelevel = ctx.makelevel();
-    // `program` is unset only on context-less paths handed a throwaway
-    // `ExecContext` (plugin ABI); the C original could not get here with a
-    // null `program` global. Fall back to the plain name like
-    // `msg::program_name` rather than passing null to the formatter.
-    let program_name = ctx.program_cstring();
-    let program = program_name.as_deref().unwrap_or(c"make").as_ptr();
-    // An owned NUL-terminated copy for the formatter's `%s`; a path recorded
-    // from a `getcwd` buffer holds no interior NUL.
-    let starting_directory = ctx.starting_directory_bytes().map(|bytes| {
-        ::std::ffi::CString::new(bytes).expect("recorded directory has no interior NUL")
-    });
-    let starting_directory_ptr = starting_directory
-        .as_deref()
-        .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
-    let fmt: *const ::core::ffi::c_char;
-    if makelevel == 0 {
-        if starting_directory.is_none() {
-            if entering != 0 {
-                fmt = c"%s: Entering an unknown directory\n".as_ptr();
-            } else {
-                fmt = c"%s: Leaving an unknown directory\n".as_ptr();
-            }
-        } else if entering != 0 {
-            fmt = c"%s: Entering directory '%s'\n".as_ptr();
-        } else {
-            fmt = c"%s: Leaving directory '%s'\n".as_ptr();
-        }
-    } else if starting_directory.is_none() {
-        if entering != 0 {
-            fmt = c"%s[%u]: Entering an unknown directory\n".as_ptr();
-        } else {
-            fmt = c"%s[%u]: Leaving an unknown directory\n".as_ptr();
-        }
-    } else if entering != 0 {
-        fmt = c"%s[%u]: Entering directory '%s'\n".as_ptr();
-    } else {
-        fmt = c"%s[%u]: Leaving directory '%s'\n".as_ptr();
-    }
-    // The line is built in an owned buffer per call (the former grow-only
-    // `static mut buf`/`len` pair); `_outputs` copies the bytes before
-    // returning, so the local's lifetime is enough.
+fn working_directory_line(ctx: &ExecContext, entering: bool) -> Vec<u8> {
+    // Built in an owned buffer per call (the former grow-only `static mut
+    // buf`/`len` pair); `_outputs` copies the bytes before returning.
     let mut line: Vec<u8> = Vec::new();
     if crate::entry::opt_print_data_base(ctx) {
         line.extend_from_slice(b"# ");
     }
-    // The `%u` slot only exists in the `makelevel != 0` formats and the `%s`
-    // directory slot only when `starting_directory` is non-null; extra args
-    // are ignored by the formatter, matching the sprintf call ladder.
-    let args: &[FmtArg] = if makelevel == 0 {
-        &[FmtArg::Str(program), FmtArg::Str(starting_directory_ptr)]
+    // `program` is unset only on context-less paths handed a throwaway
+    // `ExecContext` (plugin ABI); the C original could not get here with a
+    // null `program` global. Fall back to the plain name like
+    // `msg::program_name`.
+    match ctx.program_cstring() {
+        Some(program) => line.extend_from_slice(program.to_bytes()),
+        None => line.extend_from_slice(b"make"),
+    }
+    let makelevel = ctx.makelevel();
+    if makelevel != 0 {
+        line.extend_from_slice(format!("[{makelevel}]").as_bytes());
+    }
+    let verb: &[u8] = if entering {
+        b": Entering "
     } else {
-        &[
-            FmtArg::Str(program),
-            FmtArg::Uint(makelevel as u64),
-            FmtArg::Str(starting_directory_ptr),
-        ]
+        b": Leaving "
     };
-    // SAFETY: `fmt` is one of the NUL-terminated literals above, and every
-    // `Str` arg is a pointer into `program_name`/`starting_directory` (or the
-    // `c"make"` literal), all of which outlive this call.
-    unsafe { vformat_into(&mut line, fmt, args) };
+    line.extend_from_slice(verb);
+    match ctx.starting_directory_bytes() {
+        Some(dir) => {
+            line.extend_from_slice(b"directory '");
+            line.extend_from_slice(&dir);
+            line.extend_from_slice(b"'\n");
+        }
+        None => line.extend_from_slice(b"an unknown directory\n"),
+    }
     line.push(0);
     line
 }
@@ -291,7 +261,7 @@ fn working_directory_line(ctx: &ExecContext, entering: i32) -> Vec<u8> {
 /// whose pump destination *is* the stderr sink can reuse that same already
 /// -borrowed handle instead of taking a second, conflicting `RefCell`
 /// borrow of it.
-fn pump_perror<W: std::io::Write>(w: &mut W, what: &str, err: &std::io::Error) {
+pub(crate) fn pump_perror<W: std::io::Write>(w: &mut W, what: &str, err: &std::io::Error) {
     // SAFETY: `strerror` returns a static NUL-terminated message for any
     // errno value.
     let es = unsafe { ::core::ffi::CStr::from_ptr(strerror(err.raw_os_error().unwrap_or(0))) };
@@ -948,8 +918,7 @@ fn write_oom_message_from_ctx(ctx: &crate::execctx::ExecContext) {
     write_oom_message(&mut *out, &msg::program_name(ctx));
 }
 fn write_oom_message(out: &mut impl std::io::Write, prog: &str) {
-    #[allow(clippy::write_with_newline)]
-    let _ = write!(out, "{prog}: *** virtual memory exhausted\n");
+    let _ = writeln!(out, "{prog}: *** virtual memory exhausted");
     let _ = out.flush();
 }
 
@@ -1136,6 +1105,93 @@ mod log_working_directory_tests {
         }
     }
 
+    /// The pre-cleanup `working_directory_line`, kept verbatim as a
+    /// differential oracle for the safe byte-building rewrite.
+    fn working_directory_line_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        entering: i32,
+    ) -> Vec<u8> {
+        use super::{FmtArg, vformat_into};
+        let makelevel = ctx.makelevel();
+        let program_name = ctx.program_cstring();
+        let program = program_name.as_deref().unwrap_or(c"make").as_ptr();
+        let starting_directory = ctx.starting_directory_bytes().map(|bytes| {
+            ::std::ffi::CString::new(bytes).expect("recorded directory has no interior NUL")
+        });
+        let starting_directory_ptr = starting_directory
+            .as_deref()
+            .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
+        let fmt: *const ::core::ffi::c_char;
+        if makelevel == 0 {
+            if starting_directory.is_none() {
+                if entering != 0 {
+                    fmt = c"%s: Entering an unknown directory\n".as_ptr();
+                } else {
+                    fmt = c"%s: Leaving an unknown directory\n".as_ptr();
+                }
+            } else if entering != 0 {
+                fmt = c"%s: Entering directory '%s'\n".as_ptr();
+            } else {
+                fmt = c"%s: Leaving directory '%s'\n".as_ptr();
+            }
+        } else if starting_directory.is_none() {
+            if entering != 0 {
+                fmt = c"%s[%u]: Entering an unknown directory\n".as_ptr();
+            } else {
+                fmt = c"%s[%u]: Leaving an unknown directory\n".as_ptr();
+            }
+        } else if entering != 0 {
+            fmt = c"%s[%u]: Entering directory '%s'\n".as_ptr();
+        } else {
+            fmt = c"%s[%u]: Leaving directory '%s'\n".as_ptr();
+        }
+        let mut line: Vec<u8> = Vec::new();
+        if crate::entry::opt_print_data_base(ctx) {
+            line.extend_from_slice(b"# ");
+        }
+        let args: &[FmtArg] = if makelevel == 0 {
+            &[FmtArg::Str(program), FmtArg::Str(starting_directory_ptr)]
+        } else {
+            &[
+                FmtArg::Str(program),
+                FmtArg::Uint(u64::from(makelevel)),
+                FmtArg::Str(starting_directory_ptr),
+            ]
+        };
+        // SAFETY: `fmt` is one of the NUL-terminated literals above, and every
+        // `Str` arg is a pointer into `program_name`/`starting_directory` (or
+        // the `c"make"` literal), all of which outlive this call.
+        unsafe { vformat_into(&mut line, fmt, args) };
+        line.push(0);
+        line
+    }
+
+    /// The safe rewrite matches the preserved formatter-based original for
+    /// every makelevel/directory/program/entering combination.
+    #[test]
+    fn working_directory_line_matches_unsafe_oracle() {
+        for makelevel in [0, 1, 2, 4_294_967_295] {
+            for dir in [None, Some(""), Some("/tmp/build"), Some("/a b/'q'")] {
+                for program in [None, Some(""), Some("gmake")] {
+                    let ctx = crate::execctx::ExecContext::new(crate::execctx::Config {
+                        makelevel,
+                        ..Default::default()
+                    });
+                    *ctx.starting_directory.borrow_mut() = dir.map(Into::into);
+                    *ctx.program.borrow_mut() =
+                        program.map(|p| ::std::ffi::CString::new(p).unwrap());
+                    for entering in [1, 0] {
+                        assert_eq!(
+                            super::working_directory_line(&ctx, entering != 0),
+                            working_directory_line_unsafe_oracle(&ctx, entering),
+                            "makelevel={makelevel} dir={dir:?} program={program:?} entering={entering}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The exact line for every `(makelevel, starting_directory, entering)`
     /// combination, captured through a buffer sink: an unset directory reads
     /// "unknown directory", and a recorded one — including the empty path a
@@ -1178,7 +1234,7 @@ mod log_working_directory_tests {
                 ..Default::default()
             });
             *ctx.starting_directory.borrow_mut() = dir.map(Into::into);
-            let line = super::working_directory_line(&ctx, entering);
+            let line = super::working_directory_line(&ctx, entering != 0);
             assert_eq!(line.last(), Some(&0));
             assert_eq!(String::from_utf8_lossy(&line[..line.len() - 1]), want);
         }
@@ -1197,11 +1253,12 @@ mod log_working_directory_tests {
             *ctx.program.borrow_mut() = Some(::std::ffi::CString::new(name).unwrap());
             *ctx.starting_directory.borrow_mut() = Some("/w".into());
 
-            let line = super::working_directory_line(&ctx, 1);
+            let line = super::working_directory_line(&ctx, true);
             assert_eq!(
                 String::from_utf8_lossy(&line[..line.len() - 1]),
                 format!("{shown}[1]: Entering directory '/w'\n")
             );
+            assert_eq!(line, working_directory_line_unsafe_oracle(&ctx, 1));
             assert_eq!(super::msg::program_name(&ctx), shown);
 
             let mut prefix = Vec::new();

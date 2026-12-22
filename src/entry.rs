@@ -1,11 +1,11 @@
 #[cfg(target_family = "wasm")]
-use crate::compat::{stpcpy, ttyname};
+use crate::compat::ttyname;
 pub use crate::ffi_types::{
     __clock_t, __off_t, __off64_t, __pid_t, __sig_atomic_t, __uid_t, pid_t, sig_atomic_t, size_t,
     uintmax_t,
 };
 #[cfg(unix)]
-use libc::{stpcpy, ttyname};
+use libc::ttyname;
 use {
     crate::{
         default::{
@@ -23,7 +23,7 @@ use {
         vpath::{build_vpath_lists, print_vpath_data_base},
     },
     libc::{
-        self, __errno_location, _exit, atof, exit, free, isatty, putenv, setlocale, sprintf, strchr,
+        self, __errno_location, _exit, atof, free, isatty, putenv, setlocale, sprintf, strchr,
         strcmp, strerror, tolower,
     },
     std::sync::atomic::Ordering,
@@ -1468,44 +1468,46 @@ pub fn initialize_stopchar_map() {
     }
     let _ = STOPCHAR_MAP.set(map);
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe extern "C" fn close_stdout() {
+/// The diagnostic `close_stdout` prints, NUL-terminated, or `None` when
+/// stdout is healthy. An error first discovered by the final flush gets the
+/// strerror form (falling back to `EIO` when it carries no OS code); one
+/// already recorded during the run (`stdout_failed`) gets the plain form.
+fn close_stdout_message(stdout_failed: bool, flush_err: Option<std::io::Error>) -> Option<Vec<u8>> {
+    let mut msg = Vec::new();
+    match flush_err {
+        Some(e) => {
+            let os = std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(libc::EIO));
+            crate::output::pump_perror(&mut msg, "write error: stdout", &os);
+        }
+        None if stdout_failed => msg.extend_from_slice(b"write error: stdout\n"),
+        None => return None,
+    }
+    msg.push(0);
+    Some(msg)
+}
+
+/// `atexit` handler: report a stdout write failure and exit with
+/// `MAKE_TROUBLE`.
+pub extern "C" fn close_stdout() {
     // The libc pattern was sticky-`ferror` + `fclose`; every make writer now
     // goes through Rust stdout, whose write failures land in the sticky
     // errno (`output::record_stdout_error`). The final flush here plays
-    // fclose's part: an error first discovered by it gets the strerror form,
-    // one already recorded during the run the plain form.
+    // fclose's part.
     use std::io::Write;
-    let prev_fail: i32 = crate::output::stdout_error();
+    let stdout_failed = crate::output::stdout_error() != 0;
     let flush_err = std::io::stdout().flush().err();
-    if prev_fail != 0 || flush_err.is_some() {
-        // This is the `atexit`-registered handler: it cannot be passed the
-        // owned `ExecContext` and there is deliberately no global to read it
-        // from, so it must not route through a `ctx`-taking printer. Write the
-        // bare diagnostic (no `make[N]:` prefix) straight to stderr.
-        let msg = if let Some(e) = flush_err {
-            let err = libc::strerror(e.raw_os_error().unwrap_or(libc::EIO));
-            format!(
-                "write error: stdout: {}\n",
-                std::ffi::CStr::from_ptr(err).to_string_lossy()
-            )
-        } else {
-            "write error: stdout\n".to_string()
-        };
-        let mut bytes = msg.into_bytes();
-        bytes.push(0);
-        // Prefix-free path (atexit handler): a default ctx yields no `make[N]:`
-        // prefix and reads no global.
-        crate::output::outputs(
-            &crate::execctx::ExecContext::default(),
-            1,
-            bytes.as_ptr() as *const ::core::ffi::c_char,
-        );
-        exit(MAKE_TROUBLE);
-    }
+    let Some(msg) = close_stdout_message(stdout_failed, flush_err) else {
+        return;
+    };
+    // This is the `atexit`-registered handler: it cannot be passed the owned
+    // `ExecContext` and there is deliberately no global to read it from, so
+    // a default ctx yields the bare diagnostic (no `make[N]:` prefix).
+    let ctx = crate::execctx::ExecContext::default();
+    // SAFETY: `msg` is a live, NUL-terminated buffer for the whole call.
+    unsafe { crate::output::outputs(&ctx, 1, msg.as_ptr().cast()) };
+    // SAFETY: `exit` from an `atexit` handler matches the original C behaviour;
+    // `std::process::exit` here aborts (it re-enters Rust's own exit machinery).
+    unsafe { libc::exit(MAKE_TROUBLE) }
 }
 unsafe fn expand_command_line_file(
     ctx: &crate::execctx::ExecContext,
@@ -1867,11 +1869,17 @@ fn chdir_path(dir: &::std::path::Path) -> i32 {
     match ::std::env::set_current_dir(dir) {
         Ok(()) => 0,
         Err(e) => {
-            // SAFETY: `__errno_location` returns this thread's valid errno slot.
-            unsafe { *__errno_location() = e.raw_os_error().unwrap_or(0) };
+            set_errno(e.raw_os_error().unwrap_or(0));
             -1
         }
     }
+}
+
+/// Store `code` in this thread's errno, for callers that report through
+/// perror-style paths.
+fn set_errno(code: i32) {
+    // SAFETY: `__errno_location` returns this thread's valid errno slot.
+    unsafe { *__errno_location() = code };
 }
 
 /// `basename(argv[0])` the way startup derives the program name: everything
@@ -1885,47 +1893,83 @@ fn program_basename(argv0: &[u8]) -> &[u8] {
 /// (empty when the buffer holds the empty string).
 fn cwd_buffer_path(buf: &[::core::ffi::c_char]) -> ::std::path::PathBuf {
     #[cfg(unix)]
-    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::ffi::OsStringExt;
     #[cfg(target_os = "wasi")]
-    use std::os::wasi::ffi::OsStrExt;
+    use std::os::wasi::ffi::OsStringExt;
     let bytes: Vec<u8> = buf
         .iter()
         .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
+        .map(|&c| c.to_ne_bytes()[0])
         .collect();
-    ::std::path::PathBuf::from(::std::ffi::OsStr::from_bytes(&bytes))
+    ::std::ffi::OsString::from_vec(bytes).into()
 }
 
-/// getcwd(3) via `std::env::current_dir`, copied into the fixed buffer the
-/// callers keep long-lived pointers into. Returns false with errno set on
-/// failure — including ERANGE when the path cannot fit, as getcwd did.
-/// # Safety
-/// `buf` must be valid for writes of `size` bytes.
-unsafe fn getcwd_into(buf: *mut ::core::ffi::c_char, size: usize) -> bool {
+#[cfg(test)]
+mod cwd_buffer_path_tests {
+    use super::cwd_buffer_path;
+    use std::path::PathBuf;
+
+    fn buf_of(bytes: &[u8]) -> Vec<::core::ffi::c_char> {
+        bytes
+            .iter()
+            .map(|&b| ::core::ffi::c_char::from_ne_bytes([b]))
+            .collect()
+    }
+
+    #[test]
+    fn stops_at_first_nul() {
+        assert_eq!(
+            cwd_buffer_path(&buf_of(b"/tmp/dir\0junk\0")),
+            PathBuf::from("/tmp/dir")
+        );
+    }
+
+    #[test]
+    fn empty_string_is_empty_path() {
+        assert_eq!(cwd_buffer_path(&buf_of(b"\0/ignored")), PathBuf::new());
+        assert_eq!(cwd_buffer_path(&[]), PathBuf::new());
+    }
+
+    #[test]
+    fn unterminated_takes_whole_buffer() {
+        assert_eq!(cwd_buffer_path(&buf_of(b"/a/b")), PathBuf::from("/a/b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_high_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = cwd_buffer_path(&buf_of(b"/x\xff\x80y\0"));
+        assert_eq!(p.as_os_str().as_bytes(), b"/x\xff\x80y");
+    }
+}
+
+/// getcwd(3) via `std::env::current_dir`, copied NUL-terminated into `buf`
+/// (the fixed buffer the callers keep long-lived pointers into). Returns
+/// false with errno set on failure — including ERANGE when the path plus its
+/// terminator cannot fit, as getcwd did; `buf` is left untouched then.
+fn getcwd_into(buf: &mut [::core::ffi::c_char]) -> bool {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
     #[cfg(target_os = "wasi")]
     use std::os::wasi::ffi::OsStrExt;
-    match ::std::env::current_dir() {
+    let errno = match ::std::env::current_dir() {
         Ok(p) => {
-            let b = p.as_os_str().as_bytes();
-            if b.len() + 1 > size {
-                *__errno_location() = libc::ERANGE;
-                return false;
+            let path = p.as_os_str().as_bytes();
+            match buf.get_mut(..=path.len()) {
+                Some(dst) => {
+                    for (d, &s) in dst.iter_mut().zip(path.iter().chain(&[0])) {
+                        *d = ::core::ffi::c_char::from_ne_bytes([s]);
+                    }
+                    return true;
+                }
+                None => libc::ERANGE,
             }
-            ::core::ptr::copy_nonoverlapping(
-                b.as_ptr() as *const ::core::ffi::c_char,
-                buf,
-                b.len(),
-            );
-            *buf.add(b.len()) = 0;
-            true
         }
-        Err(e) => {
-            *__errno_location() = e.raw_os_error().unwrap_or(0);
-            false
-        }
-    }
+        Err(e) => e.raw_os_error().unwrap_or(0),
+    };
+    set_errno(errno);
+    false
 }
 
 /// # Safety
@@ -1987,7 +2031,7 @@ pub unsafe fn main_0(
     initialize_variable_output(&ctx);
     spin(b"main-entry\0" as *const u8 as *const ::core::ffi::c_char);
     if check_io_state(&ctx) & 0x8 as ::core::ffi::c_uint != 0 {
-        atexit(Some(close_stdout as unsafe extern "C" fn() -> ()));
+        atexit(Some(close_stdout));
     }
     crate::output::output_init(&ctx, ctx.make_sync.as_ptr());
     initialize_stopchar_map();
@@ -2022,10 +2066,7 @@ pub unsafe fn main_0(
     }
     initialize_global_hash_tables(&ctx);
     get_tmpdir(&ctx);
-    if !getcwd_into(
-        &raw mut current_directory as *mut ::core::ffi::c_char,
-        GET_PATH_MAX as usize,
-    ) {
+    if !getcwd_into(&mut current_directory[..GET_PATH_MAX as usize]) {
         perror_with_name(
             &ctx,
             b"getcwd\0" as *const u8 as *const ::core::ffi::c_char,
@@ -2379,10 +2420,7 @@ pub unsafe fn main_0(
         }
     }
     if !options.directories.borrow().is_empty() {
-        if !getcwd_into(
-            &raw mut current_directory as *mut ::core::ffi::c_char,
-            GET_PATH_MAX as usize,
-        ) {
+        if !getcwd_into(&mut current_directory[..GET_PATH_MAX as usize]) {
             perror_with_name(
                 &ctx,
                 b"getcwd\0" as *const u8 as *const ::core::ffi::c_char,
@@ -2462,47 +2500,38 @@ pub unsafe fn main_0(
         1,
     )?;
     if !ctx.command_variables.0.get().is_null() {
-        let mut cv: *mut CommandVariable;
-        let mut v_1: *mut variable;
-        let mut len_0: size_t = 0;
-        let mut p: *mut ::core::ffi::c_char;
-        cv = ctx.command_variables.0.get();
-        while !cv.is_null() {
-            v_1 = (*cv).variable;
-            len_0 = len_0.wrapping_add((2 as size_t).wrapping_mul(strlen((*v_1).name)) as size_t);
-            if (*v_1).recursive() == 0 {
-                len_0 = len_0.wrapping_add(1);
-            }
-            len_0 = len_0.wrapping_add(1);
-            len_0 = len_0.wrapping_add((2 as size_t).wrapping_mul(strlen((*v_1).value)) as size_t);
-            len_0 = len_0.wrapping_add(1);
-            cv = (*cv).next;
-        }
         // Owned encoding scratch (was xmalloc + free); define_variable_in_set
         // copies the value, so the buffer is only needed locally.
-        let mut value_buf: Vec<u8> = Vec::with_capacity(len_0 as usize);
-        let value = value_buf.as_mut_ptr() as *mut ::core::ffi::c_char;
-        p = value;
-        cv = ctx.command_variables.0.get();
+        let mut value_buf: Vec<u8> = Vec::new();
+        let mut cv: *mut CommandVariable = ctx.command_variables.0.get();
         while !cv.is_null() {
-            v_1 = (*cv).variable;
-            p = quote_for_env(p, (*v_1).name);
+            let v_1: *mut variable = (*cv).variable;
+            quote_for_env(
+                &mut value_buf,
+                ::core::ffi::CStr::from_ptr((*v_1).name).to_bytes(),
+            );
             if (*v_1).recursive() == 0 {
-                let fresh42 = p;
-                p = p.offset(1_i32 as isize);
-                *fresh42 = ':' as i32 as ::core::ffi::c_char;
+                value_buf.push(b':');
             }
-            let fresh43 = p;
-            p = p.offset(1_i32 as isize);
-            *fresh43 = '=' as i32 as ::core::ffi::c_char;
-            p = quote_for_env(p, (*v_1).value);
-            let fresh44 = p;
-            p = p.offset(1_i32 as isize);
-            *fresh44 = ' ' as i32 as ::core::ffi::c_char;
+            value_buf.push(b'=');
+            quote_for_env(
+                &mut value_buf,
+                ::core::ffi::CStr::from_ptr((*v_1).value).to_bytes(),
+            );
+            value_buf.push(b' ');
             cv = (*cv).next;
         }
-        *p.offset(-1_i32 as isize) = 0;
-        crate::variable::define_named(&ctx, b"-*-command-variables-*-\0", value, o_automatic, 0)?;
+        // The list is non-empty, so the last byte is the trailing separator;
+        // it becomes the terminating NUL.
+        value_buf.pop();
+        value_buf.push(0);
+        crate::variable::define_named(
+            &ctx,
+            b"-*-command-variables-*-\0",
+            value_buf.as_ptr().cast::<::core::ffi::c_char>(),
+            o_automatic,
+            0,
+        )?;
         drop(value_buf);
         crate::variable::define_named(
             &ctx,
@@ -2644,40 +2673,35 @@ pub unsafe fn main_0(
     )?);
     if !options.eval_strings.borrow().is_empty() {
         let eval_strings = options.eval_strings.borrow();
-        let mut p_0: *mut ::core::ffi::c_char;
-        let mut endp: *mut ::core::ffi::c_char;
-        let mut len_1: size_t = (::core::mem::size_of::<[::core::ffi::c_char; 8]>() as size_t)
-            .wrapping_sub(1)
-            .wrapping_add(1)
-            .wrapping_mul(eval_strings.len() as size_t);
         for es in eval_strings.iter() {
             // Own a mutable, NUL-terminated copy of the eval string instead of
             // xstrdup + free: `eval_buffer` parses it in place (only shrinking
             // it), and the `Vec`'s Drop reclaims the buffer at end of scope —
             // RAII in place of the manual malloc/free pair.
             let mut owned: Vec<u8> = es.as_bytes_with_nul().to_vec();
-            len_1 = len_1.wrapping_add((2 as size_t).wrapping_mul((owned.len() - 1) as size_t));
             eval_buffer(
                 &ctx,
                 owned.as_mut_ptr() as *mut ::core::ffi::c_char,
                 ::core::ptr::null::<Floc>(),
             )?;
         }
-        let mut value_0_buf: Vec<u8> = Vec::with_capacity(len_1 as usize);
-        let value_0 = value_0_buf.as_mut_ptr() as *mut ::core::ffi::c_char;
-        endp = value_0;
-        p_0 = endp;
+        let mut value_0: Vec<u8> = Vec::new();
         for es in eval_strings.iter() {
-            p_0 = stpcpy(p_0, b"--eval=\0" as *const u8 as *const ::core::ffi::c_char);
-            p_0 = quote_for_env(p_0, es.as_ptr());
-            let fresh47 = p_0;
-            p_0 = p_0.offset(1_i32 as isize);
-            endp = fresh47;
-            *endp = ' ' as i32 as ::core::ffi::c_char;
+            value_0.extend_from_slice(b"--eval=");
+            quote_for_env(&mut value_0, es.as_bytes());
+            value_0.push(b' ');
         }
-        *endp = 0;
-        crate::variable::define_named(&ctx, b"-*-eval-flags-*-\0", value_0, o_automatic, 0)?;
-        drop(value_0_buf);
+        // Non-empty, so the trailing separator becomes the terminating NUL.
+        value_0.pop();
+        value_0.push(0);
+        crate::variable::define_named(
+            &ctx,
+            b"-*-eval-flags-*-\0",
+            value_0.as_ptr().cast::<::core::ffi::c_char>(),
+            o_automatic,
+            0,
+        )?;
+        drop(value_0);
     }
     let old_arg_job_slots: Option<u32> = options.arg_job_slots.get();
     options
@@ -3882,14 +3906,14 @@ fn build_clap_command(switches: &[CommandSwitch]) -> clap::Command {
 /// switch, given its already-tokenized (possibly empty, meaning "no value
 /// given") argument. Extracted from the getopt-loop body virtually
 /// unchanged; only the argument's origin (an `ArgMatches` value instead of a
-/// `getopt_long` `coptarg` pointer) differs.
-#[allow(clippy::too_many_arguments)]
+/// `getopt_long` `coptarg` pointer) differs. Callers invoke it only for
+/// occurrences that should take effect (the `doit` check in
+/// [`decode_switches`]).
 fn apply_value_switch(
     ctx: &crate::execctx::ExecContext,
     options: &Options,
     cs: &CommandSwitch,
     raw_value: &::std::ffi::OsStr,
-    doit: bool,
     cs_origin: Option<&::core::cell::Cell<variable_origin>>,
     origin: variable_origin,
     bad: &mut i32,
@@ -3898,9 +3922,6 @@ fn apply_value_switch(
     use std::os::unix::ffi::OsStrExt;
     #[cfg(target_os = "wasi")]
     use std::os::wasi::ffi::OsStrExt;
-    if !doit {
-        return Ok(());
-    }
     // Resolve the option argument. A bare occurrence (no value given at
     // all -- flagged by `NOARG_SENTINEL`, see `normalize_argv_for_clap`)
     // falls back to the switch's `noarg_value`; a genuine *explicit* empty
@@ -3915,13 +3936,13 @@ fn apply_value_switch(
         // `optional_arg_switches`, which filters on `noarg_value` being
         // non-null; every table entry's `noarg_value`, when non-null, is a
         // valid NUL-terminated `&'static str` literal.
-        unsafe { ::core::ffi::CStr::from_ptr(cs.noarg_value as *const ::core::ffi::c_char) }
+        unsafe { ::core::ffi::CStr::from_ptr(cs.noarg_value.cast::<::core::ffi::c_char>()) }
             .to_owned()
     } else if raw_value.is_empty() {
         let mut opt: [::core::ffi::c_char; 2] = [0; 2];
         let op: *const ::core::ffi::c_char = if cs.c <= CHAR_MAX {
-            opt[0_i32 as usize] = cs.c as ::core::ffi::c_char;
-            &raw mut opt as *mut ::core::ffi::c_char
+            opt[0] = cs.c as ::core::ffi::c_char;
+            opt.as_ptr()
         } else {
             // SAFETY: every table entry with `c > CHAR_MAX` (long-only) has
             // a non-null `long_name`, since it has no single-char spelling.
@@ -3934,13 +3955,12 @@ fn apply_value_switch(
                 ctx,
                 NILF,
                 strlen(op) as size_t,
-                b"the '%s%s' option requires a non-empty string argument\0"
-                    as *const u8 as *const ::core::ffi::c_char,
+                c"the '%s%s' option requires a non-empty string argument".as_ptr(),
                 &[
                     FmtArg::Str(if cs.c <= CHAR_MAX {
-                        b"-\0" as *const u8 as *const ::core::ffi::c_char
+                        c"-".as_ptr()
                     } else {
-                        b"--\0" as *const u8 as *const ::core::ffi::c_char
+                        c"--".as_ptr()
                     }),
                     FmtArg::Str(op),
                 ],
@@ -4005,8 +4025,7 @@ fn apply_value_switch(
                             ctx,
                             NILF,
                             0,
-                            b"INTERNAL: multiple --temp-stdin options provided!\0"
-                                as *const u8 as *const ::core::ffi::c_char,
+                            c"INTERNAL: multiple --temp-stdin options provided!".as_ptr(),
                             &[],
                         )
                     });
@@ -4200,10 +4219,8 @@ fn decode_switches(
                     .switches
                     .borrow_mut()[switches_snapshot.iter().position(|s| s.c == cs.c).unwrap()]
                     .set_specified(1);
+                apply_value_switch(ctx, options, cs, raw_value, cs_origin, origin, &mut bad)?;
             }
-            apply_value_switch(
-                ctx, options, cs, raw_value, doit, cs_origin, origin, &mut bad,
-            )?;
         }
     }
 
@@ -4415,29 +4432,86 @@ unsafe fn decode_env_switches(
     }
     decode_switches(ctx, options, &tokens, origin)
 }
-unsafe extern "C" fn quote_for_env(
-    mut out: *mut ::core::ffi::c_char,
-    mut in_0: *const ::core::ffi::c_char,
-) -> *mut ::core::ffi::c_char {
-    while *in_0 as i32 != 0 {
-        if *in_0 as i32 == '$' as i32 {
-            let fresh29 = out;
-            out = out.offset(1_i32 as isize);
-            *fresh29 = '$' as i32 as ::core::ffi::c_char;
-        } else if stopchar_map()[*in_0 as ::core::ffi::c_uchar as usize] as i32 & 0x2_i32 != 0
-            || *in_0 as i32 == '\\' as i32
-        {
-            let fresh30 = out;
-            out = out.offset(1_i32 as isize);
-            *fresh30 = '\\' as i32 as ::core::ffi::c_char;
+/// `quote_for_env` from `main.c`: append `input` to `out`, doubling every `$`
+/// and backslash-escaping blanks and backslashes, so the word survives being
+/// re-read from `MAKEOVERRIDES` / `-*-eval-flags-*-` by a sub-make.
+fn quote_for_env(out: &mut Vec<u8>, input: &[u8]) {
+    for &c in input {
+        if c == b'$' {
+            out.push(b'$');
+        } else if i32::from(stopchar_map()[usize::from(c)]) & MAP_BLANK != 0 || c == b'\\' {
+            out.push(b'\\');
         }
-        let fresh31 = in_0;
-        in_0 = in_0.offset(1_i32 as isize);
-        let fresh32 = out;
-        out = out.offset(1_i32 as isize);
-        *fresh32 = *fresh31;
+        out.push(c);
     }
-    out
+}
+
+#[cfg(test)]
+mod quote_for_env_tests {
+    use super::{initialize_stopchar_map, quote_for_env, stopchar_map};
+
+    /// The original c2rust translation, kept verbatim as a differential
+    /// oracle for the safe `quote_for_env`.
+    unsafe extern "C" fn quote_for_env_unsafe_oracle(
+        mut out: *mut ::core::ffi::c_char,
+        mut in_0: *const ::core::ffi::c_char,
+    ) -> *mut ::core::ffi::c_char {
+        while *in_0 as i32 != 0 {
+            if *in_0 as i32 == '$' as i32 {
+                let fresh29 = out;
+                out = out.offset(1_i32 as isize);
+                *fresh29 = '$' as i32 as ::core::ffi::c_char;
+            } else if stopchar_map()[*in_0 as ::core::ffi::c_uchar as usize] as i32 & 0x2_i32 != 0
+                || *in_0 as i32 == '\\' as i32
+            {
+                let fresh30 = out;
+                out = out.offset(1_i32 as isize);
+                *fresh30 = '\\' as i32 as ::core::ffi::c_char;
+            }
+            let fresh31 = in_0;
+            in_0 = in_0.offset(1_i32 as isize);
+            let fresh32 = out;
+            out = out.offset(1_i32 as isize);
+            *fresh32 = *fresh31;
+        }
+        out
+    }
+
+    fn oracle(input: &[u8]) -> Vec<u8> {
+        let c_in = ::std::ffi::CString::new(input).unwrap();
+        let mut buf = vec![0u8; 2 * input.len() + 1];
+        let start = buf.as_mut_ptr().cast::<::core::ffi::c_char>();
+        // SAFETY: `buf` holds at least twice the input length, the most the
+        // oracle can write; `c_in` is NUL-terminated.
+        let end = unsafe { quote_for_env_unsafe_oracle(start, c_in.as_ptr()) };
+        let written = end as usize - start as usize;
+        buf.truncate(written);
+        buf
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        initialize_stopchar_map();
+        let all: Vec<u8> = (1..=255u8).collect();
+        let cases: [&[u8]; 9] = [
+            b"",
+            b"plain",
+            b"$(FOO) $$bar",
+            b"a b\tc",
+            b"back\\slash",
+            b"x=1 y=$z\\ \t",
+            b"\\$ \\",
+            b"--eval=all: ; @echo hi",
+            &all,
+        ];
+        for input in cases {
+            let mut out = b"prefix".to_vec();
+            quote_for_env(&mut out, input);
+            let mut expected = b"prefix".to_vec();
+            expected.extend_from_slice(&oracle(input));
+            assert_eq!(out, expected, "input {input:?}");
+        }
+    }
 }
 /// Drop the built-in suffix rules: free `.SUFFIXES`' builtin dependency chain
 /// and reset the `SUFFIXES` variable to empty. Split out of `disable_builtins`
@@ -6195,6 +6269,72 @@ mod program_basename_tests {
     }
 }
 
+/// `getcwd_into` against the raw-pointer implementation it replaced, kept
+/// here verbatim as the oracle.
+#[cfg(test)]
+mod getcwd_into_tests {
+    use super::{__errno_location, cwd_buffer_path, getcwd_into};
+    use ::core::ffi::c_char;
+
+    /// # Safety
+    /// `buf` must be valid for writes of `size` bytes.
+    unsafe fn getcwd_into_unsafe_oracle(buf: *mut c_char, size: usize) -> bool {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(target_os = "wasi")]
+        use std::os::wasi::ffi::OsStrExt;
+        match ::std::env::current_dir() {
+            Ok(p) => {
+                let b = p.as_os_str().as_bytes();
+                if b.len() + 1 > size {
+                    *__errno_location() = libc::ERANGE;
+                    return false;
+                }
+                ::core::ptr::copy_nonoverlapping(b.as_ptr() as *const c_char, buf, b.len());
+                *buf.add(b.len()) = 0;
+                true
+            }
+            Err(e) => {
+                *__errno_location() = e.raw_os_error().unwrap_or(0);
+                false
+            }
+        }
+    }
+
+    fn errno() -> i32 {
+        // SAFETY: `__errno_location` returns this thread's valid errno slot.
+        unsafe { *__errno_location() }
+    }
+
+    #[test]
+    fn matches_the_raw_pointer_oracle() {
+        let cwd_len = std::env::current_dir().unwrap().as_os_str().len();
+        // Too small, exactly fitting (path + NUL), one short, and roomy.
+        for size in [0, 1, cwd_len, cwd_len + 1, cwd_len + 2, 4096] {
+            let mut new = vec![0x55 as c_char; size];
+            let mut old = vec![0x55 as c_char; size];
+            // SAFETY: `__errno_location` returns this thread's valid errno slot.
+            unsafe { *__errno_location() = 0 };
+            let new_ok = getcwd_into(&mut new);
+            let new_errno = errno();
+            // SAFETY: `__errno_location` returns this thread's valid errno slot.
+            unsafe { *__errno_location() = 0 };
+            // SAFETY: `old` is valid for writes of `size` bytes.
+            let old_ok = unsafe { getcwd_into_unsafe_oracle(old.as_mut_ptr(), size) };
+            let old_errno = errno();
+            assert_eq!(new_ok, old_ok, "size = {size}");
+            assert_eq!(new_errno, old_errno, "size = {size}");
+            assert_eq!(new, old, "size = {size}");
+            assert_eq!(new_ok, size > cwd_len, "size = {size}");
+            if new_ok {
+                assert_eq!(cwd_buffer_path(&new), std::env::current_dir().unwrap());
+            } else {
+                assert_eq!(new_errno, libc::ERANGE);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod special_target_latches_tests {
     use super::{
@@ -7418,5 +7558,67 @@ mod decode_switches_error_paths {
         // `Ok` -- the error surface stays exactly where it was pre-conversion.
         assert_eq!(decode_switches(&ctx, &options, &tokens, o_env), Ok(()));
         assert!(options.makefiles.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod close_stdout_tests {
+    use super::close_stdout_message;
+
+    /// The pre-cleanup message construction from `close_stdout`, kept
+    /// verbatim (minus the `outputs`/`exit` tail) as a differential oracle.
+    unsafe fn close_stdout_message_unsafe_oracle(
+        prev_fail: i32,
+        flush_err: Option<std::io::Error>,
+    ) -> Option<Vec<u8>> {
+        if prev_fail != 0 || flush_err.is_some() {
+            let msg = if let Some(e) = flush_err {
+                let err = libc::strerror(e.raw_os_error().unwrap_or(libc::EIO));
+                format!(
+                    "write error: stdout: {}\n",
+                    std::ffi::CStr::from_ptr(err).to_string_lossy()
+                )
+            } else {
+                "write error: stdout\n".to_string()
+            };
+            let mut bytes = msg.into_bytes();
+            bytes.push(0);
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn close_stdout_message_matches_oracle() {
+        let errs: [fn() -> Option<std::io::Error>; 5] = [
+            || None,
+            || Some(std::io::Error::from_raw_os_error(libc::EPIPE)),
+            || Some(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+            || Some(std::io::Error::from_raw_os_error(libc::EIO)),
+            || Some(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+        ];
+        for prev_fail in [0, libc::EPIPE] {
+            for mk in errs {
+                // SAFETY: the oracle only calls `strerror` and reads its
+                // static NUL-terminated result.
+                let want = unsafe { close_stdout_message_unsafe_oracle(prev_fail, mk()) };
+                assert_eq!(close_stdout_message(prev_fail != 0, mk()), want);
+            }
+        }
+    }
+
+    #[test]
+    fn close_stdout_message_forms() {
+        assert_eq!(close_stdout_message(false, None), None);
+        assert_eq!(
+            close_stdout_message(true, None).as_deref(),
+            Some(&b"write error: stdout\n\0"[..])
+        );
+        let custom = Some(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        assert_eq!(
+            close_stdout_message(true, custom).as_deref(),
+            Some(&b"write error: stdout: Input/output error\n\0"[..])
+        );
     }
 }

@@ -1219,10 +1219,12 @@ pub fn initialize_file_variables(
                         &raw mut (*p).variable.fileinfo,
                         (*p).variable.name,
                         (*p).variable.value,
-                        (*p).variable.origin(),
-                        (*p).variable.flavor(),
-                        (*p).variable.conditional() as i32,
-                        s_pattern,
+                        VariableAssignment {
+                            origin: (*p).variable.origin(),
+                            flavor: (*p).variable.flavor(),
+                            conditional: (*p).variable.conditional() != 0,
+                            scope: s_pattern,
+                        },
                     ) {
                         Ok(v) => v.as_mut().expect("do_variable_definition returned null"),
                         Err(e) => {
@@ -2361,21 +2363,39 @@ pub unsafe fn shell_result(
     // caller's expansion buffer is never left displaced by this shell.
     crate::expand::claim_expansion(outcome.map(|_| ()), swap_variable_buffer(ctx, buf, len))
 }
+/// How a variable definition is to be applied: where it came from, which
+/// assignment operator produced it, whether it was a conditional (`?=`)
+/// assignment, and which variable set it lands in.
+///
+/// These four always travel together from the parsed assignment into
+/// [`do_variable_definition`], so they are bundled rather than passed as
+/// separate positional arguments.
+#[derive(Clone, Copy, Debug)]
+pub struct VariableAssignment {
+    pub origin: variable_origin,
+    pub flavor: variable_flavor,
+    /// `?=`: leave an already-defined variable untouched.
+    pub conditional: bool,
+    pub scope: variable_scope,
+}
+
 /// # Safety
 ///
 /// C-style API operating on raw pointers inherited from the c2rust
 /// translation; all pointer arguments must be valid for the call.
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn do_variable_definition(
     ctx: &crate::execctx::ExecContext,
     flocp: *const Floc,
     varname: *const ::core::ffi::c_char,
     value: *const ::core::ffi::c_char,
-    origin: variable_origin,
-    mut flavor: variable_flavor,
-    conditional: i32,
-    scope: variable_scope,
+    assignment: VariableAssignment,
 ) -> Result<*mut variable, crate::build_result::BuildError> {
+    let VariableAssignment {
+        origin,
+        mut flavor,
+        conditional,
+        scope,
+    } = assignment;
     // Set to false by the one branch that must keep the existing value
     // (appending an empty string); every other branch defines the variable.
     let mut do_define = true;
@@ -2383,7 +2403,7 @@ pub unsafe fn do_variable_definition(
     let mut alloc_value: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
     let mut v: *mut variable = ::core::ptr::null_mut::<variable>();
     let mut append: i32 = 0;
-    if conditional != 0 {
+    if conditional {
         v = lookup_variable(ctx, varname, strlen(varname) as size_t)?;
         if !v.is_null() {
             return Ok(v);
@@ -2567,7 +2587,7 @@ pub unsafe fn do_variable_definition(
             .as_mut()
             .expect("define_variable_in_set returns a non-null variable pointer");
         vr.set_append(append as ::core::ffi::c_uint as ::core::ffi::c_uint);
-        vr.set_conditional(conditional as ::core::ffi::c_uint as ::core::ffi::c_uint);
+        vr.set_conditional(u32::from(conditional));
     }
     free(alloc_value as *mut ::core::ffi::c_void);
     Ok(match v.as_mut() {
@@ -2725,10 +2745,12 @@ pub unsafe fn try_variable_definition(
         flocp,
         v.name,
         v.value,
-        origin,
-        v.flavor(),
-        v.conditional() as i32,
-        scope,
+        VariableAssignment {
+            origin,
+            flavor: v.flavor(),
+            conditional: v.conditional() != 0,
+            scope,
+        },
     );
     free(v.name as *mut ::core::ffi::c_void);
     defined
@@ -3491,6 +3513,71 @@ mod initialize_file_variables_tests {
                 .pat_searched,
             "child's pattern search ran"
         );
+    }
+}
+
+#[cfg(test)]
+mod do_variable_definition_tests {
+    use super::{
+        VariableAssignment, do_variable_definition, f_recursive, init_hash_global_variable_set,
+        o_file, s_global,
+    };
+
+    fn assignment(conditional: bool) -> VariableAssignment {
+        VariableAssignment {
+            origin: o_file,
+            flavor: f_recursive,
+            conditional,
+            scope: s_global,
+        }
+    }
+
+    /// `?=` defines an unset variable and records it as conditional; a second
+    /// `?=` leaves the existing value alone; a plain `=` then overwrites it and
+    /// clears the conditional bit.
+    #[test]
+    fn conditional_assignment_only_defines_unset_variables() {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let name = c"DVD_PROBE";
+        // SAFETY: the context is fresh and its global set is initialised before
+        // use; every string handed across is a NUL-terminated literal that
+        // outlives the call, and the returned `variable` lives in that set.
+        unsafe {
+            init_hash_global_variable_set(&ctx);
+            let first = do_variable_definition(
+                &ctx,
+                core::ptr::null(),
+                name.as_ptr(),
+                c"first".as_ptr(),
+                assignment(true),
+            ).expect("first ?= rejected");
+            assert!(!first.is_null());
+            assert_eq!(core::ffi::CStr::from_ptr((*first).value), c"first");
+            assert_eq!((*first).conditional(), 1);
+
+            let second = do_variable_definition(
+                &ctx,
+                core::ptr::null(),
+                name.as_ptr(),
+                c"second".as_ptr(),
+                assignment(true),
+            ).expect("second ?= rejected");
+            assert!(!second.is_null());
+            assert_eq!(second, first, "?= hands back the existing variable");
+            assert_eq!(core::ffi::CStr::from_ptr((*second).value), c"first");
+
+            let third = do_variable_definition(
+                &ctx,
+                core::ptr::null(),
+                name.as_ptr(),
+                c"third".as_ptr(),
+                assignment(false),
+            ).expect("= rejected");
+            assert!(!third.is_null());
+            assert_eq!(core::ffi::CStr::from_ptr((*third).value), c"third");
+            assert_eq!((*third).conditional(), 0);
+        }
     }
 }
 

@@ -2,6 +2,62 @@
 
 # C2Rust Porting Rules
 
+## Lint budget: never raise a count (hard gate)
+
+Cleanup is graded by crate-wide counts from `cargo clippy --lib` of: `unsafe_code`
+(one per `unsafe` block/fn), `unsafe_op_in_unsafe_fn`, and clippy's
+`undocumented_unsafe_blocks`, `missing_safety_doc`, `multiple_unsafe_ops_per_block`,
+`ptr_as_ptr`, `ptr_offset_with_cast`, `borrow_as_ptr`, `cast_possible_truncation`,
+`cast_sign_loss`, `cast_possible_wrap`. If ANY one rises, the change fails, even if
+others fall. A smaller function that adds one `as` cast or one extra `unsafe`
+block is a regression.
+
+1. These lints are OFF by default, so a plain `cargo clippy --lib` shows none of
+   them and a zero-looking baseline is meaningless. Measure with the grader's flags,
+   before editing and again after your last edit, and compare per lint:
+   `L=unsafe_code; for x in unsafe_op_in_unsafe_fn clippy::undocumented_unsafe_blocks
+   clippy::missing_safety_doc clippy::multiple_unsafe_ops_per_block clippy::ptr_as_ptr
+   clippy::ptr_offset_with_cast clippy::borrow_as_ptr clippy::cast_possible_truncation
+   clippy::cast_sign_loss clippy::cast_possible_wrap; do L="$L -W $x"; done;
+   touch src/lib.rs; cargo clippy --lib --message-format=json -- -W $L 2>/dev/null |
+   grep -oE '"code":\{"code":"[A-Za-z0-9_:]+"' | sort | uniq -c`. Fix every rise.
+   (`E0133` in that output is `unsafe_op_in_unsafe_fn`; ignore other lint names.)
+2. Prefer ONE `unsafe` block per function. Do not split one block into several,
+   do not wrap an unsafe call in a new block inside an existing `unsafe fn`
+   (that adds `unsafe_code` and often `multiple_unsafe_ops_per_block`); keep a
+   block to a single unsafe operation (hoist safe work out of it).
+3. No new `as` casts. Use `.cast::<T>()`/`.cast_mut()` for pointers,
+   `T::from`/`try_from`/`usize::try_from(..).ok()` or `u8::try_from` for integers,
+   and `ptr::from_ref`/`&raw const` instead of `&x as *const _`. When
+   bundling params into a struct, keep the field types equal to the caller's
+   existing types instead of converting at each call site (`x != 0` -> bool is fine;
+   `x as u8`/`as u32` is not).
+4. Do not turn an `unsafe fn` into a safe fn that callers must wrap in new
+   `unsafe` blocks, or change a pointer parameter's type so call sites need new
+   casts or `unsafe`, unless the net count per lint after the whole change still
+   does not rise (check with step 1).
+5. If a lint rises and you cannot remove it, revert that part of the edit and
+   keep the simpler form.
+
+### Making progress inside the budget (a change must lower at least one count)
+
+A rewrite that leaves every count equal still fails. Aim for a concrete net drop:
+- Each `unsafe { .. }` block or `unsafe fn` you eliminate is -1 `unsafe_code`; a
+  body with no raw-pointer deref/FFI call needs no `unsafe` at all.
+- `*p.offset(i as isize)` / `p.add(n as usize)` on a pointer you can bound: build one
+  slice with `from_raw_parts` (one unsafe op) and index it; this drops
+  `ptr_offset_with_cast` and the `as` casts. Several unsafe ops in one block: fold
+  them into one op or hoist the safe ones out (`multiple_unsafe_ops_per_block`).
+- `x as *const T` -> `.cast()`/`ptr::from_ref`; `as u8/usize/i32` -> `from`/`try_from`.
+- Missing/duplicate `// SAFETY:` comments are counted: put one directly above each
+  remaining `unsafe` block.
+- Do not copy a `#[allow(..)]` onto a new item (test oracle copies included); drop it
+  or restructure so none is needed.
+- Stay within 3 files: do not change a shared function's signature or return type
+  if that forces edits to several callers; keep the signature and convert inside.
+- Real C callbacks (signal handlers, function-pointer table entries) keep their
+  `unsafe extern "C" fn` signature; clean the body only.
+
 ## Issue tracking and project management
 
 Github issues should be used to track followups todos and basic project 

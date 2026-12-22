@@ -731,8 +731,9 @@ fn dead_children(ctx: &crate::execctx::ExecContext) -> u32 {
 /// `SIGCHLD` handler: record a reaped child and wake any blocked jobserver
 /// acquire. Async-signal-safe (an atomic increment plus `jobserver_signal`'s
 /// `close`). Reaches `ExecContext` through the `CTX_PTR` borrow channel since
-/// a real signal handler cannot carry an extra parameter.
-pub extern "C" fn child_handler(mut _sig: i32) {
+/// a real signal handler cannot carry an extra parameter. Stays `extern "C"`:
+/// it is installed with `sigaction` as the real `SIGCHLD` handler.
+pub extern "C" fn child_handler(_sig: i32) {
     crate::entry::try_with_exec_context(|ctx| {
         ctx.dead_children.0.fetch_add(1, Ordering::Relaxed);
     });
@@ -2654,7 +2655,6 @@ pub unsafe fn exec_command(
     }
     pid
 }
-#[allow(clippy::too_many_arguments)]
 unsafe fn construct_command_argv_internal(
     ctx: &crate::execctx::ExecContext,
     mut line: *mut ::core::ffi::c_char,
@@ -2662,8 +2662,6 @@ unsafe fn construct_command_argv_internal(
     mut shell: *const ::core::ffi::c_char,
     shellflags: *const ::core::ffi::c_char,
     ifs: *const ::core::ffi::c_char,
-    flags: i32,
-    mut _batch_filename: *mut *mut ::core::ffi::c_char,
 ) -> Result<*mut *mut ::core::ffi::c_char, crate::build_result::BuildError> {
     let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
     // Read-only tables (never reassigned): `const` avoids the `Sync` bound a
@@ -3061,8 +3059,6 @@ unsafe fn construct_command_argv_internal(
                 ::core::ptr::null::<::core::ffi::c_char>(),
                 ::core::ptr::null::<::core::ffi::c_char>(),
                 ::core::ptr::null::<::core::ffi::c_char>(),
-                flags,
-                ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
             )?;
             if !argv.is_null() {
                 let mut a: *mut *mut ::core::ffi::c_char;
@@ -3191,8 +3187,6 @@ unsafe fn construct_command_argv_internal(
             ::core::ptr::null::<::core::ffi::c_char>(),
             ::core::ptr::null::<::core::ffi::c_char>(),
             ::core::ptr::null::<::core::ffi::c_char>(),
-            flags,
-            ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
         )?;
     } else {
         free(new_line as *mut ::core::ffi::c_void);
@@ -3255,7 +3249,10 @@ pub unsafe fn construct_command_argv(
     restp: *mut *mut ::core::ffi::c_char,
     file: Option<FileId>,
     cmd_flags: i32,
-    batch_filename: *mut *mut ::core::ffi::c_char,
+    // Only the C port's Windows batch-mode path ever writes this; the Rust
+    // port has no such path, so it is accepted for caller compatibility and
+    // left untouched (callers keep their null initial value).
+    _batch_filename: *mut *mut ::core::ffi::c_char,
 ) -> Result<*mut *mut ::core::ffi::c_char, crate::build_result::BuildError> {
     // Look up SHELL/.SHELLFLAGS/IFS in the target's variable context (or the
     // global context when `file` is None — the former null `*mut File`). Each
@@ -3276,8 +3273,6 @@ pub unsafe fn construct_command_argv(
         shell as *mut ::core::ffi::c_char,
         shellflags,
         ifs,
-        cmd_flags,
-        batch_filename,
     )
 }
 
@@ -3573,6 +3568,22 @@ mod dead_children_tests {
 
         ctx.dead_children.0.fetch_sub(1, Ordering::Relaxed);
         assert_eq!(dead_children(&ctx), 1, "one processed");
+    }
+
+    /// `child_handler` bumps the installed context's `dead_children` by one
+    /// per delivery and leaves an unset jobserver read fd unset.
+    #[test]
+    fn child_handler_counts_reaped_child() {
+        let ctx = crate::entry::install_default_exec_context_for_test();
+        ctx.job_rfd.0.store(-1, Ordering::Relaxed);
+        let before = dead_children(ctx);
+
+        super::child_handler(libc::SIGCHLD);
+        assert_eq!(dead_children(ctx), before + 1, "one child recorded");
+
+        super::child_handler(libc::SIGCHLD);
+        assert_eq!(dead_children(ctx), before + 2, "each delivery counts");
+        assert_eq!(ctx.job_rfd.0.load(Ordering::Relaxed), -1, "no fd closed");
     }
 }
 

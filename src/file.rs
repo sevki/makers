@@ -1307,59 +1307,53 @@ pub unsafe fn remove_intermediates(ctx: &crate::execctx::ExecContext, sig: i32) 
         crate::output::trace_out(b"\n");
     }
 }
+/// Split a prerequisite list into [`DepNode`]s. Normal prerequisites come
+/// before a `|`; the order-only ones after it are tagged `ignore_mtime`.
+/// `.WAIT` markers are recognised in both halves.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `p` must point at a live, NUL-terminated, writable buffer.
 pub unsafe fn split_prereqs(
     ctx: &crate::execctx::ExecContext,
     mut p: *mut ::core::ffi::c_char,
 ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
-    // 0x100 = PARSEFS_NOSTRIP, 0x40 = PARSEFS_WAIT (recognise `.WAIT`).
+    /// Recognise `.WAIT` pseudo-prerequisites.
+    const PARSEFS_WAIT: i32 = 0x40;
+    let size = ::core::mem::size_of::<dep>();
+    let null = ::core::ptr::null::<::core::ffi::c_char>();
+
     let names = parse_file_seq(
         ctx,
         &raw mut p,
-        ::core::mem::size_of::<dep>() as size_t,
-        0x100_i32,
-        ::core::ptr::null::<::core::ffi::c_char>(),
-        0x40_i32,
+        size,
+        crate::entry::MAP_PIPE,
+        null,
+        PARSEFS_WAIT,
     )?;
     let mut deps: Vec<DepNode> = names
         .into_iter()
         .map(|n| dep_node_from_name(n.name, n.wait, false))
         .collect();
-    push_order_only_prereqs(ctx, p, &mut deps).map(|()| deps)
-}
 
-/// Append the order-only prerequisites that follow a `|` (tagged
-/// `ignore_mtime`) to `deps`. Split out of [`split_prereqs`] so the second
-/// `~`-expanding parse does not add a decision point to the first one's frame.
-///
-/// # Safety
-/// As [`split_prereqs`]: `p` must point just past the parsed head.
-unsafe fn push_order_only_prereqs(
-    ctx: &crate::execctx::ExecContext,
-    mut p: *mut ::core::ffi::c_char,
-    deps: &mut Vec<DepNode>,
-) -> Result<(), crate::build_result::BuildError> {
-    if p.as_ref().is_none_or(|c| *c == 0) {
-        return Ok(());
+    // `p` now rests on the `|` separating the order-only prerequisites, or on
+    // the terminating NUL when there are none.
+    if p.as_ref().is_some_and(|&c| c != 0) {
+        p = p.add(1);
+        let order_only = parse_file_seq(
+            ctx,
+            &raw mut p,
+            size,
+            crate::entry::MAP_NUL,
+            null,
+            PARSEFS_WAIT,
+        )?;
+        deps.extend(order_only.into_iter().map(|n| DepNode {
+            ignore_mtime: true,
+            ..dep_node_from_name(n.name, n.wait, false)
+        }));
     }
-    p = p.offset(1_i32 as isize);
-    let ood_names = parse_file_seq(
-        ctx,
-        &raw mut p,
-        ::core::mem::size_of::<dep>() as size_t,
-        0x1_i32,
-        ::core::ptr::null::<::core::ffi::c_char>(),
-        0x40_i32,
-    )?;
-    for n in ood_names {
-        let mut d = dep_node_from_name(n.name, n.wait, false);
-        d.ignore_mtime = true;
-        deps.push(d);
-    }
-    Ok(())
+    Ok(deps)
 }
 
 /// Build a fresh [`DepNode`] from an owned prerequisite name plus its `.WAIT`
@@ -1542,7 +1536,7 @@ pub unsafe fn expand_deps(
         name_c.push(0);
         let mut expanded = expand_string_for_file(ctx, &name_c, f)?;
 
-        let mut new = split_prereqs(ctx, expanded.as_mut_ptr() as *mut ::core::ffi::c_char)?;
+        let mut new = split_prereqs(ctx, expanded.as_mut_ptr().cast::<::core::ffi::c_char>())?;
         changed_dep = true;
         if new.is_empty() {
             continue;
@@ -2227,8 +2221,11 @@ pub unsafe fn file_timestamp_cons(
 }
 /// Sample the wall clock and pack it into a `FILE_TIMESTAMP`, returning the
 /// packed value together with the clock resolution (always `1` ns on the
-/// `std::time` path). Safe: the only `unsafe` is the inner `file_timestamp_cons`
-/// call, which is sound with a null filename.
+/// `std::time` path).
+///
+/// If the current time can't be represented, this reports the same
+/// `Current time: timestamp out of range: substituting …` diagnostic as
+/// [`file_timestamp_cons`] with no filename, and returns the substitute.
 pub fn file_timestamp_now(ctx: &crate::execctx::ExecContext) -> (uintmax_t, i32) {
     // The original c2rust translation tried clock_gettime(CLOCK_REALTIME),
     // then gettimeofday, then time(). On supported platforms the clock_gettime
@@ -2236,17 +2233,19 @@ pub fn file_timestamp_now(ctx: &crate::execctx::ExecContext) -> (uintmax_t, i32)
     // std::time::SystemTime::now (backed by CLOCK_REALTIME on Linux) preserves
     // the observed behavior; its pre-epoch handling lives in
     // `pack_file_timestamp`.
-    let resolution = 1;
-    // SAFETY: a null filename is the documented "no name" sentinel that
-    // `file_timestamp_cons` handles.
-    let stamp = unsafe {
-        file_timestamp_cons(
+    const RESOLUTION: i32 = 1;
+    let stamp = pack_file_timestamp(SystemTime::now()).unwrap_or_else(|substitute| {
+        crate::output::msg::error(
             ctx,
-            ::core::ptr::null::<::core::ffi::c_char>(),
-            SystemTime::now(),
-        )
-    };
-    (stamp, resolution)
+            None,
+            &format!(
+                "Current time: timestamp out of range: substituting {}",
+                file_timestamp_string(substitute)
+            ),
+        );
+        substitute
+    });
+    (stamp, RESOLUTION)
 }
 /// Render a packed `FILE_TIMESTAMP` exactly as GNU make's
 /// `file_timestamp_sprintf`: `YYYY-MM-DD HH:MM:SS` in **local** time, followed
@@ -3040,6 +3039,103 @@ mod tests {
                 "the prerequisite file is now in the table"
             );
         }
+    }
+
+    /// Verbatim pre-cleanup `split_prereqs` (and its `push_order_only_prereqs`
+    /// helper), kept as the differential oracle for the merged version.
+    unsafe fn split_prereqs_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut p: *mut ::core::ffi::c_char,
+    ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
+        let names = parse_file_seq(
+            ctx,
+            &raw mut p,
+            ::core::mem::size_of::<dep>() as size_t,
+            0x100_i32,
+            ::core::ptr::null::<::core::ffi::c_char>(),
+            0x40_i32,
+        )?;
+        let mut deps: Vec<DepNode> = names
+            .into_iter()
+            .map(|n| dep_node_from_name(n.name, n.wait, false))
+            .collect();
+        push_order_only_prereqs_unsafe_oracle(ctx, p, &mut deps).map(|()| deps)
+    }
+
+    unsafe fn push_order_only_prereqs_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut p: *mut ::core::ffi::c_char,
+        deps: &mut Vec<DepNode>,
+    ) -> Result<(), crate::build_result::BuildError> {
+        if p.as_ref().is_none_or(|c| *c == 0) {
+            return Ok(());
+        }
+        p = p.offset(1_i32 as isize);
+        let ood_names = parse_file_seq(
+            ctx,
+            &raw mut p,
+            ::core::mem::size_of::<dep>() as size_t,
+            0x1_i32,
+            ::core::ptr::null::<::core::ffi::c_char>(),
+            0x40_i32,
+        )?;
+        for n in ood_names {
+            let mut d = dep_node_from_name(n.name, n.wait, false);
+            d.ignore_mtime = true;
+            deps.push(d);
+        }
+        Ok(())
+    }
+
+    /// `split_prereqs` splits normal and `|` order-only prerequisites (the
+    /// latter tagged `ignore_mtime`), honours `.WAIT`, and agrees with the
+    /// preserved pre-cleanup oracle on every input.
+    #[test]
+    fn split_prereqs_matches_unsafe_oracle() {
+        let _g = FILE_GRAPH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let summarize = |deps: Vec<DepNode>| -> Vec<(String, bool, bool)> {
+            deps.into_iter()
+                .map(|d| (d.name, d.ignore_mtime, d.wait_here))
+                .collect()
+        };
+        let run = |input: &[u8], oracle: bool| {
+            let mut buf = input.to_vec();
+            buf.push(0);
+            let p = buf.as_mut_ptr().cast::<::core::ffi::c_char>();
+            // SAFETY: `buf` is a live, NUL-terminated, writable buffer.
+            let res = unsafe {
+                if oracle {
+                    split_prereqs_unsafe_oracle(&ctx, p)
+                } else {
+                    split_prereqs(&ctx, p)
+                }
+            };
+            summarize(res.expect("prerequisite list parses"))
+        };
+
+        let inputs: &[&[u8]] = &[
+            b"",
+            b"a b c",
+            b"a | b",
+            b"| oo1 oo2",
+            b"a .WAIT b | c .WAIT d",
+            b"  x\ty  |  ",
+        ];
+        for input in inputs {
+            assert_eq!(run(input, false), run(input, true), "input {input:?}");
+        }
+
+        let s = |n: &str, oo: bool, w: bool| (n.to_owned(), oo, w);
+        assert_eq!(
+            run(b"a .WAIT b | c", false),
+            vec![
+                s("a", false, false),
+                s("b", false, true),
+                s("c", true, false),
+            ]
+        );
     }
 
     /// `enter_prereqs([], _)` is a no-op returning an empty list.

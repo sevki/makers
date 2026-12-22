@@ -102,10 +102,12 @@ pub fn construct_include_path(
             NILF,
             b".INCLUDE_DIRS\0" as *const u8 as *const ::core::ffi::c_char,
             b"\0" as *const u8 as *const ::core::ffi::c_char,
-            o_default,
-            f_simple,
-            0,
-            s_global,
+            VariableAssignment {
+                origin: o_default,
+                flavor: f_simple,
+                conditional: false,
+                scope: s_global,
+            },
         )?;
     }
     for dir in &dirs {
@@ -120,10 +122,12 @@ pub fn construct_include_path(
                 NILF,
                 b".INCLUDE_DIRS\0" as *const u8 as *const ::core::ffi::c_char,
                 value,
-                o_default,
-                f_append,
-                0,
-                s_global,
+                VariableAssignment {
+                    origin: o_default,
+                    flavor: f_append,
+                    conditional: false,
+                    scope: s_global,
+                },
             )?;
         }
     }

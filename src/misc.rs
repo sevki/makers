@@ -459,41 +459,25 @@ pub fn skip_reference(bytes: &[u8]) -> usize {
 /// `*ptr` must be a valid NUL-terminated string; `lengthptr` must be null or
 /// valid for writes.
 pub unsafe fn find_next_token(ptr: *mut *const c_char, lengthptr: *mut size_t) -> *mut c_char {
-    assert!(!ptr.is_null(), "find_next_token: ptr must not be null");
-    let p: *const c_char = next_token(*ptr);
-    assert!(
-        !p.is_null(),
-        "find_next_token: token address must not be null"
-    );
-    if *p == 0 {
-        return null_mut();
-    }
+    let cursor = &mut *ptr;
+    let p = next_token(*cursor);
     // `find_next_token` is called once per token over a whitespace-separated
     // list, so it must NOT measure the whole remaining suffix (e.g. via
     // `strlen` + `end_of_token`) per call — that would regress tokenization
-    // from O(n) to O(n^2). Instead, scan only the current token with a
-    // pointer-based walk that stops at the first blank/NUL, exactly as the
-    // original inline `end_of_token` did.
-    let end = end_of_token_raw(p);
-    *ptr = end;
-    if !lengthptr.is_null() {
-        *lengthptr = end.offset_from(p) as size_t;
+    // from O(n) to O(n^2). Scan only the current token, stopping at the first
+    // blank/NUL. `next_token` already skipped leading blanks, so an empty
+    // token means `p` sits on the terminating NUL: no token remains.
+    let len = (0..)
+        .take_while(|&i| !stop_set(*p.wrapping_add(i), MAP_SPACE | MAP_NUL))
+        .count();
+    if len == 0 {
+        return null_mut();
     }
-    p as *mut c_char
-}
-
-/// Walk `p` to the first whitespace-or-NUL byte and return its address. This
-/// is the pointer-based equivalent of the public safe `end_of_token`, kept
-/// private and used ONLY by `find_next_token`'s per-token hot path so that
-/// tokenizing a whitespace-separated list stays O(n) (no `strlen` over the
-/// whole suffix per token).
-/// # Safety
-/// `p` must be a valid NUL-terminated string.
-unsafe fn end_of_token_raw(mut p: *const c_char) -> *mut c_char {
-    while !stop_set(*p, MAP_SPACE | MAP_NUL) {
-        p = p.add(1);
+    *cursor = p.wrapping_add(len);
+    if let Some(lengthptr) = lengthptr.as_mut() {
+        *lengthptr = len;
     }
-    p as *mut c_char
+    p
 }
 
 /// unlink(2) via `std::fs::remove_file`, with the C call sites' EINTR retry
@@ -1122,6 +1106,114 @@ mod make_toui_tests {
         assert_eq!(make_toui(c"4294967296"), Ok(0)); // u32::MAX + 1 -> 0
         // True u64 overflow saturates to ULONG_MAX, whose low 32 bits are all-ones.
         assert_eq!(make_toui(c"99999999999999999999999"), Ok(u32::MAX));
+    }
+}
+
+#[cfg(test)]
+mod find_next_token_tests {
+    use {
+        super::{MAP_NUL, MAP_SPACE, find_next_token, next_token, size_t, stop_set},
+        ::core::{
+            ffi::c_char,
+            ptr::{from_mut, null_mut},
+        },
+    };
+
+    /// Verbatim pre-refactor `find_next_token`, preserved as the behavior
+    /// oracle for the safe-indexing rewrite.
+    unsafe fn find_next_token_unsafe_oracle(
+        ptr: *mut *const c_char,
+        lengthptr: *mut size_t,
+    ) -> *mut c_char {
+        assert!(!ptr.is_null(), "find_next_token: ptr must not be null");
+        let p: *const c_char = next_token(*ptr);
+        assert!(
+            !p.is_null(),
+            "find_next_token: token address must not be null"
+        );
+        if *p == 0 {
+            return null_mut();
+        }
+        let end = end_of_token_raw(p);
+        *ptr = end;
+        if !lengthptr.is_null() {
+            *lengthptr = end.offset_from(p) as size_t;
+        }
+        p as *mut c_char
+    }
+
+    /// Verbatim pre-refactor helper used only by the oracle above.
+    unsafe fn end_of_token_raw(mut p: *const c_char) -> *mut c_char {
+        while !stop_set(*p, MAP_SPACE | MAP_NUL) {
+            p = p.add(1);
+        }
+        p as *mut c_char
+    }
+
+    type Finder = unsafe fn(*mut *const c_char, *mut size_t) -> *mut c_char;
+
+    /// Tokenize `input` with `f`, returning each token as (offset, length,
+    /// cursor offset after the call), plus the final cursor offset. When
+    /// `with_len` is false the length pointer is null and the reported
+    /// length is the sentinel `usize::MAX`.
+    fn tokenize(f: Finder, input: &[u8], with_len: bool) -> (Vec<(usize, usize, usize)>, usize) {
+        let buf: Vec<u8> = input.iter().copied().chain([0]).collect();
+        let base = buf.as_ptr().cast::<c_char>();
+        let mut cursor = base;
+        let mut out = Vec::new();
+        loop {
+            let mut len: size_t = usize::MAX;
+            let lp = if with_len {
+                from_mut(&mut len)
+            } else {
+                null_mut()
+            };
+            // SAFETY: `cursor` stays within the NUL-terminated `buf`.
+            let t = unsafe { f(&raw mut cursor, lp) };
+            let at = cursor.addr() - base.addr();
+            if t.is_null() {
+                return (out, at);
+            }
+            out.push((t.addr() - base.addr(), len, at));
+        }
+    }
+
+    #[test]
+    fn splits_whitespace_separated_words() {
+        let (toks, end) = tokenize(find_next_token, b"  foo\tbar  baz ", true);
+        assert_eq!(toks, vec![(2, 3, 5), (6, 3, 9), (11, 3, 14)]);
+        // Exhaustion leaves the cursor where the previous token ended.
+        assert_eq!(end, 14);
+        let (toks, end) = tokenize(find_next_token, b"", false);
+        assert!(toks.is_empty());
+        assert_eq!(end, 0);
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let samples: &[&[u8]] = &[
+            b"",
+            b" ",
+            b"\t \t",
+            b"a",
+            b" a",
+            b"a ",
+            b"a b",
+            b"foo  bar\tbaz",
+            b"x\ny",
+            b"\x80 \xff",
+            b"long-token-without-spaces",
+            b"  lead and trail  ",
+        ];
+        for &s in samples {
+            for with_len in [true, false] {
+                assert_eq!(
+                    tokenize(find_next_token, s, with_len),
+                    tokenize(find_next_token_unsafe_oracle, s, with_len),
+                    "input {s:?}, with_len {with_len}"
+                );
+            }
+        }
     }
 }
 

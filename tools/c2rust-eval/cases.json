@@ -1,0 +1,383 @@
+[
+ {
+  "id": "live_getcwd_into",
+  "tag": "ptr_arith",
+  "kind": "transform",
+  "fn": "getcwd_into",
+  "file": "src/entry.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/entry.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_variable_buffer_output",
+  "tag": "ptr_arith",
+  "kind": "transform",
+  "fn": "variable_buffer_output",
+  "file": "src/expand.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/expand.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_find_next_token",
+  "tag": "ptr_arith",
+  "kind": "transform",
+  "fn": "find_next_token",
+  "file": "src/misc.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/misc.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_func_findstring",
+  "tag": "ptr_arith",
+  "kind": "transform",
+  "fn": "func_findstring",
+  "file": "src/function.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/function.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_file_exists_p",
+  "tag": "ffi_scalar",
+  "kind": "transform",
+  "fn": "file_exists_p",
+  "file": "src/dir.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/dir.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_cwd_buffer_path",
+  "tag": "ffi_scalar",
+  "kind": "transform",
+  "fn": "cwd_buffer_path",
+  "file": "src/entry.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/entry.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_ar_member_pos",
+  "tag": "ffi_scalar",
+  "kind": "transform",
+  "fn": "ar_member_pos",
+  "file": "src/arscan.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/arscan.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_lookup_for_output",
+  "tag": "ffi_scalar",
+  "kind": "transform",
+  "fn": "lookup_for_output",
+  "file": "src/expand.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/expand.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_split_prereqs",
+  "tag": "null_sentinel",
+  "kind": "transform",
+  "fn": "split_prereqs",
+  "file": "src/file.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/file.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_vpath_lookup",
+  "tag": "null_sentinel",
+  "kind": "transform",
+  "fn": "vpath_lookup",
+  "file": "src/implicit.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/implicit.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_allocated_expand_variable",
+  "tag": "null_sentinel",
+  "kind": "transform",
+  "fn": "allocated_expand_variable",
+  "file": "src/expand.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/expand.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_file_timestamp_now",
+  "tag": "null_sentinel",
+  "kind": "transform",
+  "fn": "file_timestamp_now",
+  "file": "src/file.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/file.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_normalize_lookup_name_bytes",
+  "tag": "loop_simplify",
+  "kind": "transform",
+  "fn": "normalize_lookup_name_bytes",
+  "file": "src/file.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/file.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_hash_rehash",
+  "tag": "manual_alloc",
+  "kind": "transform",
+  "fn": "hash_rehash",
+  "file": "src/hash.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/hash.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_join_path",
+  "tag": "manual_alloc",
+  "kind": "transform",
+  "fn": "join_path",
+  "file": "src/findprog.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/findprog.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_read_dirstream",
+  "tag": "global_state",
+  "kind": "transform",
+  "fn": "read_dirstream",
+  "file": "src/dir.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/dir.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_working_directory_line",
+  "tag": "global_state",
+  "kind": "transform",
+  "fn": "working_directory_line",
+  "file": "src/output.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/output.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_debug_signal_handler",
+  "tag": "extern_c",
+  "kind": "extern_c",
+  "fn": "debug_signal_handler",
+  "file": "src/entry.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/entry.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "allow_write_oom_message",
+  "tag": "allow_removal",
+  "kind": "allow_removal",
+  "fn": "write_oom_message",
+  "file": "src/output.rs",
+  "lint": "clippy::write_with_newline",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/output.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "allow_finish_no_rule",
+  "tag": "allow_removal",
+  "kind": "allow_removal",
+  "fn": "finish_no_rule",
+  "file": "src/implicit.rs",
+  "lint": "clippy::too_many_arguments",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/implicit.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "allow_second_expansion_deps",
+  "tag": "allow_removal",
+  "kind": "allow_removal",
+  "fn": "second_expansion_deps",
+  "file": "src/implicit.rs",
+  "lint": "clippy::too_many_arguments",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/implicit.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "allow_define_variable_in_set",
+  "tag": "allow_removal",
+  "kind": "allow_removal",
+  "fn": "define_variable_in_set",
+  "file": "src/variable.rs",
+  "lint": "clippy::too_many_arguments",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/variable.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "allow_do_variable_definition",
+  "tag": "allow_removal",
+  "kind": "allow_removal",
+  "fn": "do_variable_definition",
+  "file": "src/variable.rs",
+  "lint": "clippy::too_many_arguments",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/variable.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "allow_apply_value_switch",
+  "tag": "allow_removal",
+  "kind": "allow_removal",
+  "fn": "apply_value_switch",
+  "file": "src/entry.rs",
+  "lint": "clippy::too_many_arguments",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/entry.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "allow_record_files",
+  "tag": "allow_removal",
+  "kind": "allow_removal",
+  "fn": "record_files",
+  "file": "src/read.rs",
+  "lint": "clippy::too_many_arguments",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/read.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "allow_ar_glob_match",
+  "tag": "allow_removal",
+  "kind": "allow_removal",
+  "fn": "ar_glob_match",
+  "file": "src/ar.rs",
+  "lint": "clippy::too_many_arguments",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/ar.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "allow_construct_command_argv_internal",
+  "tag": "allow_removal",
+  "kind": "allow_removal",
+  "fn": "construct_command_argv_internal",
+  "file": "src/job.rs",
+  "lint": "clippy::too_many_arguments",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/job.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_close_stdout",
+  "tag": "extern_c",
+  "kind": "extern_c",
+  "fn": "close_stdout",
+  "file": "src/entry.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/entry.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_fatal_error_signal",
+  "tag": "extern_c",
+  "kind": "extern_c",
+  "fn": "fatal_error_signal",
+  "file": "src/commands.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/commands.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_quote_for_env",
+  "tag": "extern_c",
+  "kind": "extern_c",
+  "fn": "quote_for_env",
+  "file": "src/entry.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/entry.rs"
+  ],
+  "reference": false
+ },
+ {
+  "id": "live_child_handler",
+  "tag": "extern_c",
+  "kind": "extern_c",
+  "fn": "child_handler",
+  "file": "src/job.rs",
+  "base": "dad4e4b1e5546ba33faadaba3c2ebf5236677b48",
+  "files_hint": [
+   "src/job.rs"
+  ],
+  "reference": false
+ }
+]
