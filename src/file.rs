@@ -27,11 +27,6 @@ use {
 };
 extern "C" {
     fn __ctype_b_loc() -> *mut *const ::core::ffi::c_ushort;
-    fn memmove(
-        __dest: *mut ::core::ffi::c_void,
-        __src: *const ::core::ffi::c_void,
-        __n: size_t,
-    ) -> *mut ::core::ffi::c_void;
     fn strlen(__s: *const ::core::ffi::c_char) -> size_t;
 }
 pub use crate::sys_stat::timespec;
@@ -337,11 +332,10 @@ pub use crate::recipe::Commands;
 use crate::{
     commands::{print_commands, set_file_variables},
     entry::{MAP_DIRSEP, db_level, second_expansion, stopchar_map, with_options},
-    expand::{expand_string_buf, expand_string_for_file, variable_buffer_output},
+    expand::{expand_string_buf, expand_string_for_file},
     floc::Floc,
-    function::patsubst_expand_pat,
     output::{FmtArg, error, fatal_err, perror_with_name},
-    read::{find_percent, parse_file_seq},
+    read::parse_file_seq,
     variable::{
         initialize_file_variables, lookup_variable, print_file_variables, print_target_variables,
     },
@@ -1370,94 +1364,75 @@ fn dep_node_from_name(name: Vec<u8>, wait: bool, static_pattern: bool) -> DepNod
         wait_here: wait,
     }
 }
-/// # Safety
+/// Resolve each prerequisite in `deps` to a file, entering it if needed.
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn enter_prereqs(
+/// With `stem` set (a static pattern rule), each prerequisite that does not
+/// need second expansion first has its first unquoted `%` replaced by the
+/// stem and is tagged with the stem. A prerequisite that expands to nothing
+/// is dropped. Without a stem, every resolved file is marked explicit.
+/// Prerequisites that need second expansion are passed through unresolved.
+pub fn enter_prereqs(
     ctx: &crate::execctx::ExecContext,
     mut deps: Vec<DepNode>,
     stem: Option<&[u8]>,
 ) -> Vec<DepNode> {
-    if deps.is_empty() {
-        return deps;
+    if let Some(stem) = stem {
+        deps = deps
+            .into_iter()
+            .filter_map(|d| apply_static_stem(d, stem))
+            .collect();
     }
-    if let Some(stem_bytes) = stem {
-        let pattern: *const ::core::ffi::c_char = b"%\0" as *const u8 as *const ::core::ffi::c_char;
-        let mut kept: Vec<DepNode> = Vec::with_capacity(deps.len());
-        for mut d in deps.into_iter() {
-            if d.needs_second_expansion {
-                kept.push(d);
-                continue;
-            }
-            // Mutable, NUL-terminated copy of the name for the in-place
-            // `find_percent` rewrite.
-            let mut nm: Vec<u8> = d.name.clone().into_bytes();
-            nm.push(0);
-            let nm_ptr = nm.as_mut_ptr() as *mut ::core::ffi::c_char;
-            let percent = find_percent(nm_ptr);
-            if !percent.is_null() {
-                // NUL-terminated stem for the C patsubst/expand helpers.
-                let mut stem_c: Vec<u8> = stem_bytes.to_vec();
-                stem_c.push(0);
-                let o: *mut ::core::ffi::c_char;
-                if stem_bytes.is_empty() {
-                    memmove(
-                        percent as *mut ::core::ffi::c_void,
-                        percent.offset(1_i32 as isize) as *const ::core::ffi::c_void,
-                        strlen(percent),
-                    );
-                    o = variable_buffer_output(
-                        ctx,
-                        ctx.variable_buffer.ptr(),
-                        nm_ptr,
-                        (strlen(nm_ptr) as size_t).wrapping_add(1),
-                    );
-                } else {
-                    o = patsubst_expand_pat(
-                        ctx,
-                        ctx.variable_buffer.ptr(),
-                        stem_c.as_ptr() as *const ::core::ffi::c_char,
-                        pattern,
-                        nm_ptr,
-                        pattern.offset(1_i32 as isize),
-                        percent.offset(1_i32 as isize),
-                    );
-                }
-                if *ctx.variable_buffer.ptr().offset(0_i32 as isize) as i32 == 0 {
-                    // Expanded to nothing: drop this prerequisite.
-                    continue;
-                } else {
-                    let result = ::core::slice::from_raw_parts(
-                        ctx.variable_buffer.ptr() as *const u8,
-                        o.offset_from(ctx.variable_buffer.ptr()) as usize,
-                    );
-                    d.name = String::from_utf8_lossy(result).into_owned();
-                }
-            }
-            d.stem = Some(String::from_utf8_lossy(stem_bytes).into_owned());
-            d.static_pattern = true;
-            kept.push(d);
-        }
-        deps = kept;
-    }
-    // Resolve targets to FileIds for non-second-expansion deps.
-    for d in deps.iter_mut() {
-        if !d.needs_second_expansion {
-            let name_bytes = d.name.clone().into_bytes();
-            let fid = lookup_file(ctx, &name_bytes).unwrap_or_else(|| enter_file(ctx, &name_bytes));
-            d.file = Some(fid);
-            d.static_pattern = false;
-            // The c2rust graph nulled `name` once `file` was resolved; we keep
-            // `name` (cheap owned String) for diagnostics and dep_name parity.
-            if stem.is_none() {
-                if let Some(node) = ctx.filenodes.get(fid) {
-                    node.lock().expect("file node lock poisoned").is_explicit = true;
-                }
+    for d in deps.iter_mut().filter(|d| !d.needs_second_expansion) {
+        let name = d.name.as_bytes();
+        let fid = lookup_file(ctx, name).unwrap_or_else(|| enter_file(ctx, name));
+        d.file = Some(fid);
+        d.static_pattern = false;
+        // The C code dropped `name` once `file` was resolved; it is kept here
+        // for diagnostics and `dep_name` parity.
+        if stem.is_none() {
+            if let Some(node) = ctx.filenodes.get(fid) {
+                node.lock().expect("file node lock poisoned").is_explicit = true;
             }
         }
     }
     deps
+}
+
+/// Apply a static-pattern `stem` to one prerequisite: substitute it for the
+/// first unquoted `%` in the name (dropping the quoting backslashes, as
+/// `find_percent` does) and tag the dep with the stem. Returns `None` when
+/// the name expands to nothing, so the caller drops the prerequisite.
+fn apply_static_stem(mut d: DepNode, stem: &[u8]) -> Option<DepNode> {
+    if d.needs_second_expansion {
+        return Some(d);
+    }
+    // NUL-terminated copy for the in-place unquoting scan.
+    let mut name = d.name.as_bytes().to_vec();
+    name.push(0);
+    if let Some(pct) = crate::parser::find_char_unquote_idx(&mut name, b'%') {
+        let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        name.truncate(len);
+        let expanded = if stem.is_empty() {
+            name.remove(pct);
+            if name.is_empty() {
+                return None;
+            }
+            // The previous port copied the terminating NUL into the name
+            // (the C code passes `strlen + 1` to the buffer); kept so this
+            // cleanup does not change behavior.
+            name.push(0);
+            name
+        } else {
+            crate::function::patsubst_bytes(stem, b"%", Some(0), &name, Some(pct))
+        };
+        if expanded.is_empty() {
+            return None;
+        }
+        d.name = String::from_utf8_lossy(&expanded).into_owned();
+    }
+    d.stem = Some(String::from_utf8_lossy(stem).into_owned());
+    d.static_pattern = true;
+    Some(d)
 }
 /// # Safety
 ///
@@ -3206,6 +3181,157 @@ mod tests {
             // dropped; the returned chain is empty.
             let out = enter_prereqs(&ctx, deps, Some(b""));
             assert!(out.is_empty(), "the empty-expanding prereq is removed");
+        }
+    }
+
+    /// The pre-cleanup c2rust body of `enter_prereqs`, kept verbatim as a
+    /// differential oracle for the safe version.
+    unsafe fn enter_prereqs_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut deps: Vec<DepNode>,
+        stem: Option<&[u8]>,
+    ) -> Vec<DepNode> {
+        use crate::{
+            expand::variable_buffer_output, function::patsubst_expand_pat, read::find_percent,
+        };
+        use libc::memmove;
+        if deps.is_empty() {
+            return deps;
+        }
+        if let Some(stem_bytes) = stem {
+            let pattern: *const ::core::ffi::c_char =
+                b"%\0" as *const u8 as *const ::core::ffi::c_char;
+            let mut kept: Vec<DepNode> = Vec::with_capacity(deps.len());
+            for mut d in deps.into_iter() {
+                if d.needs_second_expansion {
+                    kept.push(d);
+                    continue;
+                }
+                let mut nm: Vec<u8> = d.name.clone().into_bytes();
+                nm.push(0);
+                let nm_ptr = nm.as_mut_ptr() as *mut ::core::ffi::c_char;
+                let percent = find_percent(nm_ptr);
+                if !percent.is_null() {
+                    let mut stem_c: Vec<u8> = stem_bytes.to_vec();
+                    stem_c.push(0);
+                    let o: *mut ::core::ffi::c_char;
+                    if stem_bytes.is_empty() {
+                        memmove(
+                            percent as *mut ::core::ffi::c_void,
+                            percent.offset(1_i32 as isize) as *const ::core::ffi::c_void,
+                            strlen(percent),
+                        );
+                        o = variable_buffer_output(
+                            ctx,
+                            ctx.variable_buffer.ptr(),
+                            nm_ptr,
+                            (strlen(nm_ptr) as size_t).wrapping_add(1),
+                        );
+                    } else {
+                        o = patsubst_expand_pat(
+                            ctx,
+                            ctx.variable_buffer.ptr(),
+                            stem_c.as_ptr() as *const ::core::ffi::c_char,
+                            pattern,
+                            nm_ptr,
+                            pattern.offset(1_i32 as isize),
+                            percent.offset(1_i32 as isize),
+                        );
+                    }
+                    if *ctx.variable_buffer.ptr().offset(0_i32 as isize) as i32 == 0 {
+                        continue;
+                    } else {
+                        let result = ::core::slice::from_raw_parts(
+                            ctx.variable_buffer.ptr() as *const u8,
+                            o.offset_from(ctx.variable_buffer.ptr()) as usize,
+                        );
+                        d.name = String::from_utf8_lossy(result).into_owned();
+                    }
+                }
+                d.stem = Some(String::from_utf8_lossy(stem_bytes).into_owned());
+                d.static_pattern = true;
+                kept.push(d);
+            }
+            deps = kept;
+        }
+        for d in deps.iter_mut() {
+            if !d.needs_second_expansion {
+                let name_bytes = d.name.clone().into_bytes();
+                let fid =
+                    lookup_file(ctx, &name_bytes).unwrap_or_else(|| enter_file(ctx, &name_bytes));
+                d.file = Some(fid);
+                d.static_pattern = false;
+                if stem.is_none() {
+                    if let Some(node) = ctx.filenodes.get(fid) {
+                        node.lock().expect("file node lock poisoned").is_explicit = true;
+                    }
+                }
+            }
+        }
+        deps
+    }
+
+    /// Drive the safe `enter_prereqs` and the preserved c2rust body over the
+    /// same inputs (each in a fresh context) and require identical results:
+    /// kept names, stems, flags, resolved files and the explicit marks.
+    #[test]
+    fn enter_prereqs_matches_unsafe_oracle() {
+        let _g = FILE_GRAPH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _b = crate::expand::VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let names: &[&[u8]] = &[
+            b"plain",
+            b"%.o",
+            b"lib%.a",
+            b"%",
+            b"a%b",
+            b"a\\%b%c",
+            b"a\\\\%b",
+            b"esc\\%only",
+            b"%%x",
+        ];
+        let stems: &[Option<&[u8]>] = &[None, Some(b"st"), Some(b""), Some(b"dir/st")];
+        let run = |second: bool,
+                   stem: Option<&[u8]>,
+                   oracle: bool|
+                   -> Vec<(String, Option<String>, bool, Option<FileId>, Option<bool>)> {
+            initialize_stopchar_map();
+            let ctx = crate::execctx::ExecContext::default();
+            // SAFETY: test-only setup of a fresh context's variable buffer.
+            unsafe { crate::expand::initialize_variable_output(&ctx) };
+            let mut deps: Vec<DepNode> = names
+                .iter()
+                .map(|n| dep_node_from_name(n.to_vec(), false, false))
+                .collect();
+            if second {
+                deps[1].needs_second_expansion = true;
+                deps[3].needs_second_expansion = true;
+            }
+            let out = if oracle {
+                // SAFETY: the oracle only touches buffers it owns plus `ctx`.
+                unsafe { enter_prereqs_unsafe_oracle(&ctx, deps, stem) }
+            } else {
+                enter_prereqs(&ctx, deps, stem)
+            };
+            out.into_iter()
+                .map(|d| {
+                    let explicit = d
+                        .file
+                        .and_then(|f| ctx.filenodes.get(f))
+                        .map(|n| n.lock().expect("file node lock poisoned").is_explicit);
+                    (d.name, d.stem, d.static_pattern, d.file, explicit)
+                })
+                .collect()
+        };
+        for &second in &[false, true] {
+            for &stem in stems {
+                assert_eq!(
+                    run(second, stem, false),
+                    run(second, stem, true),
+                    "stem {stem:?}, second expansion {second}"
+                );
+            }
         }
     }
 

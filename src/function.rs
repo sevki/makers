@@ -363,7 +363,7 @@ fn subst_bytes(text: &[u8], subst: &[u8], replace: &[u8], by_word: bool) -> Vec<
 /// each whitespace-separated token of `text` that matches `prefix%suffix` is
 /// rewritten (its stem spliced into `replace`'s `%`, if it has one) and the
 /// results are joined by single spaces; non-matching tokens pass through.
-fn patsubst_bytes(
+pub(crate) fn patsubst_bytes(
     text: &[u8],
     pattern: &[u8],
     pat_pct: Option<usize>,
