@@ -465,19 +465,11 @@ pub unsafe fn find_next_token(ptr: *mut *const c_char, lengthptr: *mut size_t) -
 /// # Safety
 /// `name` must be a valid NUL-terminated path.
 pub unsafe fn unlink_c(name: *const c_char) -> i32 {
-    #[cfg(unix)]
-    use std::os::unix::ffi::OsStrExt;
-    #[cfg(target_os = "wasi")]
-    use std::os::wasi::ffi::OsStrExt;
-    let os = ::std::ffi::OsStr::from_bytes(::core::ffi::CStr::from_ptr(name).to_bytes());
-    loop {
-        match ::std::fs::remove_file(os) {
-            Ok(()) => return 0,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                *__errno_location() = e.raw_os_error().unwrap_or(0);
-                return -1;
-            }
+    match remove_file_retrying(::core::ffi::CStr::from_ptr(name)) {
+        Ok(()) => 0,
+        Err(e) => {
+            crate::entry::set_errno(e.raw_os_error().unwrap_or(0));
+            -1
         }
     }
 }
@@ -1191,6 +1183,61 @@ mod tmpfile_tests {
             assert!(fd >= 0, "anonymous open_anon_tmpfd failed: {fd}");
             libc::close(fd);
         }
+    }
+
+    /// The pre-cleanup body of `unlink_c`, kept verbatim as a differential
+    /// oracle for the rewrite on top of `remove_file_retrying`/`set_errno`.
+    unsafe fn unlink_c_unsafe_oracle(name: *const ::core::ffi::c_char) -> i32 {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(target_os = "wasi")]
+        use std::os::wasi::ffi::OsStrExt;
+        let os = ::std::ffi::OsStr::from_bytes(::core::ffi::CStr::from_ptr(name).to_bytes());
+        loop {
+            match ::std::fs::remove_file(os) {
+                Ok(()) => return 0,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    *libc::__errno_location() = e.raw_os_error().unwrap_or(0);
+                    return -1;
+                }
+            }
+        }
+    }
+
+    // `unlink_c` and its preserved oracle agree on return value, errno and
+    // file-system effect for: a live file, a missing file (ENOENT), a
+    // directory (EISDIR/EPERM), and a path under a non-directory (ENOTDIR).
+    #[test]
+    fn unlink_c_matches_unsafe_oracle() {
+        let dir = std::env::temp_dir().join(format!("unlink_c_oracle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("subdir")).unwrap();
+        let file = dir.join("file");
+        let cpath =
+            |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        let run = |f: unsafe fn(*const ::core::ffi::c_char) -> i32, p: &std::ffi::CStr| unsafe {
+            *libc::__errno_location() = 0;
+            let r = f(p.as_ptr());
+            (r, *libc::__errno_location())
+        };
+        let cases = [
+            file.clone(),
+            dir.join("missing"),
+            dir.join("subdir"),
+            file.join("child"),
+        ];
+        for case in &cases {
+            let c = cpath(case);
+            std::fs::write(&file, b"x").unwrap();
+            let new = run(super::unlink_c, &c);
+            let new_exists = case.exists();
+            std::fs::write(&file, b"x").unwrap();
+            let old = run(unlink_c_unsafe_oracle, &c);
+            assert_eq!(new, old, "{case:?}");
+            assert_eq!(new_exists, case.exists(), "{case:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // `remove_file_retrying` unlinks an existing file and, on a missing one,
