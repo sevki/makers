@@ -304,10 +304,14 @@ pub unsafe fn xmalloc(size: size_t) -> *mut c_void {
 }
 
 /// Like `calloc` but abort via `out_of_memory` instead of returning null.
-/// # Safety
-/// The caller owns the returned allocation and must free it with `free`.
-pub unsafe fn xcalloc(size: size_t) -> *mut c_void {
-    let result = calloc(if size != 0 { size } else { 1 }, 1);
+///
+/// The returned pointer is a fresh, zeroed, non-null `malloc`-family
+/// allocation of at least `size` bytes; the caller owns it and must release
+/// it with `free`.
+pub fn xcalloc(size: size_t) -> *mut c_void {
+    // SAFETY: `calloc` has no preconditions; a null result is handled below.
+    // It must stay a libc allocation because callers release it with `free`.
+    let result = unsafe { calloc(if size != 0 { size } else { 1 }, 1) };
     if result.is_null() {
         out_of_memory();
     }
@@ -537,6 +541,24 @@ pub fn spin(kind: &str) {
         eprintln!("SPIN on {name}");
         while crate::fs::exists(spinfile) {
             std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod xcalloc_tests {
+    use super::{free, xcalloc};
+
+    #[test]
+    fn xcalloc_returns_zeroed_non_null_memory() {
+        for size in [0usize, 1, 7, 64, 4096] {
+            let p = xcalloc(size).cast::<u8>();
+            assert!(!p.is_null());
+            // SAFETY: `xcalloc` returned at least `max(size, 1)` zeroed bytes.
+            let bytes = unsafe { ::core::slice::from_raw_parts(p, size.max(1)) };
+            assert!(bytes.iter().all(|&b| b == 0));
+            // SAFETY: `p` is a live `calloc` allocation owned by this test.
+            unsafe { free(p.cast()) };
         }
     }
 }

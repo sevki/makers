@@ -771,7 +771,7 @@ pub unsafe fn define_variable_in_set(
         redefine_existing(ctx, vr, value, origin, recursive, flocp);
         return Ok(v);
     }
-    v = xcalloc(::core::mem::size_of::<variable>() as size_t) as *mut variable;
+    v = xcalloc(::core::mem::size_of::<variable>()).cast::<variable>();
     // SAFETY: `xcalloc` aborts on allocation failure, so `v` is non-null and
     // points to a zeroed `variable`. Bind a checked reference for the rest of
     // this block so all field accesses go through a provably-valid reference.

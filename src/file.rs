@@ -372,7 +372,7 @@ pub const f_bogus: variable_flavor = 0;
 /// helpers operate on any of them without layout punning.
 pub trait SeqNode: NextLinked {
     /// Allocate a zeroed node on the C heap (chains are freed with `free`).
-    unsafe fn alloc() -> *mut Self;
+    fn alloc() -> *mut Self;
     unsafe fn name(this: *const Self) -> *const ::core::ffi::c_char;
     unsafe fn set_name(this: *mut Self, name: *const ::core::ffi::c_char);
     unsafe fn set_next(this: *mut Self, next: *mut Self);
@@ -397,8 +397,8 @@ macro_rules! impl_seq_node {
             }
         }
         impl SeqNode for $t {
-            unsafe fn alloc() -> *mut Self {
-                xcalloc(::core::mem::size_of::<Self>() as size_t) as *mut Self
+            fn alloc() -> *mut Self {
+                xcalloc(::core::mem::size_of::<Self>()).cast::<Self>()
             }
             unsafe fn name(this: *const Self) -> *const ::core::ffi::c_char {
                 if this.is_null() {
