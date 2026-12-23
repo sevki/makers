@@ -10,7 +10,7 @@ use crate::{
     entry::db_level,
     floc::Floc,
     output::{FmtArg, fatal_err},
-    strcache::strcache_add_len,
+    strcache::strcache_add_bytes,
 };
 
 use {
@@ -20,8 +20,6 @@ use {
     },
     rustc_hash::FxHashMap,
 };
-
-use libc::strlen;
 
 pub use crate::sys_stat::{stat, timespec};
 
@@ -164,7 +162,7 @@ fn d_type_of(kind: Option<crate::fs::FileKind>) -> c_uchar {
 /// `DB_VERBOSE`: `-d`-style debug output enabled in `db_level`.
 const DB_VERBOSE: i32 = 0x2;
 
-pub const MAX_OPEN_DIRECTORIES: i32 = 10;
+pub const MAX_OPEN_DIRECTORIES: u32 = 10;
 
 /// Forget everything cached about `dc`, closing its stream if open.
 fn clear_directory_contents(ctx: &crate::execctx::ExecContext, dc: &mut DirectoryContents) {
@@ -181,97 +179,89 @@ fn clear_directory_contents(ctx: &crate::execctx::ExecContext, dc: &mut Director
 /// Look up (or create) the cache entry for directory `name`, refreshing
 /// it when a new command has run since it was cached.
 ///
-/// # Safety
-///
-/// `name` must be a NUL-terminated path.
-pub unsafe fn find_directory(
+/// Returns a copy of the entry, which stays in `ctx.directories` keyed by
+/// `name`'s bytes; modify it through that table.
+pub fn find_directory(
     ctx: &crate::execctx::ExecContext,
-    name: *const c_char,
-) -> Result<*mut directory, crate::build_result::BuildError> {
-    // Look the directory up by its name bytes in the idiomatic `FxHashMap`
-    // cache on the context.
-    let key: Box<[u8]> = ::core::ffi::CStr::from_ptr(name).to_bytes().into();
-    let dir: *mut directory = {
-        let mut table = ctx.directories.0.borrow_mut();
-        if let Some(boxed) = table.get_mut(&key) {
+    name: &::core::ffi::CStr,
+) -> Result<directory, crate::build_result::BuildError> {
+    use ::std::collections::hash_map::Entry;
+
+    let name_bytes = name.to_bytes();
+    let command_count = crate::entry::opt_command_count(ctx);
+    // Look the directory up by its name bytes in the `FxHashMap` cache on the
+    // context. Both tables stay borrowed until the entry is fully refreshed.
+    let mut table = ctx.directories.0.borrow_mut();
+    let dir: &mut directory = match table.entry(Box::from(name_bytes)) {
+        Entry::Occupied(slot) => {
+            let dir = slot.into_mut();
+            // SAFETY: a non-null `contents` points at a boxed `DirectoryContents`
+            // held by `ctx.directory_contents` (or leaked for the run by
+            // `impossible_contents`); it is never freed, and no other reference
+            // to it is live while this entry is refreshed.
+            let contents = unsafe { dir.contents.as_mut() };
             // Cache hit: still valid unless a command has run since. Prefer the
             // shared contents counter: another name for the same directory may
             // have refreshed it already this command.
-            let ctr = match boxed.contents.as_ref() {
-                Some(dc) => dc.counter,
-                None => boxed.counter,
-            };
-            if ctr == crate::entry::opt_command_count(ctx) {
-                // Valid hit. The `Box` keeps the entry at a stable heap address,
-                // so this raw pointer outlives the released map borrow.
-                return Ok((&mut **boxed) as *mut directory);
+            let ctr = contents.as_ref().map_or(dir.counter, |dc| dc.counter);
+            if ctr == command_count {
+                return Ok(**dir);
             }
             if DB_VERBOSE & db_level(ctx) != 0 {
                 crate::output::trace_parts(&[
                     b"Directory ",
-                    ::core::ffi::CStr::from_ptr(name).to_bytes(),
+                    name_bytes,
                     b" cache invalidated (count ",
                     ctr.to_string().as_bytes(),
                     b" != command ",
-                    crate::entry::opt_command_count(ctx).to_string().as_bytes(),
+                    command_count.to_string().as_bytes(),
                     b")\n",
                 ]);
             }
-            if let Some(contents) = boxed.contents.as_mut() {
-                clear_directory_contents(ctx, contents);
+            if let Some(dc) = contents {
+                clear_directory_contents(ctx, dc);
             }
-            (&mut **boxed) as *mut directory
-        } else {
-            let len = strlen(name);
-            // SAFETY: a zeroed `directory` is a valid (inert) entry — null
-            // `contents`, zero `counter`; we set its interned name immediately.
-            let mut new: Box<directory> = Box::new(::core::mem::zeroed());
-            new.name = strcache_add_len(ctx, name, len);
-            let boxed = table.entry(key).or_insert(new);
-            (&mut **boxed) as *mut directory
+            dir
         }
+        Entry::Vacant(slot) => slot.insert(Box::new(directory {
+            name: strcache_add_bytes(ctx, name_bytes),
+            counter: 0,
+            contents: null_mut(),
+        })),
     };
-    let dir_ref = dir.as_mut().expect("directory entry just selected");
-    dir_ref.contents = null_mut();
-    dir_ref.counter = crate::entry::opt_command_count(ctx);
+    dir.contents = null_mut();
+    dir.counter = command_count;
 
-    let dirpath = crate::fs::path_from_c(name);
+    let dirpath = crate::fs::path(name_bytes);
     let Ok(meta) = crate::fs::metadata(dirpath) else {
         // Couldn't stat the directory; leave a contents-less entry.
-        return Ok(dir);
+        return Ok(*dir);
     };
 
     // Directory contents are shared across names via the file-identity key,
-    // held in the idiomatic `FxHashMap` cache on the context.
+    // held in the `FxHashMap` cache on the context.
     let key = match meta.id() {
         Some(id) => DirKey::Id(id),
-        None => DirKey::Path(Box::from(::core::ffi::CStr::from_ptr(name).to_bytes())),
+        None => DirKey::Path(Box::from(name_bytes)),
     };
-    let dc: *mut DirectoryContents = {
-        let mut table = ctx.directory_contents.0.borrow_mut();
-        let entry = table.entry(key.clone()).or_insert_with(|| {
-            // Freshly created, matching the former `xcalloc`: no file map yet
-            // (`None`), no open stream, zero `counter`.
-            Box::new(DirectoryContents {
-                key: Some(key),
-                dirfiles: None,
-                counter: 0,
-                dirstream: None,
-            })
-        });
-        // The `Box` keeps the contents at a stable heap address across later
-        // map inserts/rehashes, so this raw pointer (stored in `directory.contents`
-        // and handed to the glob dirstream) stays valid for the run.
-        (&mut **entry) as *mut DirectoryContents
-    };
-    let dc = dc.as_mut().expect("DirectoryContents entry just selected");
-    dir_ref.contents = dc;
+    let mut contents_table = ctx.directory_contents.0.borrow_mut();
+    let dc: &mut DirectoryContents = contents_table.entry(key.clone()).or_insert_with(|| {
+        // Freshly created, matching the former `xcalloc`: no file map yet
+        // (`None`), no open stream, zero `counter`.
+        Box::new(DirectoryContents {
+            key: Some(key),
+            dirfiles: None,
+            counter: 0,
+            dirstream: None,
+        })
+    });
 
-    if dc.counter != crate::entry::opt_command_count(ctx) {
+    let mut read_now = false;
+    if dc.counter != command_count {
         if dc.counter != 0 {
             clear_directory_contents(ctx, dc);
         }
-        dc.counter = crate::entry::opt_command_count(ctx);
+        dc.counter = command_count;
         dc.dirstream = crate::fs::open_dir(dirpath).ok();
         if dc.dirstream.is_none() {
             // Unreadable: cache that fact with no file map.
@@ -279,25 +269,35 @@ pub unsafe fn find_directory(
         } else {
             dc.dirfiles = Some(FxHashMap::default());
             ctx.open_directories.set(ctx.open_directories.get() + 1);
-            if ctx.open_directories.get() == MAX_OPEN_DIRECTORIES as u32 {
-                // Too many streams open: read this one to completion now.
-                // `map` rather than `?`: the entry is fully built either way,
-                // so the read's verdict is threaded out without branching here.
-                return dir_contents_file_exists_p(ctx, dir, null()).map(|_| dir);
-            }
+            // Too many streams open: read this one to completion now.
+            read_now = ctx.open_directories.get() == MAX_OPEN_DIRECTORIES;
         }
     }
-    Ok(dir)
+    // The `Box` keeps the contents at a stable heap address across later map
+    // inserts/rehashes, so this pointer (also handed to the glob dirstream)
+    // stays valid for the run.
+    dir.contents = ::core::ptr::from_mut(dc);
+    let found = *dir;
+    drop(contents_table);
+    drop(table);
+
+    if !read_now {
+        return Ok(found);
+    }
+    // SAFETY: `found.contents` was just pointed at a live boxed entry of
+    // `ctx.directory_contents`, no table borrow is held, and a null filename
+    // reads to the end. `map` rather than `?`: the entry is fully built
+    // either way, so the read's verdict is threaded out unchanged.
+    unsafe { dir_contents_file_exists_p(ctx, &found, null()) }.map(|_| found)
 }
 
 /// Does `filename` exist in `dir`? Reads the directory incrementally,
 /// caching every entry seen; a null `filename` reads to the end.
 unsafe fn dir_contents_file_exists_p(
     ctx: &crate::execctx::ExecContext,
-    dir: *mut directory,
+    dir: &directory,
     filename: *const c_char,
 ) -> Result<i32, crate::build_result::BuildError> {
-    let dir = dir.as_ref().expect("dir_contents_file_exists_p: null dir");
     let Some(dc) = dir.contents.as_mut() else {
         // The directory could not be stat'd.
         return Ok(0);
@@ -403,7 +403,8 @@ pub unsafe fn dir_file_exists_p(
 ) -> Result<i32, crate::build_result::BuildError> {
     // `and_then` rather than `?`: the lookup's verdict is the whole function,
     // so threading it through keeps this frame branch-free.
-    find_directory(ctx, dirname).and_then(|d| dir_contents_file_exists_p(ctx, d, filename))
+    find_directory(ctx, ::core::ffi::CStr::from_ptr(dirname))
+        .and_then(|d| dir_contents_file_exists_p(ctx, &d, filename))
 }
 
 /// Compute how `name` splits at its final slash.
@@ -532,22 +533,13 @@ pub fn file_impossible(
     Ok(())
 }
 
-/// Has `filename` been recorded as impossible?
-///
-/// # Safety
-///
-/// `filename` must be NUL-terminated; the directory tables must be
-/// initialized.
 /// The cached contents of directory `name`, or null when it has none. Split
 /// out of [`file_impossible_p`] so both arms share one lookup.
-///
-/// # Safety
-/// `name` must be NUL-terminated; the directory tables must be initialized.
-unsafe fn dir_contents_of(
+fn dir_contents_of(
     ctx: &crate::execctx::ExecContext,
-    name: *const c_char,
+    name: &::core::ffi::CStr,
 ) -> Result<*mut DirectoryContents, crate::build_result::BuildError> {
-    find_directory(ctx, name).map(|d| d.as_ref().map_or(::core::ptr::null_mut(), |d| d.contents))
+    find_directory(ctx, name).map(|d| d.contents)
 }
 
 /// Has `filename` been recorded as impossible?
@@ -583,10 +575,7 @@ fn split_for_contents<'n>(
             *base,
         ),
     };
-    // SAFETY: `dirname` is a valid NUL-terminated `&CStr`, and the directory
-    // tables live on `ctx`.
-    let contents = unsafe { dir_contents_of(ctx, dirname.as_ptr()) };
-    contents.map(|d| (d, base))
+    dir_contents_of(ctx, dirname).map(|d| (d, base))
 }
 
 /// Is `filename` marked impossible in `dir`'s cached contents?
@@ -612,7 +601,7 @@ pub unsafe fn dir_name(
     ctx: &crate::execctx::ExecContext,
     dir: *const c_char,
 ) -> Result<*const c_char, crate::build_result::BuildError> {
-    find_directory(ctx, dir).map(|d| d.as_ref().expect("find_directory never returns null").name)
+    find_directory(ctx, ::core::ffi::CStr::from_ptr(dir)).map(|d| d.name)
 }
 
 /// Append `n`, or `zero_word` when `n` is zero (the "No files" / "no
@@ -745,7 +734,7 @@ unsafe fn open_dirstream_cached(
     dir_file_exists_p(ctx, directory, null())?;
     // The entry was just validated for this command, so this second lookup
     // is a pure cache hit returning the same contents.
-    let contents = dir_contents_of(ctx, directory)?;
+    let contents = dir_contents_of(ctx, ::core::ffi::CStr::from_ptr(directory))?;
     let Some(dirfiles) = contents.as_ref().and_then(|dc| dc.dirfiles.as_ref()) else {
         return Ok(None);
     };
@@ -1394,13 +1383,209 @@ mod read_dirstream_tests {
     }
 }
 
+/// `find_directory` differentially tested against its pre-cleanup body.
+#[cfg(test)]
+pub(super) mod find_directory_tests {
+    use super::{
+        DB_VERBOSE, DirKey, DirectoryContents, MAX_OPEN_DIRECTORIES, clear_directory_contents,
+        dir_contents_file_exists_p, directory, find_directory,
+    };
+    use crate::{entry::db_level, execctx::ExecContext, strcache::strcache_add_len};
+    use ::core::ffi::{CStr, c_char};
+    use ::core::ptr::{null, null_mut};
+    use libc::strlen;
+    use rustc_hash::FxHashMap;
+
+    /// [`find_directory`] for the raw-pointer test oracles: looks `name` up,
+    /// then hands back the address of its entry in `ctx.directories`.
+    ///
+    /// # Safety
+    /// `name` must be NUL-terminated.
+    pub(in super::super) unsafe fn find_directory_ptr(
+        ctx: &ExecContext,
+        name: *const c_char,
+    ) -> Result<*mut directory, crate::build_result::BuildError> {
+        let name = CStr::from_ptr(name);
+        find_directory(ctx, name)?;
+        let mut table = ctx.directories.0.borrow_mut();
+        let dir = table
+            .get_mut(name.to_bytes())
+            .expect("find_directory caches every name it looks up");
+        Ok(::core::ptr::from_mut(&mut **dir))
+    }
+
+    /// The pre-cleanup `find_directory`, verbatim.
+    unsafe fn find_directory_unsafe_oracle(
+        ctx: &ExecContext,
+        name: *const c_char,
+    ) -> Result<*mut directory, crate::build_result::BuildError> {
+        // Look the directory up by its name bytes in the idiomatic `FxHashMap`
+        // cache on the context.
+        let key: Box<[u8]> = ::core::ffi::CStr::from_ptr(name).to_bytes().into();
+        let dir: *mut directory = {
+            let mut table = ctx.directories.0.borrow_mut();
+            if let Some(boxed) = table.get_mut(&key) {
+                let ctr = match boxed.contents.as_ref() {
+                    Some(dc) => dc.counter,
+                    None => boxed.counter,
+                };
+                if ctr == crate::entry::opt_command_count(ctx) {
+                    return Ok((&mut **boxed) as *mut directory);
+                }
+                if DB_VERBOSE & db_level(ctx) != 0 {
+                    crate::output::trace_parts(&[
+                        b"Directory ",
+                        ::core::ffi::CStr::from_ptr(name).to_bytes(),
+                        b" cache invalidated (count ",
+                        ctr.to_string().as_bytes(),
+                        b" != command ",
+                        crate::entry::opt_command_count(ctx).to_string().as_bytes(),
+                        b")\n",
+                    ]);
+                }
+                if let Some(contents) = boxed.contents.as_mut() {
+                    clear_directory_contents(ctx, contents);
+                }
+                (&mut **boxed) as *mut directory
+            } else {
+                let len = strlen(name);
+                let mut new: Box<directory> = Box::new(::core::mem::zeroed());
+                new.name = strcache_add_len(ctx, name, len);
+                let boxed = table.entry(key).or_insert(new);
+                (&mut **boxed) as *mut directory
+            }
+        };
+        let dir_ref = dir.as_mut().expect("directory entry just selected");
+        dir_ref.contents = null_mut();
+        dir_ref.counter = crate::entry::opt_command_count(ctx);
+
+        let dirpath = crate::fs::path_from_c(name);
+        let Ok(meta) = crate::fs::metadata(dirpath) else {
+            return Ok(dir);
+        };
+
+        let key = match meta.id() {
+            Some(id) => DirKey::Id(id),
+            None => DirKey::Path(Box::from(::core::ffi::CStr::from_ptr(name).to_bytes())),
+        };
+        let dc: *mut DirectoryContents = {
+            let mut table = ctx.directory_contents.0.borrow_mut();
+            let entry = table.entry(key.clone()).or_insert_with(|| {
+                Box::new(DirectoryContents {
+                    key: Some(key),
+                    dirfiles: None,
+                    counter: 0,
+                    dirstream: None,
+                })
+            });
+            (&mut **entry) as *mut DirectoryContents
+        };
+        let dc = dc.as_mut().expect("DirectoryContents entry just selected");
+        dir_ref.contents = dc;
+
+        if dc.counter != crate::entry::opt_command_count(ctx) {
+            if dc.counter != 0 {
+                clear_directory_contents(ctx, dc);
+            }
+            dc.counter = crate::entry::opt_command_count(ctx);
+            dc.dirstream = crate::fs::open_dir(dirpath).ok();
+            if dc.dirstream.is_none() {
+                dc.dirfiles = None;
+            } else {
+                dc.dirfiles = Some(FxHashMap::default());
+                ctx.open_directories.set(ctx.open_directories.get() + 1);
+                if ctx.open_directories.get() == MAX_OPEN_DIRECTORIES {
+                    return dir_contents_file_exists_p(ctx, &*dir, null()).map(|_| dir);
+                }
+            }
+        }
+        Ok(dir)
+    }
+
+    /// Everything observable about one lookup's entry: interned name, its
+    /// counter, and the contents' key, counter, file names and open stream.
+    type Observed = (Vec<u8>, u64, Option<(Option<DirKey>, u64, Option<Vec<Box<[u8]>>>, bool)>);
+
+    fn observe(dir: &directory) -> Observed {
+        // SAFETY: `name` is interned (never freed) and NUL-terminated; a
+        // non-null `contents` is a live boxed entry of the context's cache.
+        let (name, dc) = unsafe { (CStr::from_ptr(dir.name), dir.contents.as_ref()) };
+        let dc = dc.map(|dc| {
+            let files = dc.dirfiles.as_ref().map(|m| {
+                let mut v: Vec<_> = m.keys().cloned().collect();
+                v.sort();
+                v
+            });
+            (dc.key.clone(), dc.counter, files, dc.dirstream.is_some())
+        });
+        (name.to_bytes().to_vec(), dir.counter, dc)
+    }
+
+    /// Run `names` through each implementation on its own fresh context,
+    /// bumping the command count before the lookups listed in `bump_before`.
+    fn run(names: &[&CStr], bump_before: &[usize], oracle: bool) -> Vec<(Observed, u32)> {
+        let ctx = ExecContext::default();
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                if bump_before.contains(&i) {
+                    crate::entry::bump_command_count(&ctx);
+                }
+                let dir = if oracle {
+                    // SAFETY: `name` is NUL-terminated; the result points into
+                    // `ctx.directories`.
+                    unsafe { *find_directory_unsafe_oracle(&ctx, name.as_ptr()).expect("oracle") }
+                } else {
+                    find_directory(&ctx, name).expect("new")
+                };
+                (observe(&dir), ctx.open_directories.get())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let root =
+            std::env::temp_dir().join(format!("find_directory_oracle_{}", std::process::id()));
+        // More readable directories than `MAX_OPEN_DIRECTORIES`, so the
+        // read-to-completion throttle fires.
+        let subdirs: Vec<std::ffi::CString> = (0..12)
+            .map(|i| {
+                let d = root.join(format!("d{i}"));
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("f.txt"), b"x").unwrap();
+                std::ffi::CString::new(d.to_str().unwrap()).unwrap()
+            })
+            .collect();
+        let src = std::ffi::CString::new(format!("{manifest}/src")).unwrap();
+        let missing = std::ffi::CString::new(format!("{manifest}/no-such-dir.xyz")).unwrap();
+        let file = std::ffi::CString::new(format!("{manifest}/Cargo.toml")).unwrap();
+
+        let mut names: Vec<&CStr> = vec![c".", &src, &missing, &file, &src, c"."];
+        names.extend(subdirs.iter().map(|c| c.as_c_str()));
+        // Revisit after the command count moves on: every entry is refreshed.
+        names.extend([&src as &CStr, &missing, &file, &subdirs[0]]);
+        let bump_before = [names.len() - 4];
+
+        let new = run(&names, &bump_before, false);
+        let oracle = run(&names, &bump_before, true);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(new, oracle);
+        // The tenth opened stream was drained on the spot.
+        assert!(
+            new.iter()
+                .any(|(_, open)| *open == MAX_OPEN_DIRECTORIES - 1)
+        );
+    }
+}
+
 /// `open_dirstream_cached` differentially tested against its pre-cleanup body.
 #[cfg(test)]
 mod open_dirstream_tests {
-    use super::{
-        DirStream, dir_contents_file_exists_p, file_impossible, find_directory,
-        open_dirstream_cached,
-    };
+    use super::find_directory_tests::find_directory_ptr;
+    use super::{DirStream, dir_contents_file_exists_p, file_impossible, open_dirstream_cached};
     use crate::execctx::ExecContext;
     use ::core::ffi::{CStr, c_char, c_void};
     use ::core::ptr::{null, null_mut};
@@ -1411,7 +1596,7 @@ mod open_dirstream_tests {
         directory: *const c_char,
     ) -> Result<*mut c_void, crate::build_result::BuildError> {
         {
-            let dir = find_directory(ctx, directory)?
+            let dir = find_directory_ptr(ctx, directory)?
                 .as_mut()
                 .expect("find_directory never returns null");
             let Some(dc) = dir.contents.as_mut() else {
@@ -1423,7 +1608,7 @@ mod open_dirstream_tests {
                 return Ok(null_mut());
             }
             // Read it all in now so the cache is complete.
-            dir_contents_file_exists_p(ctx, &raw mut *dir, null())?;
+            dir_contents_file_exists_p(ctx, dir, null())?;
 
             let entries: Vec<(Box<[u8]>, Option<crate::fs::FileKind>)> = dc
                 .dirfiles
@@ -1508,9 +1693,10 @@ mod open_dirstream_tests {
 /// `file_impossible` differentially tested against its pre-cleanup body.
 #[cfg(test)]
 mod file_impossible_tests {
+    use super::find_directory_tests::find_directory_ptr as find_directory;
     use super::{
         DirFileEntry, DirectoryContents, dir_contents_of, directory, file_impossible,
-        file_impossible_p, find_directory, split_dir, split_for_contents,
+        file_impossible_p, split_dir, split_for_contents,
     };
     use crate::execctx::ExecContext;
     use ::core::ffi::{CStr, c_char};
@@ -1611,10 +1797,9 @@ mod file_impossible_tests {
         filename: *const c_char,
     ) -> Result<(*mut DirectoryContents, *const c_char), crate::build_result::BuildError> {
         match split_dir(::core::ffi::CStr::from_ptr(filename)) {
-            None => dir_contents_of(ctx, c".".as_ptr()).map(|d| (d, filename)),
-            Some((dirname, base)) => {
-                dir_contents_of(ctx, dirname.as_ptr().cast()).map(|d| (d, base.as_ptr()))
-            }
+            None => dir_contents_of(ctx, c".").map(|d| (d, filename)),
+            Some((dirname, base)) => dir_contents_of(ctx, CStr::from_ptr(dirname.as_ptr().cast()))
+                .map(|d| (d, base.as_ptr())),
         }
     }
 
