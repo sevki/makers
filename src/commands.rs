@@ -1229,7 +1229,10 @@ mod chop_commands_tests {
             split_recipe_lines(b"a\\\\\nb"),
             vec![b"a\\\\".to_vec(), b"b".to_vec()]
         );
-        assert_eq!(split_recipe_lines(b"\n\n"), vec![Vec::new(), Vec::new()]);
+        assert_eq!(
+            split_recipe_lines(b"\n\n"),
+            vec![Vec::<u8>::new(), Vec::new()]
+        );
     }
 
     #[test]
