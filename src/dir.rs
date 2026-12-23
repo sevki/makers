@@ -566,25 +566,31 @@ pub unsafe fn file_impossible_p(
 ) -> Result<i32, crate::build_result::BuildError> {
     // `and_then` rather than `?`: the lookup's verdict is the whole function,
     // so threading it through keeps this frame branch-free.
-    split_for_contents(ctx, filename).map(|(dir, base)| impossible_flag(dir, base))
+    split_for_contents(ctx, ::core::ffi::CStr::from_ptr(filename))
+        .map(|(dir, base)| impossible_flag(dir, base.as_ptr()))
 }
 
 /// Split `filename` at its final slash and return the directory part's cached
 /// contents (null when it has none) alongside the base name. Split out of
 /// [`file_impossible_p`] so both arms share one lookup.
-///
-/// # Safety
-/// As [`file_impossible_p`].
-unsafe fn split_for_contents(
+fn split_for_contents<'n>(
     ctx: &crate::execctx::ExecContext,
-    filename: *const c_char,
-) -> Result<(*mut DirectoryContents, *const c_char), crate::build_result::BuildError> {
-    match split_dir(::core::ffi::CStr::from_ptr(filename)) {
-        None => dir_contents_of(ctx, c".".as_ptr()).map(|d| (d, filename)),
-        Some((dirname, base)) => {
-            dir_contents_of(ctx, dirname.as_ptr().cast()).map(|d| (d, base.as_ptr()))
-        }
-    }
+    filename: &'n ::core::ffi::CStr,
+) -> Result<(*mut DirectoryContents, &'n ::core::ffi::CStr), crate::build_result::BuildError> {
+    // `split` owns the dirname buffer, so it must outlive the lookup below.
+    let split = split_dir(filename);
+    let (dirname, base) = match &split {
+        None => (c".", filename),
+        Some((dirname, base)) => (
+            ::core::ffi::CStr::from_bytes_with_nul(dirname)
+                .expect("split_dir NUL-terminates dirname exactly once"),
+            *base,
+        ),
+    };
+    // SAFETY: `dirname` is a valid NUL-terminated `&CStr`, and the directory
+    // tables live on `ctx`.
+    let contents = unsafe { dir_contents_of(ctx, dirname.as_ptr()) };
+    contents.map(|d| (d, base))
 }
 
 /// Is `filename` marked impossible in `dir`'s cached contents?
@@ -1507,8 +1513,8 @@ mod open_dirstream_tests {
 #[cfg(test)]
 mod file_impossible_tests {
     use super::{
-        DirFileEntry, DirectoryContents, directory, file_impossible, file_impossible_p,
-        find_directory, split_dir,
+        DirFileEntry, DirectoryContents, dir_contents_of, directory, file_impossible,
+        file_impossible_p, find_directory, split_dir, split_for_contents,
     };
     use crate::execctx::ExecContext;
     use ::core::ffi::{CStr, c_char};
@@ -1601,5 +1607,40 @@ mod file_impossible_tests {
         let new = verdicts(marks, probes, false);
         assert_eq!(new, verdicts(marks, probes, true));
         assert_eq!(new, [1, 0, 0, 1, 1, 1, 0]);
+    }
+
+    /// The pre-cleanup `split_for_contents`, verbatim.
+    unsafe fn split_for_contents_unsafe_oracle(
+        ctx: &ExecContext,
+        filename: *const c_char,
+    ) -> Result<(*mut DirectoryContents, *const c_char), crate::build_result::BuildError> {
+        match split_dir(::core::ffi::CStr::from_ptr(filename)) {
+            None => dir_contents_of(ctx, c".".as_ptr()).map(|d| (d, filename)),
+            Some((dirname, base)) => {
+                dir_contents_of(ctx, dirname.as_ptr().cast()).map(|d| (d, base.as_ptr()))
+            }
+        }
+    }
+
+    #[test]
+    fn split_for_contents_matches_oracle() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let in_src = std::ffi::CString::new(format!("{manifest}/src/dir.rs")).unwrap();
+        let names: &[&CStr] = &[
+            c"plain.o",
+            c"no-such-dir.xyz/ghost.o",
+            c"/at-root.o",
+            c"dir/",
+            &in_src,
+        ];
+        let ctx = ExecContext::default();
+        for name in names {
+            let (dir, base) = split_for_contents(&ctx, name).expect("new");
+            // SAFETY: `name` is NUL-terminated.
+            let (odir, obase) =
+                unsafe { split_for_contents_unsafe_oracle(&ctx, name.as_ptr()) }.expect("oracle");
+            assert_eq!(dir, odir, "{name:?}");
+            assert_eq!(base.as_ptr(), obase, "{name:?}");
+        }
     }
 }
