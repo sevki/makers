@@ -2067,25 +2067,32 @@ fn getcwd_into(buf: &mut [::core::ffi::c_char]) -> bool {
     false
 }
 
-/// # Safety
+/// Remove the temporary makefile that `-f -` copied stdin into, if one is
+/// registered and still live, and mark it gone (`stdin_offset = -1`).
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn temp_stdin_unlink(ctx: &crate::execctx::ExecContext) {
+/// A missing file is not an error; any other unlink failure is reported
+/// unless a fatal signal is being handled. errno is left set on failure,
+/// as the C `unlink` call left it.
+pub fn temp_stdin_unlink(ctx: &crate::execctx::ExecContext) {
+    if opt_stdin_offset(ctx) < 0 {
+        return;
+    }
     // A shared borrow, not a clone: this runs on the fatal-signal path, where
     // allocating is best avoided.
     let registered = ctx.temp_stdin_name.borrow();
-    if let (true, Some(nm)) = (opt_stdin_offset(ctx) >= 0, registered.as_deref()) {
-        let nm = nm.as_ptr();
-        with_options(ctx, |o| o.stdin_offset.set(-1));
-        let r = crate::misc::unlink_c(nm);
-        if r < 0 && *__errno_location() != ENOENT && !handling_fatal_signal(ctx) {
-            perror_with_name(
-                ctx,
-                b"unlink (temporary file): \0" as *const u8 as *const ::core::ffi::c_char,
-                nm,
-            );
-        }
+    let Some(nm) = registered.as_deref() else {
+        return;
+    };
+    with_options(ctx, |o| o.stdin_offset.set(-1));
+    let Err(e) = crate::misc::remove_file_retrying(nm) else {
+        return;
+    };
+    let code = e.raw_os_error().unwrap_or(0);
+    set_errno(code);
+    if code != ENOENT && !handling_fatal_signal(ctx) {
+        // SAFETY: both arguments are NUL-terminated C strings (a C-string
+        // literal and the registered `CStr`) that outlive the call.
+        unsafe { perror_with_name(ctx, c"unlink (temporary file): ".as_ptr(), nm.as_ptr()) };
     }
 }
 
@@ -2124,7 +2131,7 @@ pub unsafe fn main_0(
     // stable across the build-phase rebuild below, so this install stays valid.
     CTX_PTR.with(|p| p.set(&ctx as *const crate::execctx::ExecContext));
     initialize_variable_output(&ctx);
-    spin(b"main-entry\0" as *const u8 as *const ::core::ffi::c_char);
+    spin("main-entry");
     if check_io_state(&ctx) & 0x8 as ::core::ffi::c_uint != 0 {
         atexit(Some(close_stdout));
     }
@@ -2771,11 +2778,7 @@ pub unsafe fn main_0(
             // it), and the `Vec`'s Drop reclaims the buffer at end of scope —
             // RAII in place of the manual malloc/free pair.
             let mut owned: Vec<u8> = es.as_bytes_with_nul().to_vec();
-            eval_buffer(
-                &ctx,
-                owned.as_mut_ptr() as *mut ::core::ffi::c_char,
-                ::core::ptr::null::<Floc>(),
-            )?;
+            eval_buffer(&ctx, owned.as_mut_ptr().cast())?;
         }
         let mut value_0: Vec<u8> = Vec::new();
         for es in eval_strings.iter() {
@@ -4478,12 +4481,7 @@ unsafe fn decode_env_switches(
     len: size_t,
     origin: variable_origin,
 ) -> Result<(), crate::build_result::BuildError> {
-    let value = expand_variable_buf(
-        ctx,
-        ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        envar,
-        len,
-    )?;
+    let value = expand_variable_buf(ctx, ::core::slice::from_raw_parts(envar.cast::<u8>(), len))?;
     let mut bytes = ::core::ffi::CStr::from_ptr(value).to_bytes();
     while !bytes.is_empty() && stopchar_map()[bytes[0] as usize] & (0x2 | 0x4) != 0 {
         bytes = &bytes[1..];
@@ -4658,24 +4656,12 @@ unsafe fn define_tty_var(
     name: &'static [u8],
     fd: i32,
 ) -> Result<(), crate::build_result::BuildError> {
-    let tty: *const ::core::ffi::c_char = ttyname(fd);
-    define_variable_in_set(
-        ctx,
-        name.as_ptr() as *const ::core::ffi::c_char,
-        (name.len() - 1) as size_t,
-        if tty.is_null() {
-            b"true\0" as *const u8 as *const ::core::ffi::c_char
-        } else {
-            tty
-        },
-        o_default,
-        0,
-        (*ctx.variable_globals.current_variable_set_list.get()).set,
-        NILF,
-    )?
-    .as_mut()
-    .expect("define_variable_in_set always returns a variable")
-    .set_export(v_export as variable_export);
+    let tty = ttyname(fd).cast_const();
+    let value = if tty.is_null() { c"true".as_ptr() } else { tty };
+    crate::variable::define_named(ctx, name, value, o_default, 0)?
+        .as_mut()
+        .expect("define_variable_in_set always returns a variable")
+        .set_export(v_export);
     Ok(())
 }
 /// Define `name` as an empty, default-origin variable in the current scope and
@@ -5207,46 +5193,45 @@ pub unsafe fn print_data_base(ctx: &crate::execctx::ExecContext) {
         b"\n\n",
     ]);
 }
+/// Settle the jobserver at the end of a run (or before re-exec): return any
+/// tokens this make still holds, have the master make drain the pipe and
+/// check the count, then clear the jobserver state.
+///
+/// A `status` of 2 (make failed) releases held tokens back to the pipe; any
+/// other status treats held tokens as an internal accounting bug and
+/// diagnoses it instead.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// Releases, drains and closes the live jobserver fds owned by `ctx`; must
+/// run single-threaded on the live run's context.
 pub unsafe fn clean_jobserver(ctx: &crate::execctx::ExecContext, status: i32) {
-    if jobserver_enabled(ctx) != 0 && jobserver_tokens(ctx) != 0 {
-        if status != 2 {
-            error(
-                ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                INTSTR_LENGTH,
-                b"INTERNAL: exiting with %u jobserver tokens (should be 0)!\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Uint(jobserver_tokens(ctx) as u64)],
-            );
-        } else {
-            loop {
-                ctx.jobserver_tokens.0.fetch_sub(1, Ordering::Relaxed);
-                if jobserver_tokens(ctx) == 0 {
-                    break;
-                }
+    let held = jobserver_tokens(ctx);
+    if jobserver_enabled(ctx) != 0 && held != 0 {
+        if status == 2 {
+            // Keep the one implicit token; hand every other one back.
+            while ctx.jobserver_tokens.0.fetch_sub(1, Ordering::Relaxed) > 1 {
                 jobserver_release(ctx, 0);
             }
+        } else {
+            crate::output::msg::error(
+                ctx,
+                None,
+                &format!("INTERNAL: exiting with {held} jobserver tokens (should be 0)!"),
+            );
         }
     }
     let master_slots = master_job_slots(ctx);
     if master_slots != 0 {
-        let tokens: ::core::ffi::c_uint =
-            (1 as ::core::ffi::c_uint).wrapping_add(jobserver_acquire_all(ctx));
+        let tokens = jobserver_acquire_all(ctx).wrapping_add(1);
         if tokens != master_slots {
-            error(
+            crate::output::msg::error(
                 ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                INTSTR_LENGTH.wrapping_mul(2),
-                b"INTERNAL: exiting with %u jobserver tokens available; should be %u!\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-                &[
-                    FmtArg::Uint((tokens) as u32 as u64),
-                    FmtArg::Uint((master_slots) as u32 as u64),
-                ],
+                None,
+                &format!(
+                    "INTERNAL: exiting with {tokens} jobserver tokens available; \
+                     should be {master_slots}!"
+                ),
             );
         }
     }
@@ -6170,6 +6155,33 @@ fn switches_template() -> [CommandSwitch; 42] {
             init
         },
     ]
+}
+
+#[cfg(test)]
+mod define_tty_var_tests {
+    use super::{define_tty_var, lookup_named};
+    use crate::variable::v_export;
+    use std::ffi::CStr;
+
+    /// An fd with no terminal name (here `-1`) seeds the literal `true`, and
+    /// the variable is always marked exported.
+    #[test]
+    fn non_tty_fd_defines_exported_true() {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context whose global set is initialized before use;
+        // the name literal is NUL-terminated and `-1` is never a tty, so
+        // `ttyname` returns null and the `true` fallback is taken. The
+        // returned variable is live for the life of `ctx`.
+        let (value, export) = unsafe {
+            crate::variable::init_hash_global_variable_set(&ctx);
+            define_tty_var(&ctx, b"MAKE_TEST_TTY\0", -1).expect("define failed");
+            let v = &*lookup_named(&ctx, b"MAKE_TEST_TTY\0").expect("lookup failed");
+            (CStr::from_ptr(v.value).to_bytes().to_vec(), v.export())
+        };
+        assert_eq!(value, b"true");
+        assert_eq!(export, v_export);
+    }
 }
 
 #[cfg(test)]
@@ -7159,11 +7171,9 @@ mod jobserver_and_stdin_cleanup_tests {
         // `with_options`, which now reads `ctx.options` directly.
         // No temp stdin registered (defaults): must be a harmless no-op.
         let ctx = crate::execctx::ExecContext::default();
-        unsafe {
-            with_options(&ctx, |o| o.stdin_offset.set(-1));
-            *ctx.temp_stdin_name.borrow_mut() = None;
-            temp_stdin_unlink(&ctx);
-        }
+        with_options(&ctx, |o| o.stdin_offset.set(-1));
+        *ctx.temp_stdin_name.borrow_mut() = None;
+        temp_stdin_unlink(&ctx);
 
         // Real unlink path: create a temp file and register it.
         let dir = std::env::temp_dir();
@@ -7175,19 +7185,83 @@ mod jobserver_and_stdin_cleanup_tests {
 
         // Registered but `stdin_offset < 0` (no `-f -` in play): the file is
         // left alone.
-        unsafe {
-            with_options(&ctx, |o| o.stdin_offset.set(-1));
-            temp_stdin_unlink(&ctx);
-        }
+        with_options(&ctx, |o| o.stdin_offset.set(-1));
+        temp_stdin_unlink(&ctx);
         assert!(path.exists(), "no unlink while stdin_offset is unset");
 
         // Registered and live: unlinked, and the offset is reset.
-        unsafe {
-            with_options(&ctx, |o| o.stdin_offset.set(0));
-            temp_stdin_unlink(&ctx);
-        }
+        with_options(&ctx, |o| o.stdin_offset.set(0));
+        temp_stdin_unlink(&ctx);
         assert!(!path.exists(), "temp stdin file should have been unlinked");
         assert_eq!(crate::entry::opt_stdin_offset(&ctx), -1);
+    }
+
+    /// The pre-cleanup c2rust shape of `temp_stdin_unlink`, kept verbatim as a
+    /// differential oracle for the safe rewrite.
+    unsafe fn temp_stdin_unlink_unsafe_oracle(ctx: &crate::execctx::ExecContext) {
+        use super::{
+            __errno_location, ENOENT, handling_fatal_signal, opt_stdin_offset, perror_with_name,
+        };
+        let registered = ctx.temp_stdin_name.borrow();
+        if let (true, Some(nm)) = (opt_stdin_offset(ctx) >= 0, registered.as_deref()) {
+            let nm = nm.as_ptr();
+            with_options(ctx, |o| o.stdin_offset.set(-1));
+            let r = crate::misc::unlink_c(nm);
+            if r < 0 && *__errno_location() != ENOENT && !handling_fatal_signal(ctx) {
+                perror_with_name(
+                    ctx,
+                    b"unlink (temporary file): \0" as *const u8 as *const ::core::ffi::c_char,
+                    nm,
+                );
+            }
+        }
+    }
+
+    /// Drive the safe `temp_stdin_unlink` and the preserved oracle through the
+    /// same states — unset offset, unregistered name, live file, already-gone
+    /// file (ENOENT, silent) — and require identical file-system effects,
+    /// `stdin_offset`, and errno.
+    #[test]
+    fn temp_stdin_unlink_matches_unsafe_oracle() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        // (offset, registered, file present)
+        let cases = [
+            (-1, false, false),
+            (0, false, false),
+            (-1, true, true),
+            (0, true, true),
+            (3, true, true),
+            (0, true, false),
+        ];
+        for (i, &(offset, registered, present)) in cases.iter().enumerate() {
+            let mut outcomes = Vec::new();
+            for which in 0..2 {
+                let ctx = crate::execctx::ExecContext::default();
+                let path = dir.join(format!("makers_tsu_oracle_{pid}_{i}_{which}"));
+                let _ = std::fs::remove_file(&path);
+                if present {
+                    std::fs::write(&path, b"all:\n").unwrap();
+                }
+                if registered {
+                    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+                    *ctx.temp_stdin_name.borrow_mut() = Some(c);
+                }
+                with_options(&ctx, |o| o.stdin_offset.set(offset));
+                super::set_errno(0);
+                if which == 0 {
+                    temp_stdin_unlink(&ctx);
+                } else {
+                    // SAFETY: the registered name is a valid owned `CString`.
+                    unsafe { temp_stdin_unlink_unsafe_oracle(&ctx) };
+                }
+                // SAFETY: reads this thread's errno slot.
+                let errno = unsafe { *super::__errno_location() };
+                outcomes.push((path.exists(), crate::entry::opt_stdin_offset(&ctx), errno));
+                let _ = std::fs::remove_file(&path);
+            }
+            assert_eq!(outcomes[0], outcomes[1], "case {i}");
+        }
     }
 }
 

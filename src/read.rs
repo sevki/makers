@@ -679,41 +679,35 @@ unsafe fn eval_makefile(
     *__errno_location() = 0;
     Ok(deps_idx)
 }
+/// Evaluate `buffer` as makefile text (`$(eval ...)` / `--eval`), attributing
+/// diagnostics to the makefile currently being read, or to line 1 of an
+/// unnamed location when none is.
+///
+/// Every caller evaluated without an explicit location (the C `flocp`
+/// argument was always `NULL`), so that parameter is gone.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `buffer` must point to a live, writable, NUL-terminated string that stays
+/// valid for the call; `eval` parses it in place. `ctx.reading_file`, when
+/// non-null, must point to a live `Floc`.
 pub unsafe fn eval_buffer(
     ctx: &crate::execctx::ExecContext,
     buffer: *mut ::core::ffi::c_char,
-    flocp: *const Floc,
 ) -> Result<(), crate::build_result::BuildError> {
-    let mut ebuf: EBuffer = EBuffer {
-        buffer: ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        bufnext: ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        bufstart: ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        size: 0,
-        fp: ::core::ptr::null_mut::<lines::MakefileReader>(),
-        floc: Floc {
-            filenm: None,
-            lineno: 0,
-            offset: 0,
-        },
+    let floc = ctx.reading_file.0.get().as_ref().copied().unwrap_or(Floc {
+        filenm: None,
+        lineno: 1,
+        offset: 0,
+    });
+    let mut ebuf = EBuffer {
+        buffer,
+        bufnext: buffer,
+        bufstart: buffer,
+        size: ::core::ffi::CStr::from_ptr(buffer).count_bytes(),
+        fp: ::core::ptr::null_mut(),
+        floc,
     };
-    ebuf.size = strlen(buffer) as size_t;
-    ebuf.bufstart = buffer;
-    ebuf.bufnext = ebuf.bufstart;
-    ebuf.buffer = ebuf.bufnext;
-    ebuf.fp = ::core::ptr::null_mut::<lines::MakefileReader>();
-    if let Some(fl) = flocp.as_ref() {
-        ebuf.floc = *fl;
-    } else if !ctx.reading_file.0.get().is_null() {
-        ebuf.floc = *ctx.reading_file.0.get();
-    } else {
-        ebuf.floc.filenm = None;
-        ebuf.floc.lineno = 1;
-        ebuf.floc.offset = 0;
-    }
     let curfile = ctx.reading_file.0.get();
     ctx.reading_file.0.set(&raw mut ebuf.floc);
     let saved = install_conditionals(ctx);
@@ -1581,8 +1575,6 @@ pub unsafe fn eval(
                         let mut lb_next: *mut ::core::ffi::c_char;
                         let mut plen: size_t = 0;
                         let mut colonp: *mut ::core::ffi::c_char;
-                        let mut end: *const ::core::ffi::c_char;
-                        let mut beg: *const ::core::ffi::c_char;
                         if filenames.is_some() {
                             fi.lineno = tgts_started as u64;
                             fi.offset = 0;
@@ -1951,17 +1943,11 @@ pub unsafe fn eval(
                                                 pattern =
                                                     ::core::ptr::null::<::core::ffi::c_char>();
                                             }
-                                            beg = p2;
-                                            end = beg
-                                                .offset(strlen(beg) as isize)
-                                                .offset(-(1_i32 as isize));
-                                            strip_whitespace(&raw mut beg, &raw mut end);
-                                            if beg <= end && *beg as i32 != 0 {
-                                                depstr = xstrndup(
-                                                    beg,
-                                                    (end.offset_from(beg) as ::core::ffi::c_long
-                                                        + 1) as size_t,
-                                                );
+                                            let deps = strip_whitespace(
+                                                ::core::ffi::CStr::from_ptr(p2).to_bytes(),
+                                            );
+                                            if !deps.is_empty() {
+                                                depstr = xstrndup(deps.as_ptr().cast(), deps.len());
                                             } else {
                                                 depstr =
                                                     ::core::ptr::null_mut::<::core::ffi::c_char>();
@@ -4937,6 +4923,133 @@ mod find_percent_cached_unsafe_oracle {
             };
             assert_eq!(new_s, old_s, "rewritten string for {input:?}");
             assert_eq!(new_p, old_p, "percent pointer for {input:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod eval_buffer_unsafe_oracle {
+    use {super::*, crate::expand::VARIABLE_BUFFER_TEST_LOCK, std::ffi::CString};
+
+    /// The c2rust `eval_buffer`, preserved verbatim as a differential oracle.
+    unsafe fn eval_buffer_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        buffer: *mut ::core::ffi::c_char,
+        flocp: *const Floc,
+    ) -> Result<(), crate::build_result::BuildError> {
+        let mut ebuf: EBuffer = EBuffer {
+            buffer: ::core::ptr::null_mut::<::core::ffi::c_char>(),
+            bufnext: ::core::ptr::null_mut::<::core::ffi::c_char>(),
+            bufstart: ::core::ptr::null_mut::<::core::ffi::c_char>(),
+            size: 0,
+            fp: ::core::ptr::null_mut::<lines::MakefileReader>(),
+            floc: Floc {
+                filenm: None,
+                lineno: 0,
+                offset: 0,
+            },
+        };
+        ebuf.size = strlen(buffer) as size_t;
+        ebuf.bufstart = buffer;
+        ebuf.bufnext = ebuf.bufstart;
+        ebuf.buffer = ebuf.bufnext;
+        ebuf.fp = ::core::ptr::null_mut::<lines::MakefileReader>();
+        if let Some(fl) = flocp.as_ref() {
+            ebuf.floc = *fl;
+        } else if !ctx.reading_file.0.get().is_null() {
+            ebuf.floc = *ctx.reading_file.0.get();
+        } else {
+            ebuf.floc.filenm = None;
+            ebuf.floc.lineno = 1;
+            ebuf.floc.offset = 0;
+        }
+        let curfile = ctx.reading_file.0.get();
+        ctx.reading_file.0.set(&raw mut ebuf.floc);
+        let saved = install_conditionals(ctx);
+        let evaluated = eval(ctx, &raw mut ebuf, 1);
+        restore_conditionals(ctx, saved);
+        ctx.reading_file.0.set(curfile);
+        evaluated
+    }
+
+    fn fresh_ctx() -> crate::execctx::ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// What one evaluation observably did: whether it succeeded, the values
+    /// of the probed variables, and whether `reading_file` was restored.
+    type Outcome = (bool, Vec<Option<Vec<u8>>>, bool);
+
+    fn run(text: &str, outer: Option<&Floc>, probe: &[&str], safe: bool) -> Outcome {
+        let ctx = fresh_ctx();
+        let before = outer.map_or(::core::ptr::null(), ::core::ptr::from_ref);
+        ctx.reading_file.0.set(before);
+        let mut buf = CString::new(text).unwrap().into_bytes_with_nul();
+        // SAFETY: `buf` is a live, writable, NUL-terminated buffer, and
+        // `reading_file` is either null or points at `outer`, alive here.
+        let res = unsafe {
+            if safe {
+                eval_buffer(&ctx, buf.as_mut_ptr().cast())
+            } else {
+                eval_buffer_unsafe_oracle(&ctx, buf.as_mut_ptr().cast(), ::core::ptr::null())
+            }
+        };
+        let restored = ctx.reading_file.0.get() == before;
+        let values = probe
+            .iter()
+            .map(|name| {
+                // SAFETY: `name` points to `name.len()` live bytes; a non-null
+                // result is a live variable whose value is NUL-terminated.
+                unsafe {
+                    lookup_variable(&ctx, name.as_ptr().cast(), name.len())
+                        .expect("plain name")
+                        .as_ref()
+                        .map(|v| ::core::ffi::CStr::from_ptr(v.value).to_bytes().to_vec())
+                }
+            })
+            .collect();
+        (res.is_ok(), values, restored)
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let name: &'static ::core::ffi::CStr = c"outer.mk";
+        let outer = Floc {
+            filenm: Some(name),
+            lineno: 7,
+            offset: 2,
+        };
+        let probe = ["A", "B", "C", "D"];
+        let cases = [
+            "",
+            "A := one\n",
+            "A := one\nB = $(A) two\n",
+            "A = x\nifeq ($(A),x)\nC := yes\nelse\nC := no\nendif\n",
+            "define D\nl1\nl2\nendef\n",
+            "A += more\nB ?= dflt\n",
+            "this is not a rule\n",
+            "ifeq (a,a)\nA := unterminated\n",
+        ];
+        for text in cases {
+            for outer in [None, Some(&outer)] {
+                assert_eq!(
+                    run(text, outer, &probe, true),
+                    run(text, outer, &probe, false),
+                    "eval of {text:?} with outer location {}",
+                    outer.is_some()
+                );
+            }
         }
     }
 }

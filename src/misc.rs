@@ -15,8 +15,8 @@ use ::core::{
 use libc::{getpid, mkstemp, umask};
 
 use libc::{
-    __errno_location, EINTR, calloc, free, malloc, realloc, sleep, sprintf, strdup, strerror,
-    strlen, strndup,
+    __errno_location, EINTR, calloc, free, malloc, realloc, sprintf, strdup, strerror, strlen,
+    strndup,
 };
 
 use crate::{
@@ -26,13 +26,7 @@ use crate::{
     floc::Floc,
     output::{FmtArg, error, out_of_memory},
     posixos::os_anontmp,
-    stdio::FILE,
 };
-
-extern "C" {
-    static mut stderr: *mut FILE;
-    fn fprintf(stream: *mut FILE, format: *const c_char, ...) -> i32;
-}
 
 /// Character-class bits in `stopchar_map` (see `makeint.h`).
 const MAP_NUL: i32 = 0x0001;
@@ -175,28 +169,19 @@ fn collapse_continuations_bytes(
         None => return buf.len(),
     };
     loop {
-        let p = q;
-        // Count the preceding backslashes: `i` ends as 1 - (their count).
-        let mut i: i32;
-        if p > 0 && buf[p - 1] == b'\\' {
-            i = -2;
-            while p as isize + i as isize >= 0 && buf[(p as isize + i as isize) as usize] == b'\\' {
-                i -= 1;
-            }
-            i += 1;
-        } else {
-            i = 0;
-        }
+        // Length of the backslash run immediately preceding the newline.
+        let backslashes = buf[..q].iter().rev().take_while(|&&c| c == b'\\').count();
 
-        // Output up to the newline, halving any trailing backslash run.
-        let out_line_length = (p as isize - in_0 as isize + i as isize - (i / 2) as isize) as usize;
+        // Output up to the newline, halving any trailing backslash run (an odd
+        // run also drops the backslash that escapes the newline).
+        let out_line_length = q - in_0 - backslashes.div_ceil(2);
         if out != in_0 {
             buf.copy_within(in_0..in_0 + out_line_length, out);
         }
         out += out_line_length;
         in_0 = q + 1;
 
-        if i & 1 != 0 {
+        if backslashes % 2 == 1 {
             // Escaped newline: skip it and any leading whitespace on the next
             // line.
             while in_0 < buf.len() && is_blank(buf[in_0]) {
@@ -253,9 +238,9 @@ pub unsafe fn collapse_continuations(ctx: &crate::execctx::ExecContext, line: *m
     let len = strlen(line);
     // Include the existing NUL slot so the new terminator is written by
     // indexing rather than raw pointer arithmetic.
-    let buf = ::core::slice::from_raw_parts_mut(line as *mut u8, len + 1);
+    let buf = ::core::slice::from_raw_parts_mut(line.cast::<u8>(), len + 1);
     let new_len = collapse_continuations_bytes(&mut buf[..len], posix_pedantic(ctx), |c| {
-        stop_set(c as c_char, MAP_BLANK)
+        stop_set(c_char::from_ne_bytes([c]), MAP_BLANK)
     });
     buf[new_len] = 0;
 }
@@ -549,21 +534,76 @@ pub unsafe fn free_ns_chain(mut ns: *mut nameseq) {
     }
 }
 
-/// Debugging aid: while a file `.make-spin-<type>` exists, sleep in a loop.
-/// Lets a developer attach a debugger to this process.
-///
-/// # Safety
-/// `type_0` must be a valid NUL-terminated string.
-pub unsafe fn spin(type_0: *const c_char) {
-    let mut filenm: [c_char; 256] = [0; 256];
+/// The name of the marker file that makes [`spin`] wait: `.make-spin-<kind>`.
+fn spin_file_name(kind: &str) -> String {
+    format!(".make-spin-{kind}")
+}
 
-    sprintf(filenm.as_mut_ptr(), c".make-spin-%s".as_ptr(), type_0);
-    let spinfile = crate::fs::path_from_c(filenm.as_ptr());
+/// Debugging aid: while a file `.make-spin-<kind>` exists, sleep in a loop.
+/// Lets a developer attach a debugger to this process.
+pub fn spin(kind: &str) {
+    let name = spin_file_name(kind);
+    let spinfile = std::path::Path::new(&name);
     if crate::fs::exists(spinfile) {
-        fprintf(stderr, c"SPIN on %s\n".as_ptr(), filenm.as_ptr());
+        eprintln!("SPIN on {name}");
         while crate::fs::exists(spinfile) {
-            sleep(1);
+            std::thread::sleep(std::time::Duration::from_secs(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod spin_tests {
+    use super::{spin, spin_file_name};
+    use ::core::ffi::{CStr, c_char};
+    use libc::{sleep, sprintf};
+
+    use crate::stdio::FILE;
+
+    extern "C" {
+        static mut stderr: *mut FILE;
+        fn fprintf(stream: *mut FILE, format: *const c_char, ...) -> i32;
+    }
+
+    /// The original c2rust `spin`, kept verbatim as a differential oracle.
+    unsafe fn spin_unsafe_oracle(type_0: *const c_char) {
+        let mut filenm: [c_char; 256] = [0; 256];
+
+        sprintf(filenm.as_mut_ptr(), c".make-spin-%s".as_ptr(), type_0);
+        let spinfile = crate::fs::path_from_c(filenm.as_ptr());
+        if crate::fs::exists(spinfile) {
+            fprintf(stderr, c"SPIN on %s\n".as_ptr(), filenm.as_ptr());
+            while crate::fs::exists(spinfile) {
+                sleep(1);
+            }
+        }
+    }
+
+    #[test]
+    fn file_name_matches_oracle_sprintf() {
+        for kind in [c"main-entry", c"", c"x y", c"a/b"] {
+            let mut buf: [c_char; 256] = [0; 256];
+            // SAFETY: `buf` is large enough for every short `kind` above, and
+            // `kind` is NUL-terminated.
+            unsafe { sprintf(buf.as_mut_ptr(), c".make-spin-%s".as_ptr(), kind.as_ptr()) };
+            // SAFETY: `sprintf` NUL-terminated `buf`.
+            let want = unsafe { CStr::from_ptr(buf.as_ptr()) };
+            assert_eq!(
+                spin_file_name(kind.to_str().unwrap()).as_bytes(),
+                want.to_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn returns_immediately_without_marker_file() {
+        let kind = c"unit-test-no-such-marker";
+        assert!(!crate::fs::exists(std::path::Path::new(&spin_file_name(
+            kind.to_str().unwrap(),
+        ))));
+        spin(kind.to_str().unwrap());
+        // SAFETY: `kind` is NUL-terminated; the marker is absent so it returns.
+        unsafe { spin_unsafe_oracle(kind.as_ptr()) };
     }
 }
 
@@ -809,7 +849,7 @@ pub unsafe fn open_anon_tmpfd(ctx: &crate::execctx::ExecContext) -> i32 {
 }
 
 /// `unlink(2)` of `name`, retrying on `EINTR` like the C call sites.
-fn remove_file_retrying(name: &::core::ffi::CStr) -> ::std::io::Result<()> {
+pub(crate) fn remove_file_retrying(name: &::core::ffi::CStr) -> ::std::io::Result<()> {
     let path = crate::fs::path(name.to_bytes());
     loop {
         match ::std::fs::remove_file(path) {
@@ -1395,6 +1435,111 @@ mod collapse_continuations_tests {
         // A '$' immediately before the backslash-newline (odd count) escapes
         // it: both the '$' and the continuation vanish.
         assert_eq!(collapse(b"a$\\\nb", false), b"ab");
+    }
+
+    /// The previous signed-offset port of `collapse_continuations`, kept
+    /// verbatim as an oracle for the cast-free backslash counting.
+    fn collapse_continuations_bytes_oracle(
+        buf: &mut [u8],
+        posix: bool,
+        is_blank: impl Fn(u8) -> bool,
+    ) -> usize {
+        let mut out = 0usize;
+        let mut in_0 = 0usize;
+        let mut q = match buf.iter().position(|&c| c == b'\n') {
+            Some(i) => i,
+            None => return buf.len(),
+        };
+        loop {
+            let p = q;
+            let mut i: i32;
+            if p > 0 && buf[p - 1] == b'\\' {
+                i = -2;
+                while p as isize + i as isize >= 0
+                    && buf[(p as isize + i as isize) as usize] == b'\\'
+                {
+                    i -= 1;
+                }
+                i += 1;
+            } else {
+                i = 0;
+            }
+            let out_line_length =
+                (p as isize - in_0 as isize + i as isize - (i / 2) as isize) as usize;
+            if out != in_0 {
+                buf.copy_within(in_0..in_0 + out_line_length, out);
+            }
+            out += out_line_length;
+            in_0 = q + 1;
+            if i & 1 != 0 {
+                while in_0 < buf.len() && is_blank(buf[in_0]) {
+                    in_0 += 1;
+                }
+                let mut dp = out;
+                while dp > 0 && buf[dp - 1] == b'$' {
+                    dp -= 1;
+                }
+                let dollar = !(out - dp).is_multiple_of(2);
+                if dollar {
+                    out -= 1;
+                }
+                if !posix {
+                    while out > 0 && is_blank(buf[out - 1]) {
+                        out -= 1;
+                    }
+                }
+                if !dollar {
+                    buf[out] = b' ';
+                    out += 1;
+                }
+            } else {
+                buf[out] = b'\n';
+                out += 1;
+            }
+            match buf[in_0..].iter().position(|&c| c == b'\n') {
+                Some(rel) => q = in_0 + rel,
+                None => break,
+            }
+        }
+        let tail = buf.len() - in_0;
+        if out != in_0 {
+            buf.copy_within(in_0..buf.len(), out);
+        }
+        out + tail
+    }
+
+    #[test]
+    fn matches_unsafe_oracle_on_exhaustive_small_inputs() {
+        // Every string up to length 7 over an alphabet covering backslashes,
+        // newlines, dollars, blanks and a plain byte.
+        const ALPHABET: &[u8] = b"\\\n$ \tx";
+        let blank = |c: u8| c == b' ' || c == b'\t';
+        for len in 0..=7u32 {
+            let total = ALPHABET.len().pow(len);
+            for mut code in 0..total {
+                let input: Vec<u8> = (0..len)
+                    .map(|_| {
+                        let c = ALPHABET[code % ALPHABET.len()];
+                        code /= ALPHABET.len();
+                        c
+                    })
+                    .collect();
+                for posix in [false, true] {
+                    let mut new = input.clone();
+                    let n = collapse_continuations_bytes(&mut new, posix, blank);
+                    let mut old = input.clone();
+                    let o = collapse_continuations_bytes_oracle(&mut old, posix, blank);
+                    assert_eq!(new[..n], old[..o], "input {input:?} posix {posix}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_backslash_runs_halve() {
+        assert_eq!(collapse(b"a\\\\\\\nb", false), b"a\\ b");
+        assert_eq!(collapse(b"\\\\\\\\\nb", false), b"\\\\\nb");
+        assert_eq!(collapse(b"\\\n", false), b" ");
     }
 }
 

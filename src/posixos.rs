@@ -15,8 +15,8 @@ use std::sync::atomic::Ordering;
 
 use libc::{
     __errno_location, EAGAIN, EBADF, EINTR, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, FD_SET,
-    O_APPEND, O_EXCL, O_NONBLOCK, O_RDWR, O_WRONLY, SEEK_SET, close, fcntl, free, open, perror,
-    read, sigset_t, sprintf, strcmp, strerror, timespec, write,
+    O_APPEND, O_EXCL, O_NONBLOCK, O_WRONLY, SEEK_SET, close, fcntl, free, open, perror, read,
+    sigset_t, sprintf, strcmp, strerror, timespec, write,
 };
 // `flock`/`mkfifo`/`pipe`/`pselect`/`sigemptyset` and the `F_SETLKW`/
 // `F_UNLCK`/`F_WRLCK`/`O_TMPFILE` constants are part of the jobserver/
@@ -36,8 +36,7 @@ use crate::{
     floc::Floc,
     misc::{get_tmpdir, make_pid, open_named_tmpfd, xmalloc},
     output::{
-        FmtArg, INTSTR_LENGTH, error, fatal_err, perror_with_name, pfatal_with_name,
-        pfatal_with_name_err,
+        FmtArg, INTSTR_LENGTH, fatal_err, perror_with_name, pfatal_with_name, pfatal_with_name_err,
     },
 };
 
@@ -614,31 +613,25 @@ pub unsafe fn jobserver_release(ctx: &crate::execctx::ExecContext, is_fatal: i32
 ///
 /// # Safety
 /// The jobserver must be set up; must run single-threaded.
-pub unsafe fn jobserver_acquire_all(ctx: &crate::execctx::ExecContext) -> c_uint {
-    let mut tokens: c_uint = 0;
-
-    // Close the write side so the read below sees EOF once the pipe drains.
-    let mut fds = ctx.job_fds.0.get();
+pub unsafe fn jobserver_acquire_all(ctx: &crate::execctx::ExecContext) -> u32 {
+    let [rfd, wfd] = ctx.job_fds.0.get();
     // Diagnostic already emitted by `pfatal_with_name_err`; see above for why
     // this does not exit.
-    let _blocking = set_blocking(ctx, fds[0], true);
-    close(fds[1]);
-    fds[1] = -1;
-    ctx.job_fds.0.set(fds);
+    let _blocking = set_blocking(ctx, rfd, true);
+    // Close the write side so the read below sees EOF once the pipe drains.
+    close(wfd);
+    ctx.job_fds.0.set([rfd, -1]);
 
+    // One byte per token; retry on EINTR, stop at EOF or any other error.
+    let mut tokens: u32 = 0;
+    let mut intake = [0u8; 1];
     loop {
-        let mut intake: c_char = 0;
-        let mut r: i32;
-        loop {
-            r = read(fds[0], &mut intake as *mut c_char as *mut c_void, 1) as i32;
-            if !(r == -1 && *__errno_location() == EINTR) {
-                break;
-            }
-        }
-        if r != 1 {
+        let n = read(rfd, intake.as_mut_ptr().cast(), intake.len());
+        if n == 1 {
+            tokens += 1;
+        } else if n != -1 || last_errno() != EINTR {
             break;
         }
-        tokens += 1;
     }
 
     if 0x4 & db_level(ctx) != 0 {
@@ -1072,30 +1065,26 @@ pub unsafe fn fd_reset_append(fd: i32, flags: i32) {
 /// # Safety
 /// Must run single-threaded (reports errors through the printers).
 pub unsafe fn os_anontmp(ctx: &crate::execctx::ExecContext) -> i32 {
+    use std::os::fd::IntoRawFd;
+
     let tdir = get_tmpdir(ctx);
-    let mut fd: i32 = -1;
 
     if ctx.tmpfile_works.0.load(Ordering::Relaxed) {
-        loop {
-            fd = open(tdir.as_ptr(), O_RDWR | O_TMPFILE | O_EXCL, 0o600_i32);
-            if !(fd == -1 && *__errno_location() == EINTR) {
-                break;
+        match open_tmpfile_in(&tdir) {
+            Ok(file) => return file.into_raw_fd(),
+            Err(e) => {
+                if 0x1 & db_level(ctx) != 0 {
+                    let mut msg = Vec::with_capacity(64);
+                    msg.extend_from_slice(b"Cannot open '");
+                    msg.extend_from_slice(tdir.to_bytes());
+                    msg.extend_from_slice(b"' with O_TMPFILE: ");
+                    msg.extend_from_slice(crate::misc::strerror_text(&e).as_bytes());
+                    msg.extend_from_slice(b".\n");
+                    crate::output::trace_out(&msg);
+                }
+                ctx.tmpfile_works.0.store(false, Ordering::Relaxed);
             }
         }
-        if fd >= 0 {
-            return fd;
-        }
-        if 0x1 & db_level(ctx) != 0 {
-            let err = ::core::ffi::CStr::from_ptr(strerror(*__errno_location()));
-            let mut msg = Vec::with_capacity(64);
-            msg.extend_from_slice(b"Cannot open '");
-            msg.extend_from_slice(tdir.to_bytes());
-            msg.extend_from_slice(b"' with O_TMPFILE: ");
-            msg.extend_from_slice(err.to_bytes());
-            msg.extend_from_slice(b".\n");
-            crate::output::trace_out(&msg);
-        }
-        ctx.tmpfile_works.0.store(false, Ordering::Relaxed);
     }
 
     // tmpfile() used the system default temp dir, so only fall back to this
@@ -1105,22 +1094,30 @@ pub unsafe fn os_anontmp(ctx: &crate::execctx::ExecContext) -> i32 {
     // bytes. The separate 'dup:' error path is gone: we own the fd, so no
     // dup happens (C could hit it only by exhausting fds on the dup after
     // a successful tmpfile; that now fails at the open with 'tmpfile:').
-    if tdir.as_c_str() == c"/tmp" {
-        match anon_unlinked_tmp() {
-            Ok(file) => fd = <std::fs::File as std::os::fd::IntoRawFd>::into_raw_fd(file),
-            Err(e) => {
-                error(
-                    ctx,
-                    null::<Floc>(),
-                    0,
-                    c"tmpfile: %s".as_ptr(),
-                    &[FmtArg::Str(strerror(e.raw_os_error().unwrap_or(0)))],
-                );
-                return -1;
-            }
+    if tdir.as_c_str() != c"/tmp" {
+        return -1;
+    }
+    match anon_unlinked_tmp() {
+        Ok(file) => file.into_raw_fd(),
+        Err(e) => {
+            crate::error!(ctx, None, "tmpfile: {}", crate::misc::strerror_text(&e));
+            -1
         }
     }
-    fd
+}
+
+/// `open(dir, O_RDWR | O_TMPFILE | O_EXCL, 0600)` through `std::fs`, which
+/// also retries on `EINTR` as the C `EINTRLOOP` did.
+fn open_tmpfile_in(dir: &CStr) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    // WASI's `OpenOptions` has neither `custom_flags` nor `mode`; there the
+    // open is the plain `O_RDWR` one (O_TMPFILE is a stand-in on wasm anyway).
+    #[cfg(unix)]
+    opts.custom_flags(O_TMPFILE | O_EXCL).mode(0o600);
+    opts.open(crate::fs::path(dir.to_bytes()))
 }
 
 /// tmpfile(3) via std::fs: create a fresh 0600 file in /tmp with a pid- and
@@ -1155,7 +1152,46 @@ fn anon_unlinked_tmp() -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libc::{O_RDONLY, sscanf, strncmp};
+    use crate::output::error;
+    use libc::{O_RDONLY, O_RDWR, sscanf, strncmp};
+
+    /// The c2rust `O_TMPFILE` open loop from `os_anontmp`, kept verbatim as
+    /// a differential oracle for `open_tmpfile_in`. Returns the fd or errno.
+    unsafe fn open_tmpfile_unsafe_oracle(tdir: &CStr) -> Result<i32, i32> {
+        let mut fd: i32;
+        loop {
+            fd = open(tdir.as_ptr(), O_RDWR | O_TMPFILE | O_EXCL, 0o600_i32);
+            if !(fd == -1 && *__errno_location() == EINTR) {
+                break;
+            }
+        }
+        if fd >= 0 {
+            Ok(fd)
+        } else {
+            Err(*__errno_location())
+        }
+    }
+
+    #[test]
+    fn open_tmpfile_in_matches_oracle() {
+        let missing = c"/nonexistent-dir-for-os-anontmp-test";
+        let regular = c"/proc/self/exe";
+        for dir in [c"/tmp", missing, regular] {
+            let new = open_tmpfile_in(dir).map_err(|e| e.raw_os_error().unwrap_or(0));
+            // SAFETY: `dir` is a NUL-terminated literal; the oracle only
+            // calls `open` and reads errno.
+            let old = unsafe { open_tmpfile_unsafe_oracle(dir) };
+            assert_eq!(new.is_ok(), old.is_ok(), "{dir:?}");
+            if let (Err(a), Err(b)) = (&new, &old) {
+                assert_eq!(a, b, "{dir:?}");
+            }
+            // `new`'s `File` closes itself on drop.
+            if let Ok(fd) = old {
+                // SAFETY: the oracle's fd was just opened here and is unowned.
+                unsafe { close(fd) };
+            }
+        }
+    }
 
     /// The c2rust `check_io_state`, kept verbatim as a differential oracle
     /// for the safe rewrite.

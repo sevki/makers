@@ -32,6 +32,8 @@ const MAP_SPACE: i32 = MAP_BLANK | MAP_NEWLINE;
 /// On POSIX the search-path separator is `:`.
 const MAP_PATHSEP: i32 = MAP_COLON;
 const PATH_SEPARATOR_CHAR: i32 = ':' as i32;
+/// `PATH_SEPARATOR_CHAR` as the byte it is written out as.
+const PATH_SEPARATOR: u8 = b':';
 
 /// `STOP_SET (c, mask)` from `makeint.h`: is `c` in any of the character
 /// classes selected by `mask`?
@@ -145,12 +147,9 @@ unsafe fn vpath_from_variable(
     // `map` rather than `?`: everything downstream of the expansion is in
     // `vpath_chain_from_expansion`, so the `Result` seam #442 introduced does
     // not add a branch to the chain-building logic itself.
-    expand_variable_buf(
-        ctx,
-        null_mut(),
-        name.as_ptr() as *const c_char,
-        (name.len() - 1) as size_t,
-    ).and_then(|p| vpath_chain_from_expansion(ctx, p))
+    // `name` carries its NUL terminator; the variable name is everything before it.
+    expand_variable_buf(ctx, &name[..name.len() - 1])
+        .and_then(|p| vpath_chain_from_expansion(ctx, p))
 }
 
 /// Build a `%`-pattern vpath chain from an already-expanded search path.
@@ -679,53 +678,185 @@ pub unsafe fn vpath_search(
     selective_vpath_search(ctx, general_vpath, file, mtime_ptr, path_index)
 }
 
-/// Print the data base of VPATH search paths.
+/// A borrowed, safe view of one `Vpath` node: its pattern, its directories,
+/// and the link to the next node in its chain.
+struct VpathView<'a> {
+    pattern: &'a CStr,
+    dirs: Vec<&'a CStr>,
+    next: *const Vpath,
+}
+
+/// Borrow the node at `path`, or `None` at the end of a chain.
 ///
 /// # Safety
-/// Must run single-threaded: it reads the module's vpath chains.
-pub unsafe fn print_vpath_data_base(ctx: &crate::execctx::ExecContext) {
-    crate::output::trace_out(b"\n# VPATH Search Paths\n\n");
+/// `path` must be null or point to a live `Vpath` whose `pattern` and
+/// `searchpath` entries are valid NUL-terminated strings for `'a`.
+unsafe fn vpath_view<'a>(path: *const Vpath) -> Option<VpathView<'a>> {
+    let vp = path.as_ref()?;
+    Some(VpathView {
+        pattern: CStr::from_ptr(vp.pattern),
+        dirs: searchpath_entries(vp)
+            .iter()
+            .map(|&entry| CStr::from_ptr(entry))
+            .collect(),
+        next: vp.next,
+    })
+}
 
-    let vpaths = ctx.vpaths.0.get();
-    let general_vpath = ctx.general_vpath.0.get();
-    let mut nvpaths: c_uint = 0;
-    let mut v = vpaths;
-    while !v.is_null() {
+/// Print the data base of VPATH search paths.
+pub fn print_vpath_data_base(ctx: &crate::execctx::ExecContext) {
+    crate::output::trace_out(&render_vpath_data_base(ctx));
+}
+
+/// Render the VPATH data base exactly as `print_vpath_data_base` prints it.
+fn render_vpath_data_base(ctx: &crate::execctx::ExecContext) -> Vec<u8> {
+    // SAFETY: the vpath chains are built once by `construct_vpath_list` /
+    // `build_vpath_lists` from string-cache data that is never freed, and
+    // nothing mutates them while the data base is being printed.
+    let view = |path: *const Vpath| unsafe { vpath_view(path) };
+
+    let mut out = b"\n# VPATH Search Paths\n\n".to_vec();
+    let mut nvpaths: usize = 0;
+    let mut v: *const Vpath = ctx.vpaths.0.get();
+    while let Some(node) = view(v) {
         nvpaths += 1;
-        crate::output::trace_parts(&[b"vpath ", CStr::from_ptr((*v).pattern).to_bytes(), b" "]);
-        print_search_path(v);
-        v = (*v).next;
+        out.extend_from_slice(b"vpath ");
+        out.extend_from_slice(node.pattern.to_bytes());
+        out.push(b' ');
+        push_search_path(&mut out, &node.dirs);
+        v = node.next;
     }
 
-    if vpaths.is_null() {
-        crate::output::trace_out(b"# No 'vpath' search paths.\n");
+    if nvpaths == 0 {
+        out.extend_from_slice(b"# No 'vpath' search paths.\n");
     } else {
-        crate::output::trace_parts(&[
-            b"\n# ",
-            nvpaths.to_string().as_bytes(),
-            b" 'vpath' search paths.\n",
-        ]);
+        out.extend_from_slice(format!("\n# {nvpaths} 'vpath' search paths.\n").as_bytes());
     }
 
-    if general_vpath.is_null() {
-        crate::output::trace_out(b"\n# No general ('VPATH' variable) search path.\n");
-    } else {
-        crate::output::trace_out(b"\n# General ('VPATH' variable) search path:\n# ");
-        print_search_path(general_vpath);
+    match view(ctx.general_vpath.0.get()) {
+        None => out.extend_from_slice(b"\n# No general ('VPATH' variable) search path.\n"),
+        Some(general) => {
+            out.extend_from_slice(b"\n# General ('VPATH' variable) search path:\n# ");
+            push_search_path(&mut out, &general.dirs);
+        }
+    }
+    out
+}
+
+/// Append directory entries separated by the path separator, ending with a
+/// newline (nothing at all for an empty list).
+fn push_search_path(out: &mut Vec<u8>, dirs: &[&CStr]) {
+    for (idx, dir) in dirs.iter().enumerate() {
+        out.extend_from_slice(dir.to_bytes());
+        out.push(if idx + 1 == dirs.len() {
+            b'\n'
+        } else {
+            PATH_SEPARATOR
+        });
     }
 }
 
-/// Print a `Vpath`'s directory entries separated by the path separator,
-/// ending with a newline.
-unsafe fn print_search_path(path: *const Vpath) {
-    let entries = searchpath_entries(path);
-    for (idx, &entry) in entries.iter().enumerate() {
-        let sep = if idx + 1 == entries.len() {
-            b'\n'
+#[cfg(test)]
+mod print_vpath_data_base_unsafe_oracle {
+    use {super::*, std::cell::RefCell, std::ffi::CString};
+
+    thread_local! {
+        static TRACE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Stand-ins for `crate::output::{trace_out, trace_parts}` that capture
+    /// into `TRACE`, so the oracle below can stay otherwise verbatim.
+    mod output {
+        pub fn trace_out(bytes: &[u8]) {
+            super::TRACE.with(|t| t.borrow_mut().extend_from_slice(bytes));
+        }
+        pub fn trace_parts(parts: &[&[u8]]) {
+            parts.iter().for_each(|p| trace_out(p));
+        }
+    }
+
+    /// The pre-cleanup implementation, verbatim apart from the trace sink.
+    unsafe fn print_vpath_data_base_oracle(ctx: &crate::execctx::ExecContext) {
+        output::trace_out(b"\n# VPATH Search Paths\n\n");
+
+        let vpaths = ctx.vpaths.0.get();
+        let general_vpath = ctx.general_vpath.0.get();
+        let mut nvpaths: c_uint = 0;
+        let mut v = vpaths;
+        while !v.is_null() {
+            nvpaths += 1;
+            output::trace_parts(&[b"vpath ", CStr::from_ptr((*v).pattern).to_bytes(), b" "]);
+            print_search_path_oracle(v);
+            v = (*v).next;
+        }
+
+        if vpaths.is_null() {
+            output::trace_out(b"# No 'vpath' search paths.\n");
         } else {
-            PATH_SEPARATOR_CHAR as u8
-        };
-        crate::output::trace_parts(&[CStr::from_ptr(entry).to_bytes(), &[sep]]);
+            output::trace_parts(&[
+                b"\n# ",
+                nvpaths.to_string().as_bytes(),
+                b" 'vpath' search paths.\n",
+            ]);
+        }
+
+        if general_vpath.is_null() {
+            output::trace_out(b"\n# No general ('VPATH' variable) search path.\n");
+        } else {
+            output::trace_out(b"\n# General ('VPATH' variable) search path:\n# ");
+            print_search_path_oracle(general_vpath);
+        }
+    }
+
+    unsafe fn print_search_path_oracle(path: *const Vpath) {
+        let entries = searchpath_entries(path);
+        for (idx, &entry) in entries.iter().enumerate() {
+            let sep = if idx + 1 == entries.len() {
+                b'\n'
+            } else {
+                PATH_SEPARATOR_CHAR as u8
+            };
+            output::trace_parts(&[CStr::from_ptr(entry).to_bytes(), &[sep]]);
+        }
+    }
+
+    fn oracle(ctx: &crate::execctx::ExecContext) -> Vec<u8> {
+        TRACE.with(|t| t.borrow_mut().clear());
+        // SAFETY: the chains were built by `construct_vpath_list` in this test.
+        unsafe { print_vpath_data_base_oracle(ctx) };
+        TRACE.with(|t| t.take())
+    }
+
+    #[test]
+    fn safe_matches_oracle() {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let empty = render_vpath_data_base(&ctx);
+        assert_eq!(empty, oracle(&ctx));
+        assert!(empty.ends_with(b"# No general ('VPATH' variable) search path.\n"));
+
+        for (pat, dirs) in [("%.c", "src"), ("%.h", "inc:include:/usr/inc"), ("x%", "a")] {
+            let pattern = CString::new(pat).unwrap();
+            let dirpath = CString::new(dirs).unwrap();
+            // SAFETY: owned NUL-terminated strings, leaked into the vpath chain.
+            unsafe { construct_vpath_list(&ctx, pattern.into_raw(), dirpath.into_raw()) }.unwrap();
+            assert_eq!(render_vpath_data_base(&ctx), oracle(&ctx));
+        }
+
+        // A general (`VPATH`) search path, built the same way and moved over.
+        let pattern = CString::new("%").unwrap();
+        let dirpath = CString::new("gen1:gen2").unwrap();
+        let saved = ctx.vpaths.0.replace(null_mut());
+        // SAFETY: as above.
+        unsafe { construct_vpath_list(&ctx, pattern.into_raw(), dirpath.into_raw()) }.unwrap();
+        ctx.general_vpath.0.set(ctx.vpaths.0.replace(saved));
+        let full = render_vpath_data_base(&ctx);
+        assert_eq!(full, oracle(&ctx));
+        assert!(full.ends_with(b"search path:\n# gen1:gen2\n"));
+        assert!(
+            full.windows(26)
+                .any(|w| w == b"\n# 3 'vpath' search paths.")
+        );
     }
 }
 

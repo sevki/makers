@@ -152,8 +152,9 @@ fn mark_impossible(
 ) -> Result<(), crate::build_result::BuildError> {
     let mut buf = name.to_vec();
     buf.push(0);
-    // SAFETY: NUL-terminated name; `file_impossible` is name-based.
-    unsafe { file_impossible(ctx, buf.as_ptr().cast()) }
+    // Up to the first NUL, as the C string the old pointer call saw.
+    let name = ::core::ffi::CStr::from_bytes_until_nul(&buf).expect("buf ends in a NUL");
+    file_impossible(ctx, name)
 }
 
 /// VPATH search for `name`; returns the resolved name bytes if found.

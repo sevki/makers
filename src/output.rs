@@ -501,13 +501,10 @@ pub unsafe fn output_dump(ctx: &ExecContext, out: *mut output) {
 /// `out` must be null or point to a valid `output`; must run
 /// single-threaded.
 pub unsafe fn output_init(ctx: &ExecContext, out: *mut output) {
-    if !out.is_null() {
-        (*out).err = OUTPUT_NONE;
-        (*out).out = (*out).err;
-        (*out).set_syncout(
-            (crate::entry::opt_output_sync(ctx) != 0)
-                as i32 as ::core::ffi::c_uint as ::core::ffi::c_uint,
-        );
+    if let Some(out) = out.as_mut() {
+        out.out = OUTPUT_NONE;
+        out.err = OUTPUT_NONE;
+        out.set_syncout(u32::from(crate::entry::opt_output_sync(ctx) != 0));
         return;
     }
     ctx.stdout_flags
@@ -1760,6 +1757,53 @@ mod output_close_unsafe_oracle {
             let oracle = run(shape, output_close_unsafe_oracle);
             assert_eq!(safe, oracle, "mismatch for shape {shape:?}");
             assert_eq!((safe.0, safe.1), (OUTPUT_NONE, OUTPUT_NONE));
+        }
+    }
+}
+
+#[cfg(test)]
+mod output_init_unsafe_oracle {
+    //! `output_init` now borrows `out` once via `as_mut()` and converts the
+    //! sync flag with `u32::from` instead of dereferencing the raw pointer
+    //! per field and chaining `as` casts. This keeps the verbatim c2rust
+    //! non-null branch as a differential oracle (AGENTS rule 3).
+
+    use super::{ExecContext, OUTPUT_NONE, output};
+
+    /// Original c2rust non-null branch of `output_init`, preserved verbatim.
+    unsafe fn output_init_unsafe_oracle(ctx: &ExecContext, out: *mut output) {
+        (*out).err = OUTPUT_NONE;
+        (*out).out = (*out).err;
+        (*out).set_syncout(
+            (crate::entry::opt_output_sync(ctx) != 0)
+                as i32 as ::core::ffi::c_uint as ::core::ffi::c_uint,
+        );
+    }
+
+    /// Initialize a pre-dirtied `output` under the given sync mode.
+    fn run(
+        sync_mode: i32,
+        init_fn: unsafe fn(&ExecContext, *mut output),
+    ) -> (i32, i32, ::core::ffi::c_uint) {
+        let ctx = ExecContext::default();
+        ctx.options.output_sync.set(sync_mode);
+        // SAFETY: an all-zero `output` is a valid value of this plain struct.
+        let mut o: output = unsafe { ::core::mem::zeroed() };
+        o.out = 7;
+        o.err = 9;
+        o.set_syncout(5);
+        // SAFETY: `o` is a live, exclusively borrowed `output`.
+        unsafe { init_fn(&ctx, &raw mut o) };
+        (o.out, o.err, o.syncout())
+    }
+
+    #[test]
+    fn matches_oracle() {
+        for mode in [super::OUTPUT_SYNC_NONE, 1, 2, super::OUTPUT_SYNC_RECURSE] {
+            let safe = run(mode, super::output_init);
+            let oracle = run(mode, output_init_unsafe_oracle);
+            assert_eq!(safe, oracle, "mismatch for sync mode {mode}");
+            assert_eq!(safe, (OUTPUT_NONE, OUTPUT_NONE, u32::from(mode != 0)));
         }
     }
 }

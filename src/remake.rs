@@ -12,7 +12,7 @@ use {
         output::FmtArg,
         strcache::strcache_add,
     },
-    libc::{__errno_location, close, free, open, sprintf, strcmp, strerror},
+    libc::{__errno_location, close, free, open, sprintf, strcmp},
 };
 extern "C" {
     fn fstat(__fd: i32, __buf: *mut stat) -> i32;
@@ -517,47 +517,52 @@ pub fn show_goal_error(ctx: &crate::execctx::ExecContext) {
     let Some((cur_file, cur_flags)) = ctx.goal_dep.get() else {
         return;
     };
-    if cur_flags.bits() as i32 & (RM_INCLUDED | RM_DONTCARE) != RM_INCLUDED {
+    if cur_flags.intersection(DepFlags::INCLUDED | DepFlags::DONTCARE) != DepFlags::INCLUDED {
         return;
     }
-    {
-        let mut list = ctx.goal_list.borrow_mut();
-        for goal in list.iter_mut() {
-            if goal.dep.file == cur_file {
-                if goal.error != 0 {
-                    let name = goal.dep.file.map(|f| node_name(ctx, f)).unwrap_or_default();
-                    let cn = cname(&name);
-                    // The error is located at the goal's source floc (the
-                    // include directive), the c2rust `&goal->floc`. Materialize
-                    // it from the goal's owned `defined_in`/lineno/offset, with
-                    // the name interned so no buffer has to outlive the `Floc`.
-                    let floc = goal.defined_in.as_ref().map(|defined_in| Floc {
-                        filenm: Some(crate::strcache::strcache_intern(ctx, defined_in)),
-                        lineno: goal.lineno,
-                        offset: goal.offset,
-                    });
-                    let floc_ptr = floc.as_ref().map_or(::core::ptr::null_mut::<Floc>(), |f| {
-                        f as *const Floc as *mut Floc
-                    });
-                    unsafe {
-                        let errstr = strerror(goal.error);
-                        error(
-                            ctx,
-                            floc_ptr,
-                            (name.len() as size_t).wrapping_add(strlen(errstr) as size_t),
-                            b"%s: %s\0" as *const u8 as *const ::core::ffi::c_char,
-                            &[
-                                FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
-                                FmtArg::Str(errstr as *const ::core::ffi::c_char),
-                            ],
-                        );
-                    }
-                    goal.error = 0;
-                }
-                return;
-            }
-        }
+    let mut list = ctx.goal_list.borrow_mut();
+    // Only the first goal naming the current target is consulted.
+    let Some(goal) = list.iter_mut().find(|goal| goal.dep.file == cur_file) else {
+        return;
+    };
+    if goal.error == 0 {
+        return;
     }
+    let name = goal.dep.file.map(|f| node_name(ctx, f)).unwrap_or_default();
+    let errtext = crate::misc::strerror_text(&std::io::Error::from_raw_os_error(goal.error));
+    // The error is located at the goal's source floc (the include directive),
+    // the c2rust `&goal->floc`. Materialize it from the goal's owned
+    // `defined_in`/lineno/offset, with the name interned so no buffer has to
+    // outlive the `Floc`.
+    let floc = goal.defined_in.as_ref().map(|defined_in| Floc {
+        filenm: Some(crate::strcache::strcache_intern(ctx, defined_in)),
+        lineno: goal.lineno,
+        offset: goal.offset,
+    });
+    let floc_ptr = floc
+        .as_ref()
+        .map_or(::core::ptr::null(), ::core::ptr::from_ref);
+    let len = name.len().wrapping_add(errtext.len());
+    // `name` may not be UTF-8, so it goes through the byte-exact `%s` path
+    // rather than `msg::error`'s `&str`.
+    let cn = cname(&name);
+    let errstr = cname(errtext.as_bytes());
+    // SAFETY: `floc_ptr` is null or borrows `floc`, the format is a literal
+    // NUL-terminated `%s: %s`, and both `Str` args point at NUL-terminated
+    // buffers (`cn`, `errstr`) that outlive the call.
+    unsafe {
+        error(
+            ctx,
+            floc_ptr,
+            len,
+            c"%s: %s".as_ptr(),
+            &[
+                FmtArg::Str(cn.as_ptr().cast()),
+                FmtArg::Str(errstr.as_ptr().cast()),
+            ],
+        );
+    }
+    goal.error = 0;
 }
 
 /// FileId port of `update_file`. Walks the target and (for double-colon targets)
@@ -3287,5 +3292,140 @@ mod check_also_make_unsafe_oracle {
         }
         let new = format!("warning: pattern recipe did not update peer target '{peer}'");
         assert_eq!(old, new.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod show_goal_error_unsafe_oracle {
+    //! The pre-cleanup `show_goal_error`, kept verbatim as a differential
+    //! oracle for the safe-`strerror` rewrite.
+
+    use {
+        super::{
+            Floc, FmtArg, RM_DONTCARE, RM_INCLUDED, cname, error, node_name, show_goal_error,
+            size_t, strlen,
+        },
+        crate::{
+            dep::{DepFlags, DepNode, GoalDepNode},
+            file::enter_file,
+        },
+        libc::strerror,
+    };
+
+    pub fn show_goal_error_unsafe_oracle(ctx: &crate::execctx::ExecContext) {
+        let Some((cur_file, cur_flags)) = ctx.goal_dep.get() else {
+            return;
+        };
+        if cur_flags.bits() as i32 & (RM_INCLUDED | RM_DONTCARE) != RM_INCLUDED {
+            return;
+        }
+        {
+            let mut list = ctx.goal_list.borrow_mut();
+            for goal in list.iter_mut() {
+                if goal.dep.file == cur_file {
+                    if goal.error != 0 {
+                        let name = goal.dep.file.map(|f| node_name(ctx, f)).unwrap_or_default();
+                        let cn = cname(&name);
+                        let floc = goal.defined_in.as_ref().map(|defined_in| Floc {
+                            filenm: Some(crate::strcache::strcache_intern(ctx, defined_in)),
+                            lineno: goal.lineno,
+                            offset: goal.offset,
+                        });
+                        let floc_ptr = floc.as_ref().map_or(::core::ptr::null_mut::<Floc>(), |f| {
+                            f as *const Floc as *mut Floc
+                        });
+                        unsafe {
+                            let errstr = strerror(goal.error);
+                            error(
+                                ctx,
+                                floc_ptr,
+                                (name.len() as size_t).wrapping_add(strlen(errstr) as size_t),
+                                b"%s: %s\0" as *const u8 as *const ::core::ffi::c_char,
+                                &[
+                                    FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
+                                    FmtArg::Str(errstr as *const ::core::ffi::c_char),
+                                ],
+                            );
+                        }
+                        goal.error = 0;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A context whose goal list holds an unrelated errored goal and two goals
+    /// for `sge-target`, with the current goal set to `sge-target` under `flags`.
+    fn scenario(flags: DepFlags, error: i32, with_floc: bool) -> crate::execctx::ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let target = enter_file(&ctx, b"sge-target");
+        let other = enter_file(&ctx, b"sge-other");
+        let goal = |file, error| GoalDepNode {
+            dep: DepNode {
+                name: "goal".to_owned(),
+                file: Some(file),
+                ..DepNode::default()
+            },
+            error,
+            defined_in: with_floc.then(|| b"Makefile".to_vec()),
+            lineno: 7,
+            offset: 1,
+        };
+        ctx.goal_list.replace(vec![
+            goal(other, libc::EACCES),
+            goal(target, error),
+            goal(target, libc::ENOENT),
+        ]);
+        ctx.goal_dep.set(Some((Some(target), flags)));
+        ctx
+    }
+
+    fn errors(ctx: &crate::execctx::ExecContext) -> Vec<i32> {
+        ctx.goal_list.borrow().iter().map(|g| g.error).collect()
+    }
+
+    #[test]
+    fn safe_matches_oracle() {
+        let flag_sets = [
+            DepFlags::INCLUDED,
+            DepFlags::INCLUDED | DepFlags::NO_TILDE,
+            DepFlags::INCLUDED | DepFlags::DONTCARE,
+            DepFlags::DONTCARE,
+            DepFlags::empty(),
+        ];
+        for flags in flag_sets {
+            for error in [0, libc::ENOENT, libc::EACCES, 9999] {
+                for with_floc in [false, true] {
+                    let safe = scenario(flags, error, with_floc);
+                    show_goal_error(&safe);
+                    let oracle = scenario(flags, error, with_floc);
+                    show_goal_error_unsafe_oracle(&oracle);
+                    assert_eq!(
+                        errors(&safe),
+                        errors(&oracle),
+                        "flags {flags:?} error {error} floc {with_floc}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Only the first goal for the current target is reported and cleared.
+    #[test]
+    fn clears_only_first_matching_goal() {
+        let ctx = scenario(DepFlags::INCLUDED, libc::ENOTDIR, true);
+        show_goal_error(&ctx);
+        assert_eq!(errors(&ctx), [libc::EACCES, 0, libc::ENOENT]);
+    }
+
+    /// No current goal: nothing happens.
+    #[test]
+    fn no_current_goal_is_a_no_op() {
+        let ctx = scenario(DepFlags::INCLUDED, libc::ENOENT, false);
+        ctx.goal_dep.set(None);
+        show_goal_error(&ctx);
+        assert_eq!(errors(&ctx), [libc::EACCES, libc::ENOENT, libc::ENOENT]);
     }
 }

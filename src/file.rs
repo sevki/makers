@@ -27,6 +27,8 @@ use {
 };
 extern "C" {
     fn __ctype_b_loc() -> *mut *const ::core::ffi::c_ushort;
+    // Only the test module still measures C strings this way.
+    #[cfg(test)]
     fn strlen(__s: *const ::core::ffi::c_char) -> size_t;
 }
 pub use crate::sys_stat::timespec;
@@ -500,8 +502,9 @@ pub type commands = Commands;
 
 /// A file's recipe state — the former `cs_*` integer constants. Discriminants
 /// match the original `cmd_state` values (0..=3) so the 2-bit `command_state`
-/// bitfield round-trips bit-for-bit.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, ContentHash)]
+/// bitfield round-trips bit-for-bit. Variants are declared in progress order,
+/// so the derived ordering matches comparing the C integer values.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, ContentHash)]
 #[repr(u32)]
 pub enum CommandState {
     NotStarted = 0,
@@ -1566,45 +1569,32 @@ fn rewrite_static_pattern_name(name: &[u8]) -> Vec<u8> {
     }
     out
 }
+/// Expand a `.EXTRA_PREREQS` variable into resolved prerequisites.
+///
+/// `None` (no such variable) yields no prerequisites. Otherwise the value is
+/// expanded, split, and each word resolved to a target flagged to ignore
+/// automatic variables — the same path [`snap_file`] takes for a per-target
+/// value, via [`expand_extra_prereqs_value`].
+///
+/// Since #442 a malformed reference in `.EXTRA_PREREQS` — an unterminated
+/// `$(`, or a bad builtin call — comes back as a `BuildError` rather than
+/// ending the process.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `extra.value` must point at a NUL-terminated string that is valid for the
+/// duration of the call (as every `variable` from the variable sets does).
 pub unsafe fn expand_extra_prereqs(
     ctx: &crate::execctx::ExecContext,
-    extra: *const variable,
+    extra: Option<&variable>,
 ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
-    if extra.is_null() {
+    let Some(extra) = extra else {
         return Ok(Vec::new());
-    }
-    // Expand the `.EXTRA_PREREQS` value, then split it into prerequisites.
-    //
-    // The result is *borrowed*, not owned: `expand_string_buf` with a null
-    // `buf` writes into `ctx.variable_buffer` and hands back a cursor into it,
-    // exactly as the C `variable_expand` returns the shared `variable_buffer`
-    // and leaves ownership with the caller's context. The `allocated_*`
-    // wrappers are the ones that swap the buffer out and transfer ownership.
-    //
-    // Since #442 a malformed reference in `.EXTRA_PREREQS` — an unterminated
-    // `$(`, or a bad builtin call — comes back as a `BuildError` rather than
-    // ending the process; `snap_deps` already returns `Result`, so it carries
-    // out from here with no bridge.
-    let expanded = expand_string_buf(
-        ctx,
-        ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        (*extra).value,
-        SIZE_MAX as size_t,
-    )?;
-    let mut prereqs = split_prereqs(ctx, expanded)?;
-    // Resolve each prerequisite to a target and flag it so automatic variables
-    // are ignored when it is evaluated.
-    for d in prereqs.iter_mut() {
-        let name_bytes = d.name.clone().into_bytes();
-        let fid = lookup_file(ctx, &name_bytes).unwrap_or_else(|| enter_file(ctx, &name_bytes));
-        d.file = Some(fid);
-        d.ignore_automatic_vars = true;
-    }
-    Ok(prereqs)
+    };
+    // `expand_extra_prereqs_value` copies the value before expanding, so the
+    // expansion never reads through the variable's own storage.
+    let value = ::core::ffi::CStr::from_ptr(extra.value).to_bytes();
+    expand_extra_prereqs_value(ctx, value)
 }
 /// # Safety
 ///
@@ -1687,22 +1677,27 @@ pub unsafe fn snap_file(
 /// resolve each to a target — the value-taking companion to
 /// [`expand_extra_prereqs`] used by the per-target path in [`snap_file`], where
 /// the value lives on the [`FileNode`] (`Vec<TargetVariable>`) rather than behind
-/// a legacy `*const variable`.
+/// a legacy `variable`.
 unsafe fn expand_extra_prereqs_value(
     ctx: &crate::execctx::ExecContext,
     value: &[u8],
 ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
     let mut value_c: Vec<u8> = value.to_vec();
     value_c.push(0);
+    // The result is *borrowed*, not owned: `expand_string_buf` with a null
+    // `buf` writes into `ctx.variable_buffer` and hands back a cursor into it,
+    // exactly as the C `variable_expand` returns the shared `variable_buffer`
+    // and leaves ownership with the caller's context. The `allocated_*`
+    // wrappers are the ones that swap the buffer out and transfer ownership.
     let expanded = expand_string_buf(
         ctx,
         ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        value_c.as_ptr() as *const ::core::ffi::c_char,
-        SIZE_MAX as size_t,
+        value_c.as_ptr().cast::<::core::ffi::c_char>(),
+        usize::MAX,
     )?;
-    // Borrowed from `ctx.variable_buffer`, not owned — see the note in
-    // `expand_extra_prereqs`.
     let mut prereqs = split_prereqs(ctx, expanded)?;
+    // Resolve each prerequisite to a target and flag it so automatic variables
+    // are ignored when it is evaluated.
     for d in prereqs.iter_mut() {
         let name_bytes = d.name.clone().into_bytes();
         let fid = lookup_file(ctx, &name_bytes).unwrap_or_else(|| enter_file(ctx, &name_bytes));
@@ -1853,8 +1848,9 @@ pub fn snap_deps(ctx: &crate::execctx::ExecContext) -> Result<(), crate::build_r
 
     // Global `.EXTRA_PREREQS`: expand once, then offer to every snapped file.
     // SAFETY: `lookup_variable` is passed a NUL-terminated string literal and
-    // its exact byte length; `expand_extra_prereqs` only reads the `variable`
-    // it returns.
+    // its exact byte length; the pointer it returns is either null (`as_ref`
+    // yields `None`) or a live `variable` from the global set, whose `value`
+    // is NUL-terminated, and `expand_extra_prereqs` only reads it.
     let prereqs: Vec<DepNode> = unsafe {
         // Bound before the call rather than `?`-ed inside its argument list, so
         // the pointer handed to `expand_extra_prereqs` is only ever a value the
@@ -1864,7 +1860,7 @@ pub fn snap_deps(ctx: &crate::execctx::ExecContext) -> Result<(), crate::build_r
             b".EXTRA_PREREQS\0" as *const u8 as *const ::core::ffi::c_char,
             (::core::mem::size_of::<[::core::ffi::c_char; 15]>() as size_t).wrapping_sub(1),
         )?;
-        expand_extra_prereqs(ctx, extra)?
+        expand_extra_prereqs(ctx, extra.as_ref())?
     };
     // Snapshot the arena's files, then snap each. Matching the C `hash_dump`,
     // any files entered while snapping are not themselves re-processed here.
@@ -2067,23 +2063,28 @@ mod fatal_special_conflict_tests {
         assert!(ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
     }
 }
+/// Set `file`'s recipe state to `state`, and raise every `also_make` sibling
+/// whose state is behind `state` up to it (siblings already further along are
+/// left alone).
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn set_command_state(file: *mut file, state: cmd_state) {
-    let mut d: *mut dep;
-    (*file).set_command_state(state);
-    d = (*file).also_make;
+/// `file.also_make` must be null or the head of a valid, null-terminated
+/// `Dep` list; each node's `file` must point at a live `File` that is not
+/// `file` itself and is not otherwise borrowed for the duration of the call.
+pub unsafe fn set_command_state(file: &mut File, state: CommandState) {
+    file.set_command_state(state);
+    let mut d = file.also_make;
     while !d.is_null() {
-        let dfile = (*d)
+        let dep = &*d;
+        let dfile = dep
             .file
             .as_mut()
             .expect("an also_make dep always has a file");
-        if state as ::core::ffi::c_uint > dfile.command_state() as ::core::ffi::c_uint {
+        if state > dfile.command_state() {
             dfile.set_command_state(state);
         }
-        d = (*d).next;
+        d = dep.next;
     }
 }
 /// Build a [`SystemTime`] from a Unix `(seconds, nanoseconds)` pair as reported
@@ -2153,41 +2154,41 @@ fn pack_file_timestamp(t: SystemTime) -> Result<uintmax_t, uintmax_t> {
     };
     pack_unix_timestamp(secs, ns)
 }
+/// Pack `t` into a `FILE_TIMESTAMP`. When `t` falls outside the encodable
+/// range, report `<fname>: timestamp out of range: substituting <stamp>`
+/// (with `Current time` standing in for a null `fname`) and return the
+/// clamped substitute.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; `fname`, when non-null, must be a valid NUL-terminated C
-/// string. (`fname` and the variadic C `error` sink are deliberately retained
-/// so the out-of-range diagnostic stays byte-identical to GNU make's; the
-/// timestamp `t` is now a `std::time::SystemTime` and the packing math itself
-/// is the safe [`pack_file_timestamp`].)
+/// `fname`, when non-null, must be a valid NUL-terminated C string. It is
+/// kept as a raw pointer (and printed through the printf-style `error` sink)
+/// so non-UTF-8 file names reach the diagnostic byte-for-byte as in GNU make;
+/// the packing math itself is the safe [`pack_file_timestamp`].
 pub unsafe fn file_timestamp_cons(
     ctx: &crate::execctx::ExecContext,
     fname: *const ::core::ffi::c_char,
     t: SystemTime,
 ) -> uintmax_t {
-    match pack_file_timestamp(t) {
-        Ok(ts) => ts,
-        Err(substitute) => {
-            let f: *const ::core::ffi::c_char = if !fname.is_null() {
-                fname
-            } else {
-                b"Current time\0" as *const u8 as *const ::core::ffi::c_char
-            };
-            let stamp = CString::new(file_timestamp_string(substitute))
-                .expect("formatted timestamp never contains an interior NUL");
-            let buf = stamp.as_ptr();
-            error(
-                ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                (strlen(f) as size_t).wrapping_add(strlen(buf) as size_t),
-                b"%s: timestamp out of range: substituting %s\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str(f), FmtArg::Str(buf)],
-            );
-            substitute
-        }
-    }
+    pack_file_timestamp(t).unwrap_or_else(|substitute| {
+        let name = if fname.is_null() {
+            c"Current time".as_ptr()
+        } else {
+            fname
+        };
+        let stamp = CString::new(file_timestamp_string(substitute))
+            .expect("formatted timestamp never contains an interior NUL");
+        // `error` formats into a growable buffer and ignores its length hint,
+        // so the C `strlen(f) + strlen(buf)` sizing is not needed here.
+        error(
+            ctx,
+            ::core::ptr::null(),
+            0,
+            c"%s: timestamp out of range: substituting %s".as_ptr(),
+            &[FmtArg::Str(name), FmtArg::Str(stamp.as_ptr())],
+        );
+        substitute
+    })
 }
 /// Sample the wall clock and pack it into a `FILE_TIMESTAMP`, returning the
 /// packed value together with the clock resolution (always `1` ns on the
@@ -2901,8 +2902,8 @@ mod tests {
 
             // A NULL variable is "no extra prerequisites", not an error.
             assert!(
-                expand_extra_prereqs(&ctx, ::core::ptr::null())
-                    .expect("a NULL variable is not an error")
+                expand_extra_prereqs(&ctx, None)
+                    .expect("a missing variable is not an error")
                     .is_empty(),
                 "a NULL .EXTRA_PREREQS yields no prereqs"
             );
@@ -2921,7 +2922,7 @@ mod tests {
                 ::core::ptr::null_mut(),
                 ::core::ptr::null::<crate::floc::Floc>(),
             ).expect("test fixture defines a well-formed name");
-            let prereqs = expand_extra_prereqs(&ctx, v).expect("well-formed value");
+            let prereqs = expand_extra_prereqs(&ctx, v.as_ref()).expect("well-formed value");
             let names: Vec<Vec<u8>> = prereqs.iter().map(dep_name_bytes).collect();
             assert_eq!(names, vec![b"alpha".to_vec(), b"beta".to_vec()]);
             assert!(
@@ -3789,15 +3790,91 @@ mod arena_helper_coverage_tests {
         assert_eq!(f.update_status(), us_none);
     }
 
-    /// The raw-pointer `set_command_state` sets the file's state; with no
-    /// `also_make` peers the sibling loop is a no-op.
+    /// `set_command_state` sets the file's state; with no `also_make` peers
+    /// the sibling loop is a no-op.
     #[test]
     fn set_command_state_sets_state() {
         let mut f = File::default();
         unsafe {
-            set_command_state(&raw mut f, CommandState::Running);
+            set_command_state(&mut f, CommandState::Running);
         }
         assert_eq!(f.command_state, CommandState::Running);
+    }
+
+    /// The c2rust `set_command_state`, preserved verbatim as a test oracle.
+    unsafe fn set_command_state_unsafe_oracle(file: *mut file, state: cmd_state) {
+        let mut d: *mut dep;
+        (*file).set_command_state(state);
+        d = (*file).also_make;
+        while !d.is_null() {
+            let dfile = (*d)
+                .file
+                .as_mut()
+                .expect("an also_make dep always has a file");
+            if state as ::core::ffi::c_uint > dfile.command_state() as ::core::ffi::c_uint {
+                dfile.set_command_state(state);
+            }
+            d = (*d).next;
+        }
+    }
+
+    /// Drive every (head state, sibling states) combination through the safe
+    /// port and the oracle: the head always takes `state`, and each sibling is
+    /// raised only when it is behind `state`.
+    #[test]
+    fn set_command_state_matches_oracle_with_siblings() {
+        const ALL: [CommandState; 4] = [
+            CommandState::NotStarted,
+            CommandState::DepsRunning,
+            CommandState::Running,
+            CommandState::Finished,
+        ];
+        for state in ALL {
+            for head_start in ALL {
+                // Run the same scenario twice, once through each implementation.
+                let run = |oracle: bool| -> Vec<CommandState> {
+                    let mut siblings: Vec<File> = ALL
+                        .iter()
+                        .map(|&s| {
+                            let mut f = File::default();
+                            f.command_state = s;
+                            f
+                        })
+                        .collect();
+                    let mut deps: Vec<Dep> = siblings
+                        .iter_mut()
+                        .map(|f| Dep {
+                            file: f,
+                            ..Dep::default()
+                        })
+                        .collect();
+                    let base = deps.as_mut_ptr();
+                    let mut head = File::default();
+                    head.command_state = head_start;
+                    head.also_make = base;
+                    unsafe {
+                        for i in 1..ALL.len() {
+                            (*base.add(i - 1)).next = base.add(i);
+                        }
+                        if oracle {
+                            set_command_state_unsafe_oracle(&raw mut head, state);
+                        } else {
+                            set_command_state(&mut head, state);
+                        }
+                    }
+                    drop(deps);
+                    std::iter::once(head.command_state)
+                        .chain(siblings.iter().map(|f| f.command_state))
+                        .collect()
+                };
+                let got = run(false);
+                assert_eq!(got, run(true), "state={state:?} head={head_start:?}");
+                assert_eq!(got[0], state);
+                for (sib, &start) in got[1..].iter().zip(ALL.iter()) {
+                    assert_eq!(*sib, start.max(state));
+                }
+            }
+        }
     }
 
     /// `verify_file_data_base` walks every arena node (a structural no-op now);
