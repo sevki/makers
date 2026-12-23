@@ -4157,11 +4157,7 @@ unsafe fn func_eval(
     // propagates instead. The result is still held rather than `?`-ed on the
     // spot so the variable buffer is restored first — the error path must not
     // leave it swapped out (#432 Phase B).
-    let evaluated = eval_buffer(
-        ctx,
-        *argv.offset(0_i32 as isize),
-        ::core::ptr::null::<Floc>(),
-    );
+    let evaluated = eval_buffer(ctx, *argv.offset(0_i32 as isize));
     restore_variable_buffer(ctx, buf, len);
     evaluated?;
     Ok(o)

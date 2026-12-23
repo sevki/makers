@@ -2771,11 +2771,7 @@ pub unsafe fn main_0(
             // it), and the `Vec`'s Drop reclaims the buffer at end of scope —
             // RAII in place of the manual malloc/free pair.
             let mut owned: Vec<u8> = es.as_bytes_with_nul().to_vec();
-            eval_buffer(
-                &ctx,
-                owned.as_mut_ptr() as *mut ::core::ffi::c_char,
-                ::core::ptr::null::<Floc>(),
-            )?;
+            eval_buffer(&ctx, owned.as_mut_ptr().cast())?;
         }
         let mut value_0: Vec<u8> = Vec::new();
         for es in eval_strings.iter() {
