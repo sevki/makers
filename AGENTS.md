@@ -49,8 +49,12 @@ A rewrite that leaves every count equal still fails. Aim for a concrete net drop
   `ptr_offset_with_cast` and the `as` casts. Several unsafe ops in one block: fold
   them into one op or hoist the safe ones out (`multiple_unsafe_ops_per_block`).
 - `x as *const T` -> `.cast()`/`ptr::from_ref`; `as u8/usize/i32` -> `from`/`try_from`.
-- Missing/duplicate `// SAFETY:` comments are counted: put one directly above each
-  remaining `unsafe` block.
+- A `// SAFETY:` comment is not a fix and is not progress. Never add one to make a
+  lint pass: remove the `unsafe` instead (a safe wrapper, a slice, a reference, an
+  `Option`, a `Box`). Keep an existing comment accurate when you change its block. Add
+  one only to an `unsafe` block you had to introduce and could not remove, and say in
+  your final message why it could not go. A patch whose only improvement is comments
+  scores zero.
 - Do not copy a `#[allow(..)]` onto a new item (test oracle copies included); drop it
   or restructure so none is needed.
 - Stay within 3 files: do not change a shared function's signature or return type
