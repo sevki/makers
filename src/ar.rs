@@ -33,9 +33,9 @@ use crate::{
     output::{error, fatal_err, out_of_memory, perror_with_name},
     remake::f_mtime,
 };
-/// State of an [`ar_glob`] run, handed to [`ar_glob_match`] through
-/// `ar_scan`'s opaque callback argument. Lives on `ar_glob`'s stack and never
-/// outlives the `ar_scan` call.
+/// State of an [`ar_glob`] run, borrowed mutably by [`ar_glob_match`] from
+/// the closure `ar_glob` hands to `ar_scan`. Lives on `ar_glob`'s stack and
+/// never outlives the `ar_scan` call.
 struct ArGlobState<'a> {
     /// The session context, for interning matched member names.
     ctx: &'a crate::execctx::ExecContext,
@@ -130,13 +130,7 @@ pub fn ar_name_err(
 
 /// [`ar_scan`] callback for [`ar_member_date`]: the date of the member whose
 /// name matches `name`, or `0` to keep scanning.
-///
-/// # Safety
-///
-/// `name` must point at a NUL-terminated member name that outlives the call.
-/// The raw-pointer signature is dictated by [`ar_member_func_t`].
-unsafe fn ar_member_date_1(member: &ArMember<'_>, name: *const ::core::ffi::c_void) -> intmax_t {
-    let name = ::core::ffi::CStr::from_ptr(name.cast());
+fn ar_member_date_1(member: &ArMember<'_>, name: &::core::ffi::CStr) -> intmax_t {
     if ar_name_equal(name, member.name, member.truncated) {
         member.date
     } else {
@@ -254,12 +248,10 @@ pub unsafe fn ar_member_date(
     if let Some(fid) = arfile {
         f_mtime(ctx, fid, false)?;
     }
-    let val = ar_scan(
-        ctx,
-        arname.as_ptr(),
-        Some(ar_member_date_1),
-        parsed.member().as_ptr().cast(),
-    );
+    let memname = parsed.member();
+    let val = ar_scan(ctx, arname.as_ptr(), &mut |member| {
+        ar_member_date_1(member, memname)
+    });
     Ok(member_date_from_scan(val))
 }
 /// Update the date of the archive member named by `name`, an
@@ -320,20 +312,20 @@ pub unsafe fn ar_touch(
     Ok(false)
 }
 /// `ar_scan` callback for [`ar_glob`]: record `archive(member)` for every
-/// member whose name matches the glob pattern.
-///
-/// # Safety
-///
-/// `arg` must be the `&raw mut` address of a live [`ArGlobState`] that nothing
-/// else accesses for the duration of the call (as [`ar_glob`] passes it).
-unsafe fn ar_glob_match(member: &ArMember<'_>, arg: *const ::core::ffi::c_void) -> intmax_t {
-    let state = &mut *arg.cast_mut().cast::<ArGlobState<'_>>();
-    if fnmatch(
-        state.pattern.as_ptr(),
-        member.name.as_ptr(),
-        FNM_PATHNAME | FNM_PERIOD,
-    ) == 0
-    {
+/// member whose name matches the glob pattern. Always returns `0` so the scan
+/// visits every member.
+fn ar_glob_match(state: &mut ArGlobState<'_>, member: &ArMember<'_>) -> intmax_t {
+    // SAFETY: `fnmatch` only reads its two arguments, both NUL-terminated
+    // `CStr`s borrowed for the duration of the call. It is the one unsafe
+    // operation left here because no safe glob matcher exists in the crate.
+    let matched = unsafe {
+        fnmatch(
+            state.pattern.as_ptr(),
+            member.name.as_ptr(),
+            FNM_PATHNAME | FNM_PERIOD,
+        )
+    } == 0;
+    if matched {
         let name = [state.arname.to_bytes(), b"(", member.name.to_bytes(), b")"].concat();
         state.names.push(strcache_intern(state.ctx, &name));
     }
@@ -459,12 +451,7 @@ pub unsafe fn ar_glob<T: SeqNode>(
         pattern,
         names: Vec::new(),
     };
-    ar_scan(
-        ctx,
-        arname,
-        Some(ar_glob_match),
-        (&raw mut state).cast_const().cast(),
-    );
+    ar_scan(ctx, arname, &mut |member| ar_glob_match(&mut state, member));
     // `alpha_cmp` is a total order that is `Equal` only for identical bytes,
     // and identical names intern to the same pointer, so sorting in scan order
     // yields exactly the chain the C `qsort` produced.
@@ -555,12 +542,10 @@ mod ar_glob_oracle_tests {
         state.pattern = member_pattern;
         state.chain = ::core::ptr::null_mut::<T>();
         state.n = 0;
-        ar_scan(
-            ctx,
-            arname,
-            Some(ar_glob_match_unsafe_oracle::<T>),
-            &raw mut state as *const ::core::ffi::c_void,
-        );
+        let arg = &raw mut state as *const ::core::ffi::c_void;
+        ar_scan(ctx, arname, &mut |member| {
+            ar_glob_match_unsafe_oracle::<T>(member, arg)
+        });
         if state.chain.is_null() {
             return ::core::ptr::null_mut::<T>();
         }

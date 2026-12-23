@@ -62,8 +62,10 @@ pub struct ArMember<'a> {
     pub mode: ::core::ffi::c_uint,
 }
 
-pub type ar_member_func_t =
-    Option<unsafe fn(&ArMember<'_>, *const ::core::ffi::c_void) -> intmax_t>;
+/// Per-member callback for [`ar_scan`]: returns nonzero to stop the scan with
+/// that value. State the C protocol threaded through an opaque `void *arg` is
+/// captured by the closure instead.
+pub type ar_member_func_t<'f> = &'f mut dyn FnMut(&ArMember<'_>) -> intmax_t;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct ArHdr {
@@ -186,8 +188,7 @@ fn trim_ar_name(field: &[u8; 16]) -> &[u8] {
 pub unsafe fn ar_scan(
     ctx: &crate::execctx::ExecContext,
     archive: *const ::core::ffi::c_char,
-    function: ar_member_func_t,
-    arg: *const ::core::ffi::c_void,
+    function: ar_member_func_t<'_>,
 ) -> intmax_t {
     let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
     let mut namemap: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
@@ -377,7 +378,7 @@ pub unsafe fn ar_scan(
                 gid: eltgid,
                 mode: eltmode,
             };
-            fnval = function.expect("non-null function pointer")(&member, arg);
+            fnval = function(&member);
             if fnval != 0 {
                 close(desc);
                 return fnval;
@@ -470,13 +471,7 @@ fn strncmp_eq(a: &[u8], b: &[u8], n: usize) -> bool {
 }
 /// [`ar_scan`] callback: the header offset of the member matching `name`, or
 /// `0` to keep scanning.
-///
-/// # Safety
-///
-/// `name` must point to a NUL-terminated C string that stays valid for the
-/// call. The raw-pointer signature is dictated by [`ar_member_func_t`].
-unsafe fn ar_member_pos(member: &ArMember<'_>, name: *const ::core::ffi::c_void) -> intmax_t {
-    let name = ::core::ffi::CStr::from_ptr(name.cast());
+fn ar_member_pos(member: &ArMember<'_>, name: &::core::ffi::CStr) -> intmax_t {
     if ar_name_equal(name, member.name, member.truncated) {
         intmax_t::from(member.hdrpos)
     } else {
@@ -492,12 +487,8 @@ pub unsafe fn ar_member_touch(
     arname: *const ::core::ffi::c_char,
     memname: *const ::core::ffi::c_char,
 ) -> i32 {
-    let pos: intmax_t = ar_scan(
-        ctx,
-        arname,
-        Some(ar_member_pos),
-        memname as *const ::core::ffi::c_void,
-    );
+    let memname = ::core::ffi::CStr::from_ptr(memname);
+    let pos: intmax_t = ar_scan(ctx, arname, &mut |member| ar_member_pos(member, memname));
     let opos: off_t;
     let mut fd: i32;
     let mut o: off_t;
@@ -665,8 +656,7 @@ mod ar_member_pos_tests {
     }
 
     fn pos(m: &ArMember<'_>, wanted: &::core::ffi::CStr) -> i64 {
-        // SAFETY: `wanted` is a valid NUL-terminated C string for the call.
-        unsafe { ar_member_pos(m, wanted.as_ptr().cast()) }
+        ar_member_pos(m, wanted)
     }
 
     #[test]
