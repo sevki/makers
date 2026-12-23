@@ -27,6 +27,8 @@ use {
 };
 extern "C" {
     fn __ctype_b_loc() -> *mut *const ::core::ffi::c_ushort;
+    // Only the test module still measures C strings this way.
+    #[cfg(test)]
     fn strlen(__s: *const ::core::ffi::c_char) -> size_t;
 }
 pub use crate::sys_stat::timespec;
@@ -2146,41 +2148,41 @@ fn pack_file_timestamp(t: SystemTime) -> Result<uintmax_t, uintmax_t> {
     };
     pack_unix_timestamp(secs, ns)
 }
+/// Pack `t` into a `FILE_TIMESTAMP`. When `t` falls outside the encodable
+/// range, report `<fname>: timestamp out of range: substituting <stamp>`
+/// (with `Current time` standing in for a null `fname`) and return the
+/// clamped substitute.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; `fname`, when non-null, must be a valid NUL-terminated C
-/// string. (`fname` and the variadic C `error` sink are deliberately retained
-/// so the out-of-range diagnostic stays byte-identical to GNU make's; the
-/// timestamp `t` is now a `std::time::SystemTime` and the packing math itself
-/// is the safe [`pack_file_timestamp`].)
+/// `fname`, when non-null, must be a valid NUL-terminated C string. It is
+/// kept as a raw pointer (and printed through the printf-style `error` sink)
+/// so non-UTF-8 file names reach the diagnostic byte-for-byte as in GNU make;
+/// the packing math itself is the safe [`pack_file_timestamp`].
 pub unsafe fn file_timestamp_cons(
     ctx: &crate::execctx::ExecContext,
     fname: *const ::core::ffi::c_char,
     t: SystemTime,
 ) -> uintmax_t {
-    match pack_file_timestamp(t) {
-        Ok(ts) => ts,
-        Err(substitute) => {
-            let f: *const ::core::ffi::c_char = if !fname.is_null() {
-                fname
-            } else {
-                b"Current time\0" as *const u8 as *const ::core::ffi::c_char
-            };
-            let stamp = CString::new(file_timestamp_string(substitute))
-                .expect("formatted timestamp never contains an interior NUL");
-            let buf = stamp.as_ptr();
-            error(
-                ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                (strlen(f) as size_t).wrapping_add(strlen(buf) as size_t),
-                b"%s: timestamp out of range: substituting %s\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str(f), FmtArg::Str(buf)],
-            );
-            substitute
-        }
-    }
+    pack_file_timestamp(t).unwrap_or_else(|substitute| {
+        let name = if fname.is_null() {
+            c"Current time".as_ptr()
+        } else {
+            fname
+        };
+        let stamp = CString::new(file_timestamp_string(substitute))
+            .expect("formatted timestamp never contains an interior NUL");
+        // `error` formats into a growable buffer and ignores its length hint,
+        // so the C `strlen(f) + strlen(buf)` sizing is not needed here.
+        error(
+            ctx,
+            ::core::ptr::null(),
+            0,
+            c"%s: timestamp out of range: substituting %s".as_ptr(),
+            &[FmtArg::Str(name), FmtArg::Str(stamp.as_ptr())],
+        );
+        substitute
+    })
 }
 /// Sample the wall clock and pack it into a `FILE_TIMESTAMP`, returning the
 /// packed value together with the clock resolution (always `1` ns on the
