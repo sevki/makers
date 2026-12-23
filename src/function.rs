@@ -253,24 +253,85 @@ fn function_table_entry_hash_2(keyv: *const ::core::ffi::c_void) -> u64 {
     let mut _result_: u64 = 0;
     _result_
 }
+/// Hash-table comparator for the function table: orders entries by name
+/// length, then by name bytes (`memcmp`), short-circuiting on a shared name
+/// pointer.
+///
+/// # Safety
+///
+/// `xv` and `yv` must each point to a valid `FunctionTableEntry` whose `name`
+/// addresses at least `len` readable bytes.
 unsafe fn function_table_entry_hash_cmp(
     xv: *const ::core::ffi::c_void,
     yv: *const ::core::ffi::c_void,
 ) -> i32 {
-    let x: *const FunctionTableEntry = xv as *const FunctionTableEntry;
-    let y: *const FunctionTableEntry = yv as *const FunctionTableEntry;
-    let result: i32 = (*x).len as i32 - (*y).len as i32;
-    if result != 0 {
+    let x = &*xv.cast::<FunctionTableEntry>();
+    let y = &*yv.cast::<FunctionTableEntry>();
+    let result = i32::from(x.len) - i32::from(y.len);
+    if result != 0 || x.name == y.name {
         return result;
     }
-    if (*x).name == (*y).name {
-        0
-    } else {
-        memcmp(
-            (*x).name as *const ::core::ffi::c_void,
-            (*y).name as *const ::core::ffi::c_void,
-            (*x).len as size_t,
-        )
+    memcmp(x.name.cast(), y.name.cast(), size_t::from(x.len))
+}
+
+#[cfg(test)]
+mod hash_cmp_tests {
+    use super::*;
+
+    /// The c2rust translation, kept verbatim as a differential oracle.
+    unsafe fn function_table_entry_hash_cmp_unsafe_oracle(
+        xv: *const ::core::ffi::c_void,
+        yv: *const ::core::ffi::c_void,
+    ) -> i32 {
+        let x: *const FunctionTableEntry = xv as *const FunctionTableEntry;
+        let y: *const FunctionTableEntry = yv as *const FunctionTableEntry;
+        let result: i32 = (*x).len as i32 - (*y).len as i32;
+        if result != 0 {
+            return result;
+        }
+        if (*x).name == (*y).name {
+            0
+        } else {
+            memcmp(
+                (*x).name as *const ::core::ffi::c_void,
+                (*y).name as *const ::core::ffi::c_void,
+                (*x).len as size_t,
+            )
+        }
+    }
+
+    #[test]
+    fn matches_oracle_on_static_table_and_copies() {
+        let table = unsafe { std::slice::from_raw_parts(function_table_init.as_ptr(), 38) };
+        let mut entries: Vec<FunctionTableEntry> = table.to_vec();
+        // Same name bytes behind a distinct pointer, and same-length names
+        // that differ in content, to exercise the `memcmp` path.
+        // Heap copies, so no name can share a pointer with the static table.
+        let names: Vec<Vec<u8>> = [&b"subst\0"[..], b"substX\0", b"aaaaa\0", b"zzzzz\0"]
+            .iter()
+            .map(|n| n.to_vec())
+            .collect();
+        for n in &names {
+            let mut e = table[0];
+            e.name = n.as_ptr().cast();
+            e.len = u8::try_from(n.len() - 1).unwrap();
+            entries.push(e);
+        }
+        let mut saw_eq = false;
+        for x in &entries {
+            for y in &entries {
+                let xp = std::ptr::from_ref(x).cast::<::core::ffi::c_void>();
+                let yp = std::ptr::from_ref(y).cast::<::core::ffi::c_void>();
+                let got = unsafe { function_table_entry_hash_cmp(xp, yp) };
+                let want = unsafe { function_table_entry_hash_cmp_unsafe_oracle(xp, yp) };
+                assert_eq!(got, want);
+                saw_eq |= got == 0 && x.name != y.name;
+            }
+        }
+        assert!(
+            saw_eq,
+            "expected an equal-by-content, distinct-pointer pair"
+        );
     }
 }
 /// Append `bytes` to the variable buffer at `o`, returning the new cursor.
