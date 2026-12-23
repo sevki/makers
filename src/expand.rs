@@ -841,7 +841,7 @@ pub(crate) unsafe fn claim_expansion(
     match outcome {
         Ok(()) => Ok(produced),
         Err(e) => {
-            free(produced as *mut ::core::ffi::c_void);
+            free(produced.cast());
             Err(e)
         }
     }
@@ -2126,6 +2126,27 @@ mod allocated_expand_variable_oracle {
         install_variable_buffer(ctx, &raw mut obuf, &raw mut olen);
         let expanded = expand_variable_output(ctx, ctx.variable_buffer.ptr(), name, length);
         claim_expansion(expanded.map(|_| ()), swap_variable_buffer(ctx, obuf, olen))
+    }
+
+    /// `claim_expansion` hands the buffer through on success and releases it
+    /// (returning the error unchanged) on rejection.
+    #[test]
+    fn claim_expansion_passes_through_or_frees() {
+        // SAFETY: each buffer is a fresh `malloc` allocation whose ownership
+        // moves into `claim_expansion`; the one handed back is freed here.
+        unsafe {
+            let kept = libc::strdup(c"kept".as_ptr());
+            let out = claim_expansion(Ok(()), kept).expect("ok passes through");
+            assert_eq!(out, kept);
+            assert_eq!(CStr::from_ptr(out).to_bytes(), b"kept");
+            libc::free(out.cast());
+
+            let dropped = libc::strdup(c"dropped".as_ptr());
+            let err = claim_expansion(Err(BuildError::Failure), dropped);
+            assert!(matches!(err, Err(BuildError::Failure)));
+            let err = claim_expansion(Err(BuildError::Trouble), ::core::ptr::null_mut());
+            assert!(matches!(err, Err(BuildError::Trouble)));
+        }
     }
 
     type Expander = unsafe fn(
