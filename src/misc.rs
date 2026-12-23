@@ -600,7 +600,7 @@ mod spin_tests {
         let mut filenm: [c_char; 256] = [0; 256];
 
         sprintf(filenm.as_mut_ptr(), c".make-spin-%s".as_ptr(), type_0);
-        let spinfile = crate::fs::path_from_c(filenm.as_ptr());
+        let spinfile = crate::fs::path_from_c(CStr::from_ptr(filenm.as_ptr()));
         if crate::fs::exists(spinfile) {
             fprintf(stderr, c"SPIN on %s\n".as_ptr(), filenm.as_ptr());
             while crate::fs::exists(spinfile) {

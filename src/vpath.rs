@@ -649,7 +649,8 @@ unsafe fn selective_vpath_search(
                 // The directory cache may be out of date; check that the
                 // file really exists in the filesystem, because higher
                 // levels get confused otherwise.
-                match crate::fs::metadata(crate::fs::path_from_c(name)) {
+                let on_disk = name_buf.split(|&b| b == 0).next().unwrap_or_default();
+                match crate::fs::metadata(crate::fs::path(on_disk)) {
                     // Stale cache entry: keep searching the remaining vpath
                     // entries instead of returning it.
                     Err(_) => exists = false,

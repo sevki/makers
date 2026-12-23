@@ -2276,7 +2276,7 @@ pub unsafe fn name_mtime(
     name: *const ::core::ffi::c_char,
 ) -> uintmax_t {
     let nonexistent = uintmax_t::from(NONEXISTENT_MTIME.unsigned_abs());
-    let path = crate::fs::path_from_c(name);
+    let path = crate::fs::path_from_c(::core::ffi::CStr::from_ptr(name));
     let mtime = match crate::fs::metadata(path) {
         Ok(m) => match m.modified() {
             Some(t) => file_timestamp_cons(ctx, name, system_time_from_unix(t.secs, t.nanos)),
