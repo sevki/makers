@@ -845,7 +845,7 @@ pub unsafe fn free_variable_set(list: *mut variable_set_list) {
     // a checked reference (no raw-pointer field derefs).
     let set = list.as_ref().expect("variable_set_list is non-null").set;
     let table = &mut set.as_mut().expect("variable_set is non-null").table;
-    hash_map(table, Some(free_variable_name_and_value));
+    hash_map(table, free_variable_name_and_value);
     hash_free(table, true);
     free(set as *mut ::core::ffi::c_void);
     free(list as *mut ::core::ffi::c_void);
@@ -1298,7 +1298,7 @@ pub unsafe fn pop_variable_scope(ctx: &crate::execctx::ExecContext) {
         (*global_setlist_ptr).next_is_parent = (*setlist).next_is_parent;
     }
     free(setlist as *mut ::core::ffi::c_void);
-    hash_map(&raw mut (*set).table, Some(free_variable_name_and_value));
+    hash_map(&mut (*set).table, free_variable_name_and_value);
     hash_free(&mut (*set).table, true);
     free(set as *mut ::core::ffi::c_void);
 }

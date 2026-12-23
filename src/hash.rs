@@ -344,20 +344,17 @@ pub unsafe fn hash_free(ht: &mut HashTable, free_items: bool) {
 /// Call `map` on every item. The table must not be modified while mapping.
 ///
 /// # Safety
-/// `ht` must be initialized and `map` non-null.
-pub unsafe fn hash_map(ht: *mut HashTable, map: hash_map_func_t) {
-    let map = map.expect("hash_map without callback");
-    ht.as_mut()
-        .expect("hash table pointer is null")
-        .set_ht_in_map(1);
-    for &item in table_slots(ht) {
-        if is_real_item(item) {
-            map(item);
-        }
+/// `ht` must be initialized, and `map` must be safe to call on every item
+/// stored in it.
+pub unsafe fn hash_map(ht: &mut HashTable, map: unsafe fn(*const c_void)) {
+    ht.set_ht_in_map(1);
+    // The slot vector is separate from the header, so flipping `ht_in_map`
+    // afterwards does not alias the borrowed slots.
+    let slots = table_slots(ht);
+    for &item in slots.iter().filter(|&&item| is_real_item(item)) {
+        map(item);
     }
-    ht.as_mut()
-        .expect("hash table pointer is null")
-        .set_ht_in_map(0);
+    ht.set_ht_in_map(0);
 }
 
 /// Call `map(item, arg)` on every item. The table must not be modified
@@ -1238,6 +1235,69 @@ mod tests {
                 table_snapshot(b, all),
                 "count={count}"
             );
+            for ht in &mut tables {
+                unsafe { hash_free(ht, false) };
+            }
+        }
+    }
+
+    /// The pre-cleanup `hash_map`, kept verbatim as a differential oracle.
+    unsafe fn hash_map_unsafe_oracle(ht: *mut HashTable, map: hash_map_func_t) {
+        let map = map.expect("hash_map without callback");
+        ht.as_mut()
+            .expect("hash table pointer is null")
+            .set_ht_in_map(1);
+        for &item in table_slots(ht) {
+            if is_real_item(item) {
+                map(item);
+            }
+        }
+        ht.as_mut()
+            .expect("hash table pointer is null")
+            .set_ht_in_map(0);
+    }
+
+    /// Map callback: bump the `u64` item in place so each visit is visible.
+    unsafe fn bump_item(item: *const c_void) {
+        *item.cast_mut().cast::<u64>() += 1000;
+    }
+
+    #[test]
+    fn hash_map_matches_unsafe_oracle() {
+        // (items to insert, items to delete): covers empty tables, tombstones
+        // (which must be skipped), and a rehashed table.
+        for (insert, delete) in [(0usize, 0usize), (5, 0), (5, 2), (30, 11)] {
+            let key_of = |i: usize| u64::try_from(i).unwrap() * 13 + 5;
+            let mut items: [Vec<u64>; 2] = [
+                (0..insert).map(key_of).collect(),
+                (0..insert).map(key_of).collect(),
+            ];
+            let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+            for (ht, keys) in tables.iter_mut().zip(&mut items) {
+                unsafe {
+                    hash_init(ht, 8, Some(test_hash_1), Some(test_hash_2), Some(test_cmp));
+                    for key in keys.iter_mut() {
+                        hash_insert(ht, ::core::ptr::from_mut(key).cast_const().cast());
+                    }
+                    for key in &keys[..delete] {
+                        hash_delete(ht, ::core::ptr::from_ref(key).cast());
+                    }
+                }
+            }
+            let [a, b] = &mut tables;
+            unsafe {
+                hash_map(a, bump_item);
+                hash_map_unsafe_oracle(b, Some(bump_item));
+            }
+            assert_eq!(a.ht_in_map(), 0);
+            assert_eq!(a.ht_in_map(), b.ht_in_map());
+            assert_eq!(items[0], items[1], "insert={insert} delete={delete}");
+            // Deleted items were not visited; live ones were, exactly once.
+            for (i, &v) in items[0].iter().enumerate() {
+                let base = key_of(i);
+                let want = if i < delete { base } else { base + 1000 };
+                assert_eq!(v, want, "item {i}");
+            }
             for ht in &mut tables {
                 unsafe { hash_free(ht, false) };
             }
