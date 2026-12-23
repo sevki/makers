@@ -21,11 +21,6 @@ extern "C" {
     fn read(__fd: i32, __buf: *mut ::core::ffi::c_void, __nbytes: size_t) -> ssize_t;
     static mut stderr: *mut FILE;
     fn fileno(__stream: *mut FILE) -> i32;
-    fn memcpy(
-        __dest: *mut ::core::ffi::c_void,
-        __src: *const ::core::ffi::c_void,
-        __n: size_t,
-    ) -> *mut ::core::ffi::c_void;
     fn memcmp(
         __s1: *const ::core::ffi::c_void,
         __s2: *const ::core::ffi::c_void,
@@ -135,7 +130,7 @@ use {
         job::{child_execute_job, construct_command_argv, free_childbase, reap_children},
         output::{error, fatal_err, out_of_memory, output_context, outputs},
         posixos::fd_noinherit,
-        read::{eval_buffer, find_percent, parse_file_seq},
+        read::{eval_buffer, parse_file_seq},
         variable::{
             define_variable_in_set, lookup_variable, pop_variable_scope, push_new_variable_scope,
             target_environment, warn_undefined,
@@ -592,43 +587,48 @@ fn pattern_matches_parts(prefix: &[u8], suffix: &[u8], s: &[u8]) -> bool {
     s.len() >= prefix.len() + suffix.len() && s.starts_with(prefix) && s.ends_with(suffix)
 }
 
+/// Does `s` match `pattern`, whose first unquoted `%` (if any) has not been
+/// located yet? Backslash escapes in front of `%` are collapsed on a private
+/// copy (as `find_percent` would in place); without a wildcard the collapsed
+/// pattern must equal `s` outright.
+fn pattern_matches_unlocated(pattern: &[u8], s: &[u8]) -> bool {
+    let mut buf = Vec::with_capacity(pattern.len() + 1);
+    buf.extend_from_slice(pattern);
+    buf.push(0);
+    let percent = crate::parser::find_char_unquote_idx(&mut buf, b'%');
+    // Collapsing shifts the terminator left; only bytes before it count.
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let collapsed = &buf[..end];
+    match percent {
+        Some(i) => pattern_matches_parts(&collapsed[..i], &collapsed[i + 1..], s),
+        None => collapsed == s,
+    }
+}
+
+/// Does `str` match `pattern`? `percent` points at the `%` inside `pattern`
+/// when the caller already located (and unescaped) it, or is null to have it
+/// located here. Returns 1 on a match, 0 otherwise.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `pattern` and `str` must be valid NUL-terminated strings, and a non-null
+/// `percent` must point into `pattern`.
 pub unsafe fn pattern_matches(
-    mut pattern: *const ::core::ffi::c_char,
-    mut percent: *const ::core::ffi::c_char,
+    pattern: *const ::core::ffi::c_char,
+    percent: *const ::core::ffi::c_char,
     str: *const ::core::ffi::c_char,
 ) -> i32 {
     let s = ::core::ffi::CStr::from_ptr(str).to_bytes();
-    let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
-    if percent.is_null() {
-        let len: size_t = (strlen(pattern) as size_t).wrapping_add(1);
-        alloca_allocations.push(::std::vec::from_elem(0, len as usize));
-        let new_chars: *mut ::core::ffi::c_char =
-            alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
-        memcpy(
-            new_chars as *mut ::core::ffi::c_void,
-            pattern as *const ::core::ffi::c_void,
-            len as size_t,
-        );
-        // `find_percent` collapses backslash escapes in place, so it needs the
-        // writable copy made above.
-        percent = find_percent(new_chars);
-        if percent.is_null() {
-            // No wildcard: the pattern must equal `str` outright.
-            return (::core::ffi::CStr::from_ptr(new_chars).to_bytes() == s) as i32;
-        }
-        pattern = new_chars;
-    }
-    // `percent` points at the `%` inside `pattern`; split the pattern's byte
-    // view there (the `% ` itself is dropped) instead of forming sub-pointers.
     let pattern_bytes = ::core::ffi::CStr::from_ptr(pattern).to_bytes();
-    let percent_idx = percent as usize - pattern as usize;
-    let prefix = &pattern_bytes[..percent_idx];
-    let suffix = &pattern_bytes[percent_idx + 1..];
-    pattern_matches_parts(prefix, suffix, s) as i32
+    let matched = if percent.is_null() {
+        pattern_matches_unlocated(pattern_bytes, s)
+    } else {
+        // Split the pattern's byte view at the `%` (dropping it) instead of
+        // forming sub-pointers.
+        let idx = percent.addr() - pattern.addr();
+        pattern_matches_parts(&pattern_bytes[..idx], &pattern_bytes[idx + 1..], s)
+    };
+    i32::from(matched)
 }
 /// The byte offset of the next top-level `,` argument separator within
 /// `bytes`, or `None` if there is none. `startparen`/`endparen` track nesting
@@ -2298,9 +2298,10 @@ mod filter_filterout_tests {
     //! `filter-out`.
     use {
         super::{
-            SafeFunc, find_next_token, find_percent, func_filter_filterout, memcmp, pattern_matches,
-            size_t, strlen, variable_buffer_output,
+            SafeFunc, find_next_token, func_filter_filterout, memcmp, pattern_matches, size_t,
+            strlen, variable_buffer_output,
         },
+        crate::read::find_percent,
         crate::{
             entry::initialize_stopchar_map,
             expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
@@ -5864,6 +5865,107 @@ mod pattern_matches_tests {
         // Overlapping literals must not match a too-short string.
         assert!(!matches("ab%bc", "abc"));
         assert!(matches("ab%bc", "abbc"));
+    }
+
+    /// The c2rust implementation of `pattern_matches`, kept verbatim as a
+    /// differential oracle for the safe rewrite.
+    unsafe fn pattern_matches_unsafe_oracle(
+        mut pattern: *const ::core::ffi::c_char,
+        mut percent: *const ::core::ffi::c_char,
+        str: *const ::core::ffi::c_char,
+    ) -> i32 {
+        use crate::function::{size_t, strlen};
+        use crate::read::find_percent;
+        use libc::memcpy;
+        let s = ::core::ffi::CStr::from_ptr(str).to_bytes();
+        let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
+        if percent.is_null() {
+            let len: size_t = (strlen(pattern) as size_t).wrapping_add(1);
+            alloca_allocations.push(::std::vec::from_elem(0, len as usize));
+            let new_chars: *mut ::core::ffi::c_char =
+                alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
+            memcpy(
+                new_chars as *mut ::core::ffi::c_void,
+                pattern as *const ::core::ffi::c_void,
+                len as size_t,
+            );
+            percent = find_percent(new_chars);
+            if percent.is_null() {
+                return (::core::ffi::CStr::from_ptr(new_chars).to_bytes() == s) as i32;
+            }
+            pattern = new_chars;
+        }
+        let pattern_bytes = ::core::ffi::CStr::from_ptr(pattern).to_bytes();
+        let percent_idx = percent as usize - pattern as usize;
+        let prefix = &pattern_bytes[..percent_idx];
+        let suffix = &pattern_bytes[percent_idx + 1..];
+        pattern_matches_parts(prefix, suffix, s) as i32
+    }
+
+    /// Drive the safe `pattern_matches` and the preserved oracle over the
+    /// same inputs, both with the `%` left for it to find (null `percent`,
+    /// exercising backslash-escape collapsing) and with it pre-located.
+    #[test]
+    fn matches_unsafe_oracle() {
+        use std::ffi::CString;
+        let patterns: &[&[u8]] = &[
+            b"%",
+            b"%.o",
+            b"lib%.a",
+            b"ab%bc",
+            b"foo.c",
+            b"",
+            b"a\\%b",
+            b"a\\\\%b",
+            b"a\\\\\\%b",
+            b"\\%%",
+            b"a\\b%",
+            b"x\\%y%z",
+            b"%%",
+        ];
+        let strs: &[&[u8]] = &[
+            b"",
+            b"foo.o",
+            b"libfoo.a",
+            b"abc",
+            b"abbc",
+            b"foo.c",
+            b"a%b",
+            b"a\\b",
+            b"a\\xb",
+            b"a\\%b",
+            b"%x",
+            b"%",
+            b"a\\bq",
+            b"x%yqz",
+            b"x%yz",
+            b"%%",
+            b"o",
+        ];
+        for &p in patterns {
+            let pc = CString::new(p).unwrap();
+            for &s in strs {
+                let sc = CString::new(s).unwrap();
+                let null = ::core::ptr::null();
+                let (new, old) = unsafe {
+                    (
+                        super::pattern_matches(pc.as_ptr(), null, sc.as_ptr()),
+                        pattern_matches_unsafe_oracle(pc.as_ptr(), null, sc.as_ptr()),
+                    )
+                };
+                assert_eq!(new, old, "pattern {:?} str {:?}", pc, sc);
+                if let Some(i) = p.iter().position(|&b| b == b'%') {
+                    let pct = pc.as_bytes()[i..].as_ptr().cast::<::core::ffi::c_char>();
+                    let (new, old) = unsafe {
+                        (
+                            super::pattern_matches(pc.as_ptr(), pct, sc.as_ptr()),
+                            pattern_matches_unsafe_oracle(pc.as_ptr(), pct, sc.as_ptr()),
+                        )
+                    };
+                    assert_eq!(new, old, "pattern {:?} str {:?} (located)", pc, sc);
+                }
+            }
+        }
     }
 }
 
