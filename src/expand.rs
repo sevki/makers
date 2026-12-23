@@ -159,25 +159,116 @@ pub unsafe fn restore_variable_buffer(
 ) {
     unsafe { ctx.variable_buffer.set_raw(buf, len) };
 }
+/// Reinstate `saved` (a buffer parked with
+/// [`crate::execctx::VariableBuffer::take`]) as the active variable buffer and
+/// hand the finished expansion out as a `free`-compatible allocation the
+/// caller now owns.
+///
+/// # Panics
+///
+/// If the outgoing buffer is empty: every caller runs
+/// [`initialize_variable_output`] after parking, so there is always a real
+/// allocation to hand out, and an empty `Vec` has none that `free()` could
+/// reclaim.
+pub fn swap_variable_buffer(
+    ctx: &crate::execctx::ExecContext,
+    saved: Vec<u8>,
+) -> *mut ::core::ffi::c_char {
+    let produced = ctx.variable_buffer.replace(saved);
+    assert!(
+        !produced.is_empty(),
+        "take_raw_nonnull: buffer must be initialized (missing install_variable_buffer?)"
+    );
+    // `into_boxed_slice` shrinks to exactly `len` bytes, so the escaped
+    // pointer is the whole allocation, as `take_raw` hands out.
+    Box::into_raw(produced.into_boxed_slice()).cast::<::core::ffi::c_char>()
+}
+/// The pre-cleanup raw-pointer `swap_variable_buffer`, kept verbatim as a
+/// differential oracle for the `Vec`-taking version.
+///
 /// # Safety
 ///
 /// `buf`/`len` must be exactly a pair previously produced by
 /// [`crate::execctx::VariableBuffer::take_raw`] (e.g. via
 /// [`install_variable_buffer`]'s out-params).
-pub unsafe fn swap_variable_buffer(
+#[cfg(test)]
+pub unsafe fn swap_variable_buffer_unsafe_oracle(
     ctx: &crate::execctx::ExecContext,
     buf: *mut ::core::ffi::c_char,
     len: size_t,
 ) -> *mut ::core::ffi::c_char {
-    // Every real caller reaches this through install_variable_buffer (which
-    // runs initialize_variable_output first), so the buffer being handed out
-    // here is always allocated; callers (e.g. allocated_expand_variable's
-    // many call sites) dereference the result directly without a null check.
-    // `take_raw_nonnull` panics rather than silently handing out a would-be
-    // pointer this codebase later `free()`s that isn't a real allocation.
     let (old_ptr, _old_len) = ctx.variable_buffer.take_raw_nonnull();
     unsafe { ctx.variable_buffer.set_raw(buf, len) };
     old_ptr.as_ptr()
+}
+#[cfg(test)]
+mod swap_variable_buffer_oracle {
+    use super::{
+        initialize_variable_output, swap_variable_buffer, swap_variable_buffer_unsafe_oracle,
+        variable_buffer_output,
+    };
+
+    /// Seed the buffer with `outer` (or leave it empty), let `swap` park it,
+    /// fill a fresh one and swap back, and report the handed-out string plus
+    /// the restored buffer's contents and length.
+    fn run(
+        outer: Option<&[u8]>,
+        swap: impl FnOnce(&crate::execctx::ExecContext) -> *mut ::core::ffi::c_char,
+    ) -> (Vec<u8>, Vec<u8>, usize) {
+        let ctx = crate::execctx::ExecContext::default();
+        if let Some(o) = outer {
+            let start = initialize_variable_output(&ctx);
+            // SAFETY: `start` is the buffer head; `o` is a live slice.
+            unsafe { variable_buffer_output(&ctx, start, o.as_ptr().cast(), o.len()) };
+        }
+        let p = swap(&ctx);
+        // SAFETY: `p` is the NUL-terminated, malloc-compatible buffer handed out.
+        let produced = unsafe {
+            let s = ::core::ffi::CStr::from_ptr(p).to_bytes().to_vec();
+            libc::free(p.cast());
+            s
+        };
+        let len = ctx.variable_buffer.length();
+        let restored = (0..len)
+            .map(|i| ctx.variable_buffer.byte_at(i).to_ne_bytes()[0])
+            .collect();
+        (produced, restored, len)
+    }
+
+    fn fill(ctx: &crate::execctx::ExecContext, inner: &[u8]) {
+        let start = initialize_variable_output(ctx);
+        // SAFETY: `start` is the buffer head; `inner` is a live slice.
+        unsafe { variable_buffer_output(ctx, start, inner.as_ptr().cast(), inner.len()) };
+    }
+
+    #[test]
+    fn safe_swap_matches_oracle() {
+        for outer in [None, Some(&b""[..]), Some(&b"outer text"[..])] {
+            for inner in [&b""[..], b"x", &[b'y'; 500][..]] {
+                let new = run(outer, |ctx| {
+                    let saved = ctx.variable_buffer.take();
+                    fill(ctx, inner);
+                    swap_variable_buffer(ctx, saved)
+                });
+                let old = run(outer, |ctx| {
+                    let (saved, len) = ctx.variable_buffer.take_raw();
+                    fill(ctx, inner);
+                    let saved = saved.map_or(::core::ptr::null_mut(), ::core::ptr::NonNull::as_ptr);
+                    // SAFETY: `saved`/`len` came straight from `take_raw`.
+                    unsafe { swap_variable_buffer_unsafe_oracle(ctx, saved, len) }
+                });
+                assert_eq!(new, old, "outer {outer:?}, inner len {}", inner.len());
+                assert_eq!(new.0, inner);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "buffer must be initialized")]
+    fn swap_of_empty_buffer_panics() {
+        let ctx = crate::execctx::ExecContext::default();
+        swap_variable_buffer(&ctx, Vec::new());
+    }
 }
 /// Read one byte from the variable expansion buffer at `off`.
 ///
@@ -434,15 +525,14 @@ pub unsafe fn allocated_expand_variable(
     name: *const ::core::ffi::c_char,
     length: size_t,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    // Park the caller's buffer and expand into a fresh one; the parked pair is
-    // handed straight back to `swap_variable_buffer` below.
-    let (outer, outer_len) = ctx.variable_buffer.take_raw();
+    // Park the caller's buffer and expand into a fresh one; the parked buffer
+    // is handed straight back to `swap_variable_buffer` below.
+    let outer = ctx.variable_buffer.take();
     let start = initialize_variable_output(ctx);
     // Held rather than `?`-ed on the spot so the swap runs on the error path
     // too; `claim_expansion` releases the orphaned partial expansion (#561).
     let expanded = expand_variable_output(ctx, start, name, length).map(drop);
-    let outer = outer.map_or(::core::ptr::null_mut(), ::core::ptr::NonNull::as_ptr);
-    claim_expansion(expanded, swap_variable_buffer(ctx, outer, outer_len))
+    claim_expansion(expanded, swap_variable_buffer(ctx, outer))
 }
 /// # Safety
 ///
@@ -802,17 +892,13 @@ pub unsafe fn allocated_expand_string_for_file(
     file: *mut File,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
     // Set the caller's buffer aside and start a fresh one to expand into.
-    let (saved, saved_len) = ctx.variable_buffer.take_raw();
+    let saved = ctx.variable_buffer.take();
     initialize_variable_output(ctx);
     // Held rather than `?`-ed on the spot: the swap has to run on the error
     // path too, or a failed expansion would leave the caller's variable buffer
     // swapped out (the cleanup-paths contract from #561).
     let expanded = expand_string_for_file_c(ctx, string, file);
-    let saved = saved.map_or(::core::ptr::null_mut(), ::core::ptr::NonNull::as_ptr);
-    claim_expansion(
-        expanded.map(|_| ()),
-        swap_variable_buffer(ctx, saved, saved_len),
-    )
+    claim_expansion(expanded.map(|_| ()), swap_variable_buffer(ctx, saved))
 }
 
 /// Hand the buffer a completed variable-buffer swap produced to the caller, or
@@ -927,9 +1013,8 @@ pub unsafe fn allocated_variable_append(
     ctx: &crate::execctx::ExecContext,
     v: *const variable,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut olen: size_t = 0;
-    install_variable_buffer(ctx, &raw mut obuf, &raw mut olen);
+    let saved = ctx.variable_buffer.take();
+    initialize_variable_output(ctx);
     // Held rather than `?`-ed on the spot: the swap has to run on the error
     // path too, or a failed append would leave the caller's variable buffer
     // swapped out (the cleanup-paths contract from #561).
@@ -945,7 +1030,7 @@ pub unsafe fn allocated_variable_append(
     );
     // On error the partial expansion handed out by the swap is owned by
     // nobody, so `claim_expansion` releases it rather than leaking it.
-    claim_expansion(appended.map(|_| ()), swap_variable_buffer(ctx, obuf, olen))
+    claim_expansion(appended.map(|_| ()), swap_variable_buffer(ctx, saved))
 }
 
 #[cfg(test)]
@@ -953,8 +1038,8 @@ mod variable_append_unsafe_oracle {
     use {
         super::{
             VARIABLE_BUFFER_TEST_LOCK, expand_string_buf, initialize_variable_output,
-            install_variable_buffer, lookup_variable_in_set, strlen, swap_variable_buffer,
-            variable_buffer_output,
+            install_variable_buffer, lookup_variable_in_set, strlen,
+            swap_variable_buffer_unsafe_oracle as swap_variable_buffer, variable_buffer_output,
         },
         crate::{
             ffi_types::size_t,
@@ -1769,7 +1854,7 @@ mod expander_cleanup_path_tests {
         let expanded = super::expand_string_for_file_c(ctx, string, file);
         super::claim_expansion(
             expanded.map(|_| ()),
-            super::swap_variable_buffer(ctx, obuf, olen),
+            super::swap_variable_buffer_unsafe_oracle(ctx, obuf, olen),
         )
     }
 
@@ -2099,7 +2184,7 @@ mod expander_cleanup_path_tests {
     ) -> Result<Vec<u8>, BuildError> {
         use super::{
             Floc, SIZE_MAX, claim_expansion, expand_string_buf, owned_nul_bytes,
-            swap_variable_buffer, variable_set_list,
+            swap_variable_buffer_unsafe_oracle as swap_variable_buffer, variable_set_list,
         };
         // SAFETY: as in the pre-cleanup original.
         unsafe {
@@ -2190,7 +2275,8 @@ mod allocated_expand_variable_oracle {
     use {
         super::{
             VARIABLE_BUFFER_TEST_LOCK, allocated_expand_variable, claim_expansion,
-            expand_variable_output, install_variable_buffer, swap_variable_buffer,
+            expand_variable_output, install_variable_buffer,
+            swap_variable_buffer_unsafe_oracle as swap_variable_buffer,
         },
         crate::{
             build_result::BuildError,

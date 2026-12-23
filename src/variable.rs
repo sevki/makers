@@ -62,7 +62,7 @@ use crate::{
     entry::stopchar_map,
     execctx::ExecContext,
     expand::{
-        allocated_expand_string_for_file, allocated_expand_variable, install_variable_buffer,
+        allocated_expand_string_for_file, allocated_expand_variable, initialize_variable_output,
         recursively_expand_for_file, swap_variable_buffer,
     },
     floc::Floc,
@@ -2365,11 +2365,10 @@ pub unsafe fn shell_result(
     ctx: &crate::execctx::ExecContext,
     p: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut buf: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut len: size_t = 0;
     let mut args: [*mut ::core::ffi::c_char; 2] =
         [::core::ptr::null_mut::<::core::ffi::c_char>(); 2];
-    install_variable_buffer(ctx, &raw mut buf, &raw mut len);
+    let saved = ctx.variable_buffer.take();
+    initialize_variable_output(ctx);
     args[0_i32 as usize] = p as *mut ::core::ffi::c_char;
     args[1_i32 as usize] = ::core::ptr::null_mut::<::core::ffi::c_char>();
     let outcome = func_shell_base(
@@ -2380,7 +2379,7 @@ pub unsafe fn shell_result(
     );
     // The installed buffer is swapped back before the rejection escapes, so the
     // caller's expansion buffer is never left displaced by this shell.
-    crate::expand::claim_expansion(outcome.map(|_| ()), swap_variable_buffer(ctx, buf, len))
+    crate::expand::claim_expansion(outcome.map(|_| ()), swap_variable_buffer(ctx, saved))
 }
 /// How a variable definition is to be applied: where it came from, which
 /// assignment operator produced it, whether it was a conditional (`?=`)
