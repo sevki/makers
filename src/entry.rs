@@ -4651,29 +4651,18 @@ unsafe fn define_tty_var(
 }
 /// Define `name` as an empty, default-origin variable in the current scope and
 /// mark it special — the shape every built-in special variable is seeded with.
-/// The trailing NUL is not part of the name, so the length passed down is one
-/// less than the literal's.
 ///
 /// # Safety
 ///
-/// Inherits `define_variable_in_set`'s contract; `name` must end in a NUL byte.
+/// Inherits `define_named`'s contract; `name` must end in a NUL byte.
 unsafe fn define_special(
     ctx: &crate::execctx::ExecContext,
     name: &'static [u8],
 ) -> Result<(), crate::build_result::BuildError> {
-    define_variable_in_set(
-        ctx,
-        name.as_ptr() as *const ::core::ffi::c_char,
-        (name.len() - 1) as size_t,
-        b"\0" as *const u8 as *const ::core::ffi::c_char,
-        o_default,
-        0,
-        (*ctx.variable_globals.current_variable_set_list.get()).set,
-        NILF,
-    )?
-    .as_mut()
-    .expect("define_variable_in_set always returns a variable")
-    .set_special(1 as ::core::ffi::c_uint);
+    crate::variable::define_named(ctx, name, c"".as_ptr(), o_default, 0)?
+        .as_mut()
+        .expect("define_variable_in_set always returns a variable")
+        .set_special(1);
     Ok(())
 }
 /// Look up a variable whose name is a NUL-terminated byte literal, the shape
@@ -6166,6 +6155,78 @@ mod define_tty_var_tests {
         };
         assert_eq!(value, b"true");
         assert_eq!(export, v_export);
+    }
+}
+
+#[cfg(test)]
+mod define_special_tests {
+    use super::{define_special, lookup_named};
+    use crate::variable::{NILF, define_variable_in_set, o_default};
+    use std::ffi::CStr;
+
+    /// The pre-cleanup c2rust body, kept verbatim as a differential oracle.
+    unsafe fn define_special_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: &'static [u8],
+    ) -> Result<(), crate::build_result::BuildError> {
+        define_variable_in_set(
+            ctx,
+            name.as_ptr() as *const ::core::ffi::c_char,
+            (name.len() - 1) as libc::size_t,
+            b"\0" as *const u8 as *const ::core::ffi::c_char,
+            o_default,
+            0,
+            (*ctx.variable_globals.current_variable_set_list.get()).set,
+            NILF,
+        )?
+        .as_mut()
+        .expect("define_variable_in_set always returns a variable")
+        .set_special(1 as ::core::ffi::c_uint);
+        Ok(())
+    }
+
+    type Snapshot = (Vec<u8>, Vec<u8>, u32, u32, u32);
+
+    fn define_and_snapshot(
+        define: unsafe fn(
+            &crate::execctx::ExecContext,
+            &'static [u8],
+        ) -> Result<(), crate::build_result::BuildError>,
+        name: &'static [u8],
+    ) -> Snapshot {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context whose global set is initialized before use;
+        // `name` is NUL-terminated and the looked-up variable lives as long
+        // as `ctx`.
+        unsafe {
+            crate::variable::init_hash_global_variable_set(&ctx);
+            define(&ctx, name).expect("define failed");
+            let v = &*lookup_named(&ctx, name).expect("lookup failed");
+            (
+                CStr::from_ptr(v.name).to_bytes().to_vec(),
+                CStr::from_ptr(v.value).to_bytes().to_vec(),
+                v.special(),
+                v.origin as u32,
+                v.recursive(),
+            )
+        }
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        for name in [
+            &b"MAKEFLAGS\0"[..],
+            b".VARIABLES\0",
+            b".RECIPEPREFIX\0",
+            b".WARNINGS\0",
+        ] {
+            let new = define_and_snapshot(define_special, name);
+            let old = define_and_snapshot(define_special_unsafe_oracle, name);
+            assert_eq!(new, old);
+            assert_eq!(new.0, &name[..name.len() - 1]);
+            assert_eq!(new.2, 1);
+        }
     }
 }
 
