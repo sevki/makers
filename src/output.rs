@@ -863,7 +863,7 @@ pub unsafe fn fatal_err(
     vformat_into(&mut out, fmt, args);
     out.extend_from_slice(b".  Stop.\n");
     out.push(0);
-    outputs(ctx, 1, out.as_ptr() as *const ::core::ffi::c_char);
+    outputs(ctx, 1, out.as_ptr().cast());
     crate::entry::die_cleanup(ctx, MAKE_FAILURE);
     crate::build_result::BuildError::Failure
 }
@@ -1158,6 +1158,31 @@ mod fatal_err_tests {
         assert!(!ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
 
         let e = unsafe { pfatal_with_name_err(&ctx, c"probe".as_ptr()) };
+
+        assert_eq!(e, crate::build_result::BuildError::Failure);
+        assert!(ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// [`fatal_err`] itself, with a file location and format arguments,
+    /// returns `BuildError::Failure` and marks the context dying.
+    #[test]
+    fn fatal_err_with_location_returns_failure_and_marks_dying() {
+        let ctx = ExecContext::default();
+        let loc = Floc {
+            filenm: Some(c"Makefile"),
+            lineno: 4,
+            offset: 1,
+        };
+
+        let e = unsafe {
+            fatal_err(
+                &ctx,
+                &loc,
+                0,
+                c"%s %d".as_ptr(),
+                &[FmtArg::Str(c"probe".as_ptr()), FmtArg::Int(7)],
+            )
+        };
 
         assert_eq!(e, crate::build_result::BuildError::Failure);
         assert!(ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
