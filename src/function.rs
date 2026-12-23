@@ -4482,46 +4482,85 @@ pub unsafe fn shell_completed(
 /// buffer (kept fully initialized so a growth preserves bytes already read) and
 /// the filled length.
 ///
-/// # Safety
-/// `fd` must be a valid readable file descriptor.
-unsafe fn read_all_pipe(fd: i32) -> (Vec<u8>, size_t) {
-    let mut maxlen: size_t = 200;
-    let mut buffer: Vec<u8> = vec![0u8; maxlen.wrapping_add(1) as usize];
-    let mut i: size_t = 0;
+/// Reading from an arbitrary descriptor into an owned slice cannot violate
+/// memory safety (a bad `fd` just fails with `EBADF`, ending the read), so
+/// this is a safe function.
+fn read_all_pipe(fd: i32) -> (Vec<u8>, size_t) {
+    let mut maxlen: usize = 200;
+    let mut buffer: Vec<u8> = vec![0u8; maxlen + 1];
+    let mut len: usize = 0;
     loop {
-        if i == maxlen {
-            maxlen = maxlen.wrapping_add(512);
-            buffer.resize(maxlen.wrapping_add(1) as usize, 0);
+        if len == maxlen {
+            maxlen += 512;
+            buffer.resize(maxlen + 1, 0);
         }
-        let mut cc: i32;
-        loop {
-            cc = read(
-                fd,
-                buffer.as_mut_ptr().add(i as usize) as *mut ::core::ffi::c_void,
-                (maxlen as size_t).wrapping_sub(i as size_t),
-            ) as i32;
-            if !(cc == -1_i32 && *__errno_location() == EINTR) {
-                break;
-            }
+        let chunk = &mut buffer[len..maxlen];
+        // SAFETY: `chunk` is a live, exclusively borrowed slice, so `read` may
+        // write up to `chunk.len()` bytes into it. libc `read` has no safe
+        // std equivalent for a borrowed raw descriptor without another unsafe
+        // call (`BorrowedFd::borrow_raw`), so this one block has to stay.
+        let cc = unsafe { read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if cc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+            continue;
         }
-        if cc <= 0 {
-            break;
+        // EOF (0) or error (negative) ends the read.
+        match usize::try_from(cc) {
+            Ok(n) if n > 0 => len += n,
+            _ => break,
         }
-        i = i.wrapping_add(cc as size_t);
     }
-    *buffer.as_mut_ptr().add(i as usize) = 0;
-    (buffer, i)
+    buffer[len] = 0;
+    (buffer, len)
 }
 
 #[cfg(test)]
 mod read_all_pipe_tests {
     use super::*;
 
+    /// The original c2rust-shaped implementation, preserved verbatim as a
+    /// differential oracle for the safe `read_all_pipe`.
+    unsafe fn read_all_pipe_unsafe_oracle(fd: i32) -> (Vec<u8>, size_t) {
+        let mut maxlen: size_t = 200;
+        let mut buffer: Vec<u8> = vec![0u8; maxlen.wrapping_add(1) as usize];
+        let mut i: size_t = 0;
+        loop {
+            if i == maxlen {
+                maxlen = maxlen.wrapping_add(512);
+                buffer.resize(maxlen.wrapping_add(1) as usize, 0);
+            }
+            let mut cc: i32;
+            loop {
+                cc = read(
+                    fd,
+                    buffer.as_mut_ptr().add(i as usize) as *mut ::core::ffi::c_void,
+                    (maxlen as size_t).wrapping_sub(i as size_t),
+                ) as i32;
+                if !(cc == -1_i32 && *__errno_location() == EINTR) {
+                    break;
+                }
+            }
+            if cc <= 0 {
+                break;
+            }
+            i = i.wrapping_add(cc as size_t);
+        }
+        *buffer.as_mut_ptr().add(i as usize) = 0;
+        (buffer, i)
+    }
+
     /// Drive `read_all_pipe` through a real `pipe(2)`: write `payload` to the
     /// write end (in a thread so a payload larger than the pipe buffer cannot
     /// deadlock), close it to signal EOF, and read from the read end. Returns
     /// the `(buffer, len)` the helper produced.
     unsafe fn run(payload: Vec<u8>) -> (Vec<u8>, size_t) {
+        run_with(payload, read_all_pipe)
+    }
+
+    /// Like `run`, but with the reader under test supplied by the caller.
+    unsafe fn run_with(
+        payload: Vec<u8>,
+        reader: impl FnOnce(i32) -> (Vec<u8>, size_t),
+    ) -> (Vec<u8>, size_t) {
         let mut fds = [0_i32; 2];
         assert_eq!(libc::pipe(fds.as_mut_ptr()), 0, "pipe() failed");
         let (rd, wr) = (fds[0], fds[1]);
@@ -4542,7 +4581,7 @@ mod read_all_pipe_tests {
             libc::close(wr);
         });
 
-        let (buffer, len) = read_all_pipe(rd);
+        let (buffer, len) = reader(rd);
         libc::close(rd);
         writer.join().unwrap();
         (buffer, len)
@@ -4581,6 +4620,21 @@ mod read_all_pipe_tests {
             assert_eq!(len as usize, payload.len(), "all bytes read across growth");
             assert_eq!(&buffer[..len as usize], &payload[..], "bytes preserved");
             assert_eq!(buffer[len as usize], 0, "NUL-terminated past the data");
+        }
+    }
+
+    /// The safe reader and the preserved unsafe oracle produce identical
+    /// `(buffer, len)` results — including buffer capacity growth — across
+    /// empty, in-capacity, exactly-at-boundary, and multi-growth payloads.
+    #[test]
+    fn matches_unsafe_oracle() {
+        for size in [0usize, 1, 199, 200, 201, 711, 712, 713, 5000, 70_000] {
+            let payload: Vec<u8> = (0..size).map(|n| (n % 253) as u8).collect();
+            unsafe {
+                let safe = run(payload.clone());
+                let oracle = run_with(payload, |fd| read_all_pipe_unsafe_oracle(fd));
+                assert_eq!(safe, oracle, "payload size {size}");
+            }
         }
     }
 }
