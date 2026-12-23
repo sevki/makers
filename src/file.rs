@@ -1566,45 +1566,32 @@ fn rewrite_static_pattern_name(name: &[u8]) -> Vec<u8> {
     }
     out
 }
+/// Expand a `.EXTRA_PREREQS` variable into resolved prerequisites.
+///
+/// `None` (no such variable) yields no prerequisites. Otherwise the value is
+/// expanded, split, and each word resolved to a target flagged to ignore
+/// automatic variables — the same path [`snap_file`] takes for a per-target
+/// value, via [`expand_extra_prereqs_value`].
+///
+/// Since #442 a malformed reference in `.EXTRA_PREREQS` — an unterminated
+/// `$(`, or a bad builtin call — comes back as a `BuildError` rather than
+/// ending the process.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `extra.value` must point at a NUL-terminated string that is valid for the
+/// duration of the call (as every `variable` from the variable sets does).
 pub unsafe fn expand_extra_prereqs(
     ctx: &crate::execctx::ExecContext,
-    extra: *const variable,
+    extra: Option<&variable>,
 ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
-    if extra.is_null() {
+    let Some(extra) = extra else {
         return Ok(Vec::new());
-    }
-    // Expand the `.EXTRA_PREREQS` value, then split it into prerequisites.
-    //
-    // The result is *borrowed*, not owned: `expand_string_buf` with a null
-    // `buf` writes into `ctx.variable_buffer` and hands back a cursor into it,
-    // exactly as the C `variable_expand` returns the shared `variable_buffer`
-    // and leaves ownership with the caller's context. The `allocated_*`
-    // wrappers are the ones that swap the buffer out and transfer ownership.
-    //
-    // Since #442 a malformed reference in `.EXTRA_PREREQS` — an unterminated
-    // `$(`, or a bad builtin call — comes back as a `BuildError` rather than
-    // ending the process; `snap_deps` already returns `Result`, so it carries
-    // out from here with no bridge.
-    let expanded = expand_string_buf(
-        ctx,
-        ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        (*extra).value,
-        SIZE_MAX as size_t,
-    )?;
-    let mut prereqs = split_prereqs(ctx, expanded)?;
-    // Resolve each prerequisite to a target and flag it so automatic variables
-    // are ignored when it is evaluated.
-    for d in prereqs.iter_mut() {
-        let name_bytes = d.name.clone().into_bytes();
-        let fid = lookup_file(ctx, &name_bytes).unwrap_or_else(|| enter_file(ctx, &name_bytes));
-        d.file = Some(fid);
-        d.ignore_automatic_vars = true;
-    }
-    Ok(prereqs)
+    };
+    // `expand_extra_prereqs_value` copies the value before expanding, so the
+    // expansion never reads through the variable's own storage.
+    let value = ::core::ffi::CStr::from_ptr(extra.value).to_bytes();
+    expand_extra_prereqs_value(ctx, value)
 }
 /// # Safety
 ///
@@ -1687,22 +1674,27 @@ pub unsafe fn snap_file(
 /// resolve each to a target — the value-taking companion to
 /// [`expand_extra_prereqs`] used by the per-target path in [`snap_file`], where
 /// the value lives on the [`FileNode`] (`Vec<TargetVariable>`) rather than behind
-/// a legacy `*const variable`.
+/// a legacy `variable`.
 unsafe fn expand_extra_prereqs_value(
     ctx: &crate::execctx::ExecContext,
     value: &[u8],
 ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
     let mut value_c: Vec<u8> = value.to_vec();
     value_c.push(0);
+    // The result is *borrowed*, not owned: `expand_string_buf` with a null
+    // `buf` writes into `ctx.variable_buffer` and hands back a cursor into it,
+    // exactly as the C `variable_expand` returns the shared `variable_buffer`
+    // and leaves ownership with the caller's context. The `allocated_*`
+    // wrappers are the ones that swap the buffer out and transfer ownership.
     let expanded = expand_string_buf(
         ctx,
         ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        value_c.as_ptr() as *const ::core::ffi::c_char,
-        SIZE_MAX as size_t,
+        value_c.as_ptr().cast::<::core::ffi::c_char>(),
+        usize::MAX,
     )?;
-    // Borrowed from `ctx.variable_buffer`, not owned — see the note in
-    // `expand_extra_prereqs`.
     let mut prereqs = split_prereqs(ctx, expanded)?;
+    // Resolve each prerequisite to a target and flag it so automatic variables
+    // are ignored when it is evaluated.
     for d in prereqs.iter_mut() {
         let name_bytes = d.name.clone().into_bytes();
         let fid = lookup_file(ctx, &name_bytes).unwrap_or_else(|| enter_file(ctx, &name_bytes));
@@ -1853,8 +1845,9 @@ pub fn snap_deps(ctx: &crate::execctx::ExecContext) -> Result<(), crate::build_r
 
     // Global `.EXTRA_PREREQS`: expand once, then offer to every snapped file.
     // SAFETY: `lookup_variable` is passed a NUL-terminated string literal and
-    // its exact byte length; `expand_extra_prereqs` only reads the `variable`
-    // it returns.
+    // its exact byte length; the pointer it returns is either null (`as_ref`
+    // yields `None`) or a live `variable` from the global set, whose `value`
+    // is NUL-terminated, and `expand_extra_prereqs` only reads it.
     let prereqs: Vec<DepNode> = unsafe {
         // Bound before the call rather than `?`-ed inside its argument list, so
         // the pointer handed to `expand_extra_prereqs` is only ever a value the
@@ -1864,7 +1857,7 @@ pub fn snap_deps(ctx: &crate::execctx::ExecContext) -> Result<(), crate::build_r
             b".EXTRA_PREREQS\0" as *const u8 as *const ::core::ffi::c_char,
             (::core::mem::size_of::<[::core::ffi::c_char; 15]>() as size_t).wrapping_sub(1),
         )?;
-        expand_extra_prereqs(ctx, extra)?
+        expand_extra_prereqs(ctx, extra.as_ref())?
     };
     // Snapshot the arena's files, then snap each. Matching the C `hash_dump`,
     // any files entered while snapping are not themselves re-processed here.
@@ -2901,8 +2894,8 @@ mod tests {
 
             // A NULL variable is "no extra prerequisites", not an error.
             assert!(
-                expand_extra_prereqs(&ctx, ::core::ptr::null())
-                    .expect("a NULL variable is not an error")
+                expand_extra_prereqs(&ctx, None)
+                    .expect("a missing variable is not an error")
                     .is_empty(),
                 "a NULL .EXTRA_PREREQS yields no prereqs"
             );
@@ -2921,7 +2914,7 @@ mod tests {
                 ::core::ptr::null_mut(),
                 ::core::ptr::null::<crate::floc::Floc>(),
             ).expect("test fixture defines a well-formed name");
-            let prereqs = expand_extra_prereqs(&ctx, v).expect("well-formed value");
+            let prereqs = expand_extra_prereqs(&ctx, v.as_ref()).expect("well-formed value");
             let names: Vec<Vec<u8>> = prereqs.iter().map(dep_name_bytes).collect();
             assert_eq!(names, vec![b"alpha".to_vec(), b"beta".to_vec()]);
             assert!(
