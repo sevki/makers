@@ -867,6 +867,33 @@ pub unsafe fn fatal_err(
     crate::build_result::BuildError::Failure
 }
 
+/// Byte-string counterpart to [`error`]: writes the same prefix, then `text`
+/// verbatim (no printf formatting, no UTF-8 requirement) and a newline.
+pub fn error_bytes(ctx: &ExecContext, floc: Option<&Floc>, text: &[u8]) {
+    let mut out: Vec<u8> = Vec::new();
+    push_error_prefix(ctx, &mut out, floc, ctx.makelevel(), false);
+    out.extend_from_slice(text);
+    out.push(b'\n');
+    msg::write_line(ctx, out, true);
+}
+
+/// Byte-string counterpart to [`fatal_err`]: writes the `*** `-marked prefix,
+/// `text` verbatim and `.  Stop.`, runs `die_cleanup`, and returns
+/// [`crate::build_result::BuildError::Failure`].
+pub fn fatal_err_bytes(
+    ctx: &ExecContext,
+    floc: Option<&Floc>,
+    text: &[u8],
+) -> crate::build_result::BuildError {
+    let mut out: Vec<u8> = Vec::new();
+    push_error_prefix(ctx, &mut out, floc, ctx.makelevel(), true);
+    out.extend_from_slice(text);
+    out.extend_from_slice(b".  Stop.\n");
+    msg::write_line(ctx, out, true);
+    crate::entry::die_cleanup(ctx, MAKE_FAILURE);
+    crate::build_result::BuildError::Failure
+}
+
 /// Bridge for call sites not yet converted to return `Result` that call an
 /// already-converted leaf: `foo(...).unwrap_or_else(exit_on_err)` reproduces
 /// today's exact exit behavior, since [`fatal_err`] already ran
@@ -1022,7 +1049,15 @@ pub mod msg {
     /// Print `msg` to stderr with the make program/file:line prefix and a
     /// trailing newline.
     pub fn error(ctx: &ExecContext, loc: Option<&Floc>, msg: &str) {
-        let line = format!("{}{msg}\n", build_prefix(ctx, loc, false));
+        error_bytes(ctx, loc, msg.as_bytes());
+    }
+
+    /// [`error`] for a message that may not be UTF-8 (e.g. it embeds a file
+    /// name): the bytes are written verbatim, as the C `%s` printer did.
+    pub fn error_bytes(ctx: &ExecContext, loc: Option<&Floc>, msg: &[u8]) {
+        let mut line = build_prefix(ctx, loc, false).into_bytes();
+        line.extend_from_slice(msg);
+        line.push(b'\n');
         write_line(ctx, line, true);
     }
 

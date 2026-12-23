@@ -10,10 +10,9 @@ use crate::{
     dep::DepNode,
     ffi_types::size_t,
     file::{enter_file, enter_prereqs},
-    floc::Floc,
     recipe::Recipe,
     rule::install_pattern_rule,
-    variable::{define_variable_in_set, o_default, undefine_variable_in_set},
+    variable::{o_default, undefine_variable_in_set},
 };
 
 /// The default `.SUFFIXES` list, in the order in which the corresponding
@@ -266,25 +265,20 @@ unsafe fn populate_suffixes(
     options: &crate::entry::Options,
     suffix_file: crate::file::FileId,
 ) -> Result<(), crate::build_result::BuildError> {
-    if options.no_builtin_rules.get() {
-        crate::variable::define_named(ctx, b"SUFFIXES\0", c"".as_ptr(), o_default, 0)?;
+    let value = if options.no_builtin_rules.get() {
+        c""
     } else {
-        install_builtin_suffixes(ctx, suffix_file)?;
-    }
+        install_builtin_suffixes(ctx, suffix_file);
+        DEFAULT_SUFFIXES
+    };
+    crate::variable::define_named(ctx, b"SUFFIXES\0", value.as_ptr(), o_default, 0)?;
     Ok(())
 }
 
-/// Parse the built-in `.SUFFIXES` list, resolve+enter each prerequisite, mark
-/// the entered files built-in, attach them as `.SUFFIXES`' deps, and define the
-/// `SUFFIXES` variable. Split out of [`set_default_suffixes`] so its prereq walk
-/// lives in its own function.
-///
-/// # Safety
-/// Must run single-threaded: mutates global file/variable state.
-unsafe fn install_builtin_suffixes(
-    ctx: &crate::execctx::ExecContext,
-    suffix_file: crate::file::FileId,
-) -> Result<(), crate::build_result::BuildError> {
+/// Enter each built-in suffix as a file, mark the entered files built-in, and
+/// attach them as `.SUFFIXES`' deps. The caller defines the `SUFFIXES`
+/// variable to match.
+fn install_builtin_suffixes(ctx: &crate::execctx::ExecContext, suffix_file: crate::file::FileId) {
     let deps = enter_prereqs(ctx, builtin_suffix_deps(), None);
     deps.iter()
         .filter_map(|d| d.file)
@@ -293,18 +287,6 @@ unsafe fn install_builtin_suffixes(
     if let Some(node) = ctx.filenodes.get(suffix_file) {
         node.lock().expect("file node poisoned").deps = deps;
     }
-
-    define_variable_in_set(
-        ctx,
-        c"SUFFIXES".as_ptr(),
-        8,
-        DEFAULT_SUFFIXES.as_ptr(),
-        o_default,
-        0,
-        (*ctx.variable_globals.current_variable_set_list.get()).set,
-        null::<Floc>(),
-    )?;
-    Ok(())
 }
 
 /// The built-in suffixes as unresolved prerequisite nodes, in list order.
@@ -456,8 +438,97 @@ pub unsafe fn undefine_default_variables(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::floc::Floc;
     use crate::read::{MAP_NUL, PARSEFS_NONE, parse_file_seq};
+    use crate::variable::define_variable_in_set;
     use core::ffi::c_char;
+
+    /// The pre-cleanup `install_builtin_suffixes`, kept verbatim as an oracle.
+    unsafe fn install_builtin_suffixes_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        suffix_file: crate::file::FileId,
+    ) -> Result<(), crate::build_result::BuildError> {
+        let deps = enter_prereqs(ctx, builtin_suffix_deps(), None);
+        deps.iter()
+            .filter_map(|d| d.file)
+            .filter_map(|fid| ctx.filenodes.get(fid))
+            .for_each(|fnode| fnode.lock().expect("file node poisoned").builtin = true);
+        if let Some(node) = ctx.filenodes.get(suffix_file) {
+            node.lock().expect("file node poisoned").deps = deps;
+        }
+
+        define_variable_in_set(
+            ctx,
+            c"SUFFIXES".as_ptr(),
+            8,
+            DEFAULT_SUFFIXES.as_ptr(),
+            o_default,
+            0,
+            (*ctx.variable_globals.current_variable_set_list.get()).set,
+            null::<Floc>(),
+        )?;
+        Ok(())
+    }
+
+    /// `.SUFFIXES`' dep names, and each dep file's `builtin` mark.
+    fn suffix_deps_state(
+        ctx: &crate::execctx::ExecContext,
+        suffix_file: crate::file::FileId,
+    ) -> Vec<(String, Option<bool>)> {
+        let deps = ctx
+            .filenodes
+            .get(suffix_file)
+            .expect("node")
+            .lock()
+            .expect("lock")
+            .deps
+            .clone();
+        deps.iter()
+            .map(|d| {
+                let builtin = d
+                    .file
+                    .and_then(|fid| ctx.filenodes.get(fid))
+                    .map(|n| n.lock().expect("lock").builtin);
+                (d.name.clone(), builtin)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn populate_suffixes_builtin_matches_oracle() {
+        let options = crate::entry::Options::default();
+
+        let ctx = crate::execctx::ExecContext::default();
+        let suffix_file = enter_file(&ctx, b".SUFFIXES");
+        // SAFETY: single-threaded test with a fresh, exclusively owned context.
+        unsafe {
+            crate::variable::init_hash_global_variable_set(&ctx);
+            populate_suffixes(&ctx, &options, suffix_file).expect("populate");
+        }
+
+        let oracle_ctx = crate::execctx::ExecContext::default();
+        let oracle_file = enter_file(&oracle_ctx, b".SUFFIXES");
+        // SAFETY: as above.
+        unsafe {
+            crate::variable::init_hash_global_variable_set(&oracle_ctx);
+            install_builtin_suffixes_unsafe_oracle(&oracle_ctx, oracle_file).expect("oracle");
+        }
+
+        let got = suffixes_var(&ctx);
+        assert_eq!(got, suffixes_var(&oracle_ctx));
+        assert_eq!(
+            got,
+            Some((
+                DEFAULT_SUFFIXES.to_bytes().to_vec(),
+                u32::from(o_default),
+                false,
+            ))
+        );
+        let deps = suffix_deps_state(&ctx, suffix_file);
+        assert_eq!(deps, suffix_deps_state(&oracle_ctx, oracle_file));
+        assert_eq!(deps.len(), 35);
+        assert!(deps.iter().all(|(_, b)| *b == Some(true)));
+    }
 
     /// The pre-cleanup prerequisite walk of `install_builtin_suffixes`, kept
     /// verbatim (bar the table's new `&CStr` type) as an oracle.

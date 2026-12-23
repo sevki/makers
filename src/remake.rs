@@ -651,6 +651,20 @@ pub fn update_file(
     Ok(status)
 }
 
+/// The "No rule to make target" diagnostic body `complain` reports, without
+/// the program prefix and the trailing `.` / `.  Stop.`.
+fn no_rule_message(name: &[u8], parent: Option<&[u8]>) -> Vec<u8> {
+    let mut msg = b"No rule to make target '".to_vec();
+    msg.extend_from_slice(name);
+    msg.push(b'\'');
+    if let Some(pname) = parent {
+        msg.extend_from_slice(b", needed by '");
+        msg.extend_from_slice(pname);
+        msg.push(b'\'');
+    }
+    msg
+}
+
 /// FileId port of `complain`: recurse to the deepest still-failing prerequisite
 /// and emit a "No rule to make target" diagnostic there.
 ///
@@ -697,70 +711,15 @@ pub fn complain(
         return Ok(());
     }
     show_goal_error(ctx);
-    let cn = cname(&name);
-    if let Some(parent_id) = parent {
-        let pname = node_name(ctx, parent_id);
-        let pcn = cname(&pname);
-        let m: *const ::core::ffi::c_char = b"%sNo rule to make target '%s', needed by '%s'%s\0"
-            as *const u8 as *const ::core::ffi::c_char;
-        unsafe {
-            if !crate::entry::opt_keep_going(ctx) {
-                return Err(crate::output::fatal_err(
-                    ctx,
-                    NILF,
-                    0,
-                    m,
-                    &[
-                        FmtArg::Str(b"\0" as *const u8 as *const ::core::ffi::c_char),
-                        FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
-                        FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char),
-                        FmtArg::Str(b"\0" as *const u8 as *const ::core::ffi::c_char),
-                    ],
-                ));
-            }
-            error(
-                ctx,
-                NILF,
-                0,
-                m,
-                &[
-                    FmtArg::Str(b"*** \0" as *const u8 as *const ::core::ffi::c_char),
-                    FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
-                    FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char),
-                    FmtArg::Str(b".\0" as *const u8 as *const ::core::ffi::c_char),
-                ],
-            );
-        }
-    } else {
-        let m_0: *const ::core::ffi::c_char =
-            b"%sNo rule to make target '%s'%s\0" as *const u8 as *const ::core::ffi::c_char;
-        unsafe {
-            if !crate::entry::opt_keep_going(ctx) {
-                return Err(crate::output::fatal_err(
-                    ctx,
-                    NILF,
-                    0,
-                    m_0,
-                    &[
-                        FmtArg::Str(b"\0" as *const u8 as *const ::core::ffi::c_char),
-                        FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
-                        FmtArg::Str(b"\0" as *const u8 as *const ::core::ffi::c_char),
-                    ],
-                ));
-            }
-            error(
-                ctx,
-                NILF,
-                0,
-                m_0,
-                &[
-                    FmtArg::Str(b"*** \0" as *const u8 as *const ::core::ffi::c_char),
-                    FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
-                    FmtArg::Str(b".\0" as *const u8 as *const ::core::ffi::c_char),
-                ],
-            );
-        }
+    let parent_name = parent.map(|parent_id| node_name(ctx, parent_id));
+    let body = no_rule_message(&name, parent_name.as_deref());
+    if !crate::entry::opt_keep_going(ctx) {
+        return Err(crate::output::fatal_err_bytes(ctx, None, &body));
     }
+    let mut line = b"*** ".to_vec();
+    line.extend_from_slice(&body);
+    line.push(b'.');
+    crate::output::error_bytes(ctx, None, &line);
     if let Some(node) = ctx.filenodes.get(file) {
         node.lock().expect("file node lock poisoned").no_diag = false;
     }
@@ -3423,5 +3382,135 @@ mod show_goal_error_unsafe_oracle {
         ctx.goal_dep.set(None);
         show_goal_error(&ctx);
         assert_eq!(errors(&ctx), [libc::EACCES, libc::ENOENT, libc::ENOENT]);
+    }
+}
+
+#[cfg(test)]
+mod complain_unsafe_oracle {
+    //! The pre-cleanup `complain` message formatting (printf-subset format
+    //! strings and `FmtArg` lists), kept as a differential oracle for the
+    //! byte-string rewrite. The oracle renders into a buffer with the same
+    //! `vformat_into` the old `error`/`fatal_err` calls used.
+
+    use {
+        super::{FmtArg, cname, complain, no_rule_message},
+        crate::{build_result::BuildError, file::enter_file, output::vformat_into},
+    };
+
+    /// Old body for (`fatal`, `parent`): `(fatal_err body, error body)` as
+    /// `vformat_into` rendered them, before the prefix/suffix was added.
+    fn render_unsafe_oracle(name: &[u8], parent: Option<&[u8]>, fatal: bool) -> Vec<u8> {
+        let cn = cname(name);
+        let mut out = Vec::new();
+        if let Some(pname) = parent {
+            let pcn = cname(pname);
+            let m: *const ::core::ffi::c_char = b"%sNo rule to make target '%s', needed by '%s'%s\0"
+                as *const u8 as *const ::core::ffi::c_char;
+            unsafe {
+                if fatal {
+                    vformat_into(
+                        &mut out,
+                        m,
+                        &[
+                            FmtArg::Str(b"\0" as *const u8 as *const ::core::ffi::c_char),
+                            FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
+                            FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char),
+                            FmtArg::Str(b"\0" as *const u8 as *const ::core::ffi::c_char),
+                        ],
+                    );
+                    return out;
+                }
+                vformat_into(
+                    &mut out,
+                    m,
+                    &[
+                        FmtArg::Str(b"*** \0" as *const u8 as *const ::core::ffi::c_char),
+                        FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
+                        FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char),
+                        FmtArg::Str(b".\0" as *const u8 as *const ::core::ffi::c_char),
+                    ],
+                );
+            }
+        } else {
+            let m_0: *const ::core::ffi::c_char =
+                b"%sNo rule to make target '%s'%s\0" as *const u8 as *const ::core::ffi::c_char;
+            unsafe {
+                if fatal {
+                    vformat_into(
+                        &mut out,
+                        m_0,
+                        &[
+                            FmtArg::Str(b"\0" as *const u8 as *const ::core::ffi::c_char),
+                            FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
+                            FmtArg::Str(b"\0" as *const u8 as *const ::core::ffi::c_char),
+                        ],
+                    );
+                    return out;
+                }
+                vformat_into(
+                    &mut out,
+                    m_0,
+                    &[
+                        FmtArg::Str(b"*** \0" as *const u8 as *const ::core::ffi::c_char),
+                        FmtArg::Str(cn.as_ptr() as *const ::core::ffi::c_char),
+                        FmtArg::Str(b".\0" as *const u8 as *const ::core::ffi::c_char),
+                    ],
+                );
+            }
+        }
+        out
+    }
+
+    /// What the rewritten `complain` hands to `fatal_err_bytes`/`error_bytes`.
+    fn render_safe(name: &[u8], parent: Option<&[u8]>, fatal: bool) -> Vec<u8> {
+        let body = no_rule_message(name, parent);
+        if fatal {
+            return body;
+        }
+        let mut line = b"*** ".to_vec();
+        line.extend_from_slice(&body);
+        line.push(b'.');
+        line
+    }
+
+    #[test]
+    fn safe_matches_oracle() {
+        let names: [&[u8]; 4] = [b"all", b"", b"sub/dir/x.o", b"caf\xc3\xa9 \xff%s"];
+        for name in names {
+            for parent in [None, Some(&b"prog"[..]), Some(&b"\xfe%d"[..])] {
+                for fatal in [false, true] {
+                    assert_eq!(
+                        render_safe(name, parent, fatal),
+                        render_unsafe_oracle(name, parent, fatal),
+                        "name {name:?} parent {parent:?} fatal {fatal}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Without `-k`, a lone target with no rule is fatal and marks the
+    /// context dying; with `-k` it only reports and clears `no_diag`.
+    #[test]
+    fn fatal_unless_keep_going() {
+        let ctx = crate::execctx::ExecContext::default();
+        let target = enter_file(&ctx, b"missing");
+        assert_eq!(complain(&ctx, target), Err(BuildError::Failure));
+        assert!(ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
+
+        let ctx = crate::execctx::ExecContext::default();
+        ctx.options.keep_going.set(true);
+        let parent = enter_file(&ctx, b"prog");
+        let target = enter_file(&ctx, b"missing");
+        {
+            let node = ctx.filenodes.get(target).expect("interned");
+            let mut n = node.lock().expect("file node lock poisoned");
+            n.parent = Some(parent);
+            n.no_diag = true;
+        }
+        assert_eq!(complain(&ctx, target), Ok(()));
+        let node = ctx.filenodes.get(target).expect("interned");
+        assert!(!node.lock().expect("file node lock poisoned").no_diag);
+        assert!(!ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
     }
 }

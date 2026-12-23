@@ -2119,9 +2119,12 @@ pub fn temp_stdin_unlink(ctx: &crate::execctx::ExecContext) {
     let code = e.raw_os_error().unwrap_or(0);
     set_errno(code);
     if code != ENOENT && !handling_fatal_signal(ctx) {
-        // SAFETY: both arguments are NUL-terminated C strings (a C-string
-        // literal and the registered `CStr`) that outlive the call.
-        unsafe { perror_with_name(ctx, c"unlink (temporary file): ".as_ptr(), nm.as_ptr()) };
+        // `perror_with_name` shape: "<what><name>: <strerror>", with the
+        // name's bytes kept verbatim.
+        let reason = crate::misc::strerror_text(&e);
+        let what: &[u8] = b"unlink (temporary file): ";
+        let line = [what, nm.to_bytes(), b": ", reason.as_bytes()].concat();
+        crate::output::msg::error_bytes(ctx, None, &line);
     }
 }
 
@@ -7585,6 +7588,33 @@ mod jobserver_and_stdin_cleanup_tests {
             (3, true, true),
             (0, true, false),
         ];
+        // A registered name that is a directory makes the unlink fail with a
+        // non-ENOENT errno, driving the error-report branch on both sides.
+        let mut dir_errnos = Vec::new();
+        for which in 0..2 {
+            let ctx = crate::execctx::ExecContext::default();
+            let path = dir.join(format!("makers_tsu_oracle_{pid}_dir_{which}"));
+            let _ = std::fs::remove_dir(&path);
+            std::fs::create_dir(&path).unwrap();
+            let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            *ctx.temp_stdin_name.borrow_mut() = Some(c);
+            with_options(&ctx, |o| o.stdin_offset.set(0));
+            super::set_errno(0);
+            if which == 0 {
+                temp_stdin_unlink(&ctx);
+            } else {
+                // SAFETY: the registered name is a valid owned `CString`.
+                unsafe { temp_stdin_unlink_unsafe_oracle(&ctx) };
+            }
+            // SAFETY: reads this thread's errno slot.
+            let errno = unsafe { *super::__errno_location() };
+            assert!(path.is_dir(), "a directory is never unlinked");
+            assert_eq!(crate::entry::opt_stdin_offset(&ctx), -1);
+            assert_ne!(errno, 0, "unlink of a directory sets errno");
+            dir_errnos.push(errno);
+            std::fs::remove_dir(&path).unwrap();
+        }
+        assert_eq!(dir_errnos[0], dir_errnos[1], "directory case errno");
         for (i, &(offset, registered, present)) in cases.iter().enumerate() {
             let mut outcomes = Vec::new();
             for which in 0..2 {

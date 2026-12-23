@@ -15,11 +15,10 @@ pub use crate::ffi_types::{
     __clockid_t, __off_t, __off64_t, __suseconds_t, __syscall_slong_t, __time_t, clockid_t,
     intmax_t, size_t, time_t, uintmax_t,
 };
-#[cfg(test)]
 use std::ffi::CStr;
 use {
     crate::misc::xcalloc,
-    libc::{__errno_location, free},
+    libc::free,
     std::{
         ffi::CString,
         time::{Duration, SystemTime, UNIX_EPOCH},
@@ -336,7 +335,7 @@ use crate::{
     entry::{MAP_DIRSEP, db_level, second_expansion, stopchar_map, with_options},
     expand::{expand_string_buf, expand_string_for_file, variable_buffer_byte},
     floc::Floc,
-    output::{FmtArg, error, fatal_err, perror_with_name},
+    output::{FmtArg, error, fatal_err},
     variable::{
         initialize_file_variables, lookup_variable, print_file_variables, print_target_variables,
     },
@@ -1185,12 +1184,11 @@ pub fn rename_file(ctx: &crate::execctx::ExecContext, from_id: FileId, to_hname:
             .for_each(|entry| entry.name = entry.hname.clone());
     }
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn remove_intermediates(ctx: &crate::execctx::ExecContext, sig: i32) {
-    let mut doneany: i32 = 0;
+/// Delete the intermediate files make created during this run. A nonzero
+/// `sig` means this runs from a fatal-signal handler: each deletion is then
+/// reported as an error rather than echoed as an `rm` line.
+pub fn remove_intermediates(ctx: &crate::execctx::ExecContext, sig: i32) {
+    let mut doneany = false;
     if crate::entry::opt_question(ctx)
         || crate::entry::opt_touch(ctx)
         || ctx.all_secondary.get()
@@ -1214,87 +1212,68 @@ pub unsafe fn remove_intermediates(ctx: &crate::execctx::ExecContext, sig: i32) 
     };
     for node in nodes {
         // Copy out the flags and name under the node lock, then drop the guard so
-        // the FFI calls below never run while holding it.
-        let (
-            intermediate,
-            dontcare,
-            precious,
-            secondary,
-            notintermediate,
-            cmd_target,
-            status_none,
-            name,
-        ) = {
+        // the filesystem and output calls below never run while holding it.
+        let (removable, dontcare, name) = {
             let n = node.lock().expect("file node lock poisoned");
-            (
-                n.intermediate,
-                n.dontcare,
-                n.precious,
-                n.secondary,
-                n.notintermediate,
-                n.cmd_target,
-                n.update_status != us_none,
-                n.name.clone(),
-            )
+            let removable = n.intermediate
+                && (n.dontcare || !n.precious)
+                && !n.secondary
+                && !n.notintermediate
+                && !n.cmd_target
+                && n.update_status != us_none;
+            (removable, n.dontcare, n.name.clone())
         };
-        if intermediate && (dontcare || !precious) && !secondary && !notintermediate && !cmd_target
-        {
-            let status: i32;
-            if status_none {
-                // NUL-terminate the name for the C FFI calls below.
-                let mut cname = name.clone();
-                cname.push(0);
-                let cname_ptr = cname.as_ptr() as *const ::core::ffi::c_char;
-                // ENOENT from unlink means the file was already gone: skip the
-                // diagnostic/bookkeeping below (the C code `continue`d here).
-                let skip: bool;
-                if crate::entry::opt_just_print(ctx) {
-                    status = 0;
-                    skip = false;
-                } else {
-                    status = crate::misc::unlink_c(cname_ptr);
-                    skip = status < 0 && *__errno_location() == ENOENT;
-                }
-                if !skip && !dontcare {
-                    if sig != 0 {
-                        error(
-                            ctx,
-                            ::core::ptr::null_mut::<Floc>(),
-                            name.len() as size_t,
-                            b"*** deleting intermediate file '%s'\0"
-                                as *const u8 as *const ::core::ffi::c_char,
-                            &[FmtArg::Str(cname_ptr)],
-                        );
-                    } else {
-                        if doneany == 0 && 0x1_i32 & db_level(ctx) != 0 {
-                            crate::output::trace_out(b"Removing intermediate files...\n");
-                        }
-                        if !crate::entry::opt_run_silent(ctx) {
-                            if doneany == 0 {
-                                crate::output::trace_out(b"rm ");
-                                doneany = 1;
-                            } else {
-                                crate::output::trace_out(b" ");
-                            }
-                            crate::output::trace_out(&name);
-                        }
-                    }
-                    if status < 0 {
-                        if doneany != 0 {
-                            crate::output::trace_out(b"\n");
-                        }
-                        perror_with_name(
-                            ctx,
-                            b"unlink: \0" as *const u8 as *const ::core::ffi::c_char,
-                            cname_ptr,
-                        );
-                        doneany = 0;
-                    }
-                }
+        if !removable {
+            continue;
+        }
+        // The C code passed the name to unlink/printf as a C string, which
+        // ends at the first NUL; use that same view for unlinking and messages.
+        let mut cname = name.clone();
+        cname.push(0);
+        let Ok(cname) = CStr::from_bytes_until_nul(&cname) else {
+            continue; // unreachable: a NUL was just appended
+        };
+        let result = if crate::entry::opt_just_print(ctx) {
+            Ok(())
+        } else {
+            crate::misc::remove_file_retrying(cname)
+        };
+        // ENOENT from unlink means the file was already gone: skip the
+        // diagnostic/bookkeeping below (the C code `continue`d here).
+        let gone = result
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(ENOENT));
+        if gone || dontcare {
+            continue;
+        }
+        if sig != 0 {
+            let mut msg = b"*** deleting intermediate file '".to_vec();
+            msg.extend_from_slice(cname.to_bytes());
+            msg.push(b'\'');
+            crate::output::error_bytes(ctx, None, &msg);
+        } else {
+            if !doneany && 0x1_i32 & db_level(ctx) != 0 {
+                crate::output::trace_out(b"Removing intermediate files...\n");
+            }
+            if !crate::entry::opt_run_silent(ctx) {
+                crate::output::trace_out(if doneany { b" " } else { b"rm " });
+                doneany = true;
+                crate::output::trace_out(&name);
             }
         }
+        if let Err(e) = result {
+            if doneany {
+                crate::output::trace_out(b"\n");
+            }
+            let mut msg = b"unlink: ".to_vec();
+            msg.extend_from_slice(cname.to_bytes());
+            msg.extend_from_slice(b": ");
+            msg.extend_from_slice(crate::misc::strerror_text(&e).as_bytes());
+            crate::output::error_bytes(ctx, None, &msg);
+            doneany = false;
+        }
     }
-    if doneany != 0 && sig == 0 {
+    if doneany && sig == 0 {
         crate::output::trace_out(b"\n");
     }
 }
@@ -2628,9 +2607,168 @@ pub const FILE_TIMESTAMP_HI_RES: i32 = 1;
 #[cfg(test)]
 mod tests {
     use {
-        super::*, crate::entry::initialize_stopchar_map, crate::read::parse_file_seq,
-        std::sync::Mutex,
+        super::*, crate::entry::initialize_stopchar_map, crate::output::perror_with_name,
+        crate::read::parse_file_seq, libc::__errno_location, std::sync::Mutex,
     };
+
+    /// The pre-cleanup c2rust `remove_intermediates`, kept verbatim as a
+    /// differential oracle for the safe version.
+    unsafe fn remove_intermediates_unsafe_oracle(ctx: &crate::execctx::ExecContext, sig: i32) {
+        let mut doneany: i32 = 0;
+        if crate::entry::opt_question(ctx)
+            || crate::entry::opt_touch(ctx)
+            || ctx.all_secondary.get()
+            || ctx.no_intermediates.get()
+        {
+            return;
+        }
+        if sig != 0 && crate::entry::opt_just_print(ctx) {
+            return;
+        }
+        let nodes: Vec<::std::sync::Arc<::std::sync::Mutex<FileNode>>> = {
+            let Ok(map) = ctx.filenodes.0.lock() else {
+                return;
+            };
+            map.values().map(::std::sync::Arc::clone).collect()
+        };
+        for node in nodes {
+            let (
+                intermediate,
+                dontcare,
+                precious,
+                secondary,
+                notintermediate,
+                cmd_target,
+                status_none,
+                name,
+            ) = {
+                let n = node.lock().expect("file node lock poisoned");
+                (
+                    n.intermediate,
+                    n.dontcare,
+                    n.precious,
+                    n.secondary,
+                    n.notintermediate,
+                    n.cmd_target,
+                    n.update_status != us_none,
+                    n.name.clone(),
+                )
+            };
+            if intermediate
+                && (dontcare || !precious)
+                && !secondary
+                && !notintermediate
+                && !cmd_target
+            {
+                let status: i32;
+                if status_none {
+                    let mut cname = name.clone();
+                    cname.push(0);
+                    let cname_ptr = cname.as_ptr() as *const ::core::ffi::c_char;
+                    let skip: bool;
+                    if crate::entry::opt_just_print(ctx) {
+                        status = 0;
+                        skip = false;
+                    } else {
+                        status = crate::misc::unlink_c(cname_ptr);
+                        skip = status < 0 && *__errno_location() == ENOENT;
+                    }
+                    if !skip && !dontcare {
+                        if sig != 0 {
+                            error(
+                                ctx,
+                                ::core::ptr::null_mut::<Floc>(),
+                                name.len() as size_t,
+                                b"*** deleting intermediate file '%s'\0"
+                                    as *const u8 as *const ::core::ffi::c_char,
+                                &[FmtArg::Str(cname_ptr)],
+                            );
+                        } else {
+                            if doneany == 0 && 0x1_i32 & db_level(ctx) != 0 {
+                                crate::output::trace_out(b"Removing intermediate files...\n");
+                            }
+                            if !crate::entry::opt_run_silent(ctx) {
+                                if doneany == 0 {
+                                    crate::output::trace_out(b"rm ");
+                                    doneany = 1;
+                                } else {
+                                    crate::output::trace_out(b" ");
+                                }
+                                crate::output::trace_out(&name);
+                            }
+                        }
+                        if status < 0 {
+                            if doneany != 0 {
+                                crate::output::trace_out(b"\n");
+                            }
+                            perror_with_name(
+                                ctx,
+                                b"unlink: \0" as *const u8 as *const ::core::ffi::c_char,
+                                cname_ptr,
+                            );
+                            doneany = 0;
+                        }
+                    }
+                }
+            }
+        }
+        if doneany != 0 && sig == 0 {
+            crate::output::trace_out(b"\n");
+        }
+    }
+
+    /// Enter an intermediate file named `name` in `ctx`, marked as updated so
+    /// `remove_intermediates` considers it.
+    fn enter_intermediate(ctx: &crate::execctx::ExecContext, name: &[u8], dontcare: bool) {
+        let fid = enter_file(ctx, name);
+        let node = ctx.filenodes.get(fid).expect("entered file exists");
+        let mut n = node.lock().expect("file node lock poisoned");
+        n.intermediate = true;
+        n.dontcare = dontcare;
+        n.update_status = UpdateStatus::Success;
+    }
+
+    /// The safe `remove_intermediates` deletes exactly the files the preserved
+    /// oracle deletes: existing intermediates go, missing ones (ENOENT) are
+    /// skipped silently, and non-intermediate files are left alone.
+    #[test]
+    fn remove_intermediates_matches_unsafe_oracle() {
+        let dir = ::std::env::temp_dir().join(format!("ri-oracle-{}", ::std::process::id()));
+        ::std::fs::create_dir_all(&dir).expect("create temp dir");
+        let run = |label: &str, oracle: bool| -> Vec<bool> {
+            let ctx = crate::execctx::ExecContext::default();
+            let files: Vec<::std::path::PathBuf> = ["a", "b", "keep"]
+                .iter()
+                .map(|f| dir.join(format!("{label}-{f}")))
+                .collect();
+            for f in &files {
+                ::std::fs::write(f, b"x").expect("write fixture");
+            }
+            enter_intermediate(&ctx, files[0].as_os_str().as_encoded_bytes(), false);
+            enter_intermediate(&ctx, files[1].as_os_str().as_encoded_bytes(), true);
+            enter_intermediate(
+                &ctx,
+                dir.join(format!("{label}-missing"))
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                false,
+            );
+            // Present but not intermediate: must survive.
+            enter_file(&ctx, files[2].as_os_str().as_encoded_bytes());
+            if oracle {
+                // SAFETY: the oracle only builds pointers from owned buffers.
+                unsafe { remove_intermediates_unsafe_oracle(&ctx, 0) };
+            } else {
+                remove_intermediates(&ctx, 0);
+            }
+            files.iter().map(|f| f.exists()).collect()
+        };
+        let safe = run("safe", false);
+        let oracle = run("oracle", true);
+        let _ = ::std::fs::remove_dir_all(&dir);
+        assert_eq!(safe, oracle);
+        assert_eq!(safe, vec![false, false, true]);
+    }
 
     /// `expand_deps` passes plain deps through, replaces second-expansion deps
     /// with their resolved expansion (static-pattern `%` becomes the stem), and
