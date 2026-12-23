@@ -967,61 +967,43 @@ mod func_join_tests {
 }
 /// `$(origin NAME)` result text for a variable with the given C
 /// `variable_origin` discriminant (`None` for a lookup miss). Mirrors the
-/// original C `switch`; `o_invalid` (7) aborts and is handled by the caller
-/// before reaching this table, so it never appears here.
-fn origin_message(origin: Option<i32>) -> Option<&'static [u8]> {
+/// original C `switch`, including its abort on `o_invalid`, which is never
+/// stored on a live variable.
+fn origin_message(origin: Option<variable_origin>) -> Option<&'static [u8]> {
+    let Some(origin) = origin else {
+        return Some(b"undefined");
+    };
     match origin {
-        None => Some(b"undefined"),
-        Some(0) => Some(b"default"),
-        Some(1) => Some(b"environment"),
-        Some(2) => Some(b"file"),
-        Some(3) => Some(b"environment override"),
-        Some(4) => Some(b"command line"),
-        Some(5) => Some(b"override"),
-        Some(6) => Some(b"automatic"),
-        Some(_) => None,
+        o_default => Some(b"default"),
+        o_env => Some(b"environment"),
+        o_file => Some(b"file"),
+        o_env_override => Some(b"environment override"),
+        o_command => Some(b"command line"),
+        o_override => Some(b"override"),
+        o_automatic => Some(b"automatic"),
+        o_invalid => unreachable!("variable has the invalid origin"),
+        _ => None,
     }
 }
 fn func_origin(
     ctx: &crate::execctx::ExecContext,
-    mut o: *mut ::core::ffi::c_char,
+    o: *mut ::core::ffi::c_char,
     argv: *mut *mut ::core::ffi::c_char,
-    mut _funcname: *const ::core::ffi::c_char,
+    _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
     // SAFETY: the dispatcher passes an `argv` of at least `maximum_args`
-    // NUL-terminated C strings (`origin` has min = max = 1), so `argv[0]`
-    // and its `strlen` are valid inputs to `lookup_variable`.
-    let v: *mut variable = unsafe {
-        lookup_variable(
-            ctx,
-            *argv.offset(0_i32 as isize),
-            strlen(*argv.offset(0_i32 as isize)) as size_t,
-        )
-    }?;
-    let origin = if v.is_null() {
-        None
-    } else {
-        // SAFETY: `v` is non-null, so it's a valid pointer to a live
-        // `variable` returned by `lookup_variable`.
-        Some(unsafe { (*v).origin() as i32 })
-    };
-    // o_invalid: never stored on a live variable (the C original aborts here).
-    if origin == Some(7) {
-        unreachable!("variable has the invalid origin");
+    // NUL-terminated C strings (`origin` has min = max = 1), so `argv[0]` and
+    // its `strlen` are valid inputs to `lookup_variable`, whose result is
+    // null or a live `variable`. `o` is the caller's variable-buffer output
+    // cursor and `msg` is a static byte string of the given length.
+    unsafe {
+        let name = *argv;
+        let v = lookup_variable(ctx, name, strlen(name))?.as_ref();
+        Ok(match origin_message(v.map(variable::origin)) {
+            Some(msg) => variable_buffer_output(ctx, o, msg.as_ptr().cast(), msg.len()),
+            None => o,
+        })
     }
-    if let Some(msg) = origin_message(origin) {
-        // SAFETY: `o` is the caller's variable-buffer output cursor and
-        // `msg` is a valid byte buffer of the given length.
-        o = unsafe {
-            variable_buffer_output(
-                ctx,
-                o,
-                msg.as_ptr() as *const ::core::ffi::c_char,
-                msg.len() as size_t,
-            )
-        };
-    }
-    Ok(o)
 }
 /// `$(flavor NAME)` result text: `None` for a lookup miss, `Some(true)`/
 /// `Some(false)` for a recursively/simply expanded variable.
@@ -1097,11 +1079,16 @@ mod func_origin_flavor_tests {
         assert_eq!(origin_message(Some(4)), Some(&b"command line"[..]));
         assert_eq!(origin_message(Some(5)), Some(&b"override"[..]));
         assert_eq!(origin_message(Some(6)), Some(&b"automatic"[..]));
-        // `o_invalid` (7) is rejected by the caller (`unreachable!`) before
-        // reaching this table; any other out-of-range value is the C
-        // switch's silent-no-output default.
+        // Any out-of-range value other than `o_invalid` is the C switch's
+        // silent-no-output default.
         assert_eq!(origin_message(Some(8)), None);
-        assert_eq!(origin_message(Some(-1)), None);
+        assert_eq!(origin_message(Some(u32::MAX)), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid origin")]
+    fn origin_message_rejects_invalid_origin() {
+        origin_message(Some(super::o_invalid));
     }
 
     #[test]
