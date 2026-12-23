@@ -2905,17 +2905,9 @@ pub unsafe fn main_0(
             style_ptr,
         )? != 0
         {
-            let auth = jobserver_get_auth(&ctx);
-            if !auth.is_null() {
-                *options.jobserver_auth.borrow_mut() = Some(
-                    ::core::ffi::CStr::from_ptr(auth)
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-                free(auth as *mut ::core::ffi::c_void);
-                options.master_job_slots.set(options.job_slots.get());
-                options.job_slots.set(0);
-            }
+            *options.jobserver_auth.borrow_mut() = Some(jobserver_get_auth(&ctx));
+            options.master_job_slots.set(options.job_slots.get());
+            options.job_slots.set(0);
         }
     }
     if syncing != 0 && options.job_slots.get() == 1 {

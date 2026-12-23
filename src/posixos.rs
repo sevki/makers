@@ -35,9 +35,7 @@ use crate::{
     entry::db_level,
     floc::Floc,
     misc::{get_tmpdir, make_pid, open_named_tmpfd, xmalloc},
-    output::{
-        FmtArg, INTSTR_LENGTH, fatal_err, perror_with_name, pfatal_with_name, pfatal_with_name_err,
-    },
+    output::{FmtArg, fatal_err, perror_with_name, pfatal_with_name, pfatal_with_name_err},
 };
 
 /// `check_io_state` bits (see os.h).
@@ -477,26 +475,25 @@ pub unsafe fn jobserver_parse_auth(
     Ok(true)
 }
 
-/// Return an `xmalloc`'d `--jobserver-auth` value describing this
-/// jobserver.
+/// The `--jobserver-auth` value describing this jobserver: `fifo:<path>`
+/// for a fifo jobserver, otherwise `<rfd>,<wfd>`.
 ///
-/// # Safety
-/// The jobserver must be set up; must run single-threaded.
-pub unsafe fn jobserver_get_auth(ctx: &crate::execctx::ExecContext) -> *mut c_char {
+/// The jobserver must already be set up. A non-UTF-8 fifo path is converted
+/// lossily, the same way the caller used to convert the C string.
+pub fn jobserver_get_auth(ctx: &crate::execctx::ExecContext) -> String {
     if js_type_get(ctx) == JsType::Fifo {
         let fifo_name = ctx
             .fifo_name
             .get()
             .expect("a fifo jobserver always has a recorded path");
-        let auth =
-            xmalloc(fifo_name.count_bytes() + FIFO_PREFIX.to_bytes().len() + 1) as *mut c_char;
-        sprintf(auth, c"fifo:%s".as_ptr(), fifo_name.as_ptr());
-        auth
+        format!(
+            "{}{}",
+            FIFO_PREFIX.to_string_lossy(),
+            fifo_name.to_string_lossy()
+        )
     } else {
-        let fds = ctx.job_fds.0.get();
-        let auth = xmalloc(INTSTR_LENGTH * 2 + 2) as *mut c_char;
-        sprintf(auth, c"%d,%d".as_ptr(), fds[0], fds[1]);
-        auth
+        let [rfd, wfd] = ctx.job_fds.0.get();
+        format!("{rfd},{wfd}")
     }
 }
 
@@ -1168,8 +1165,70 @@ fn anon_unlinked_tmp() -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::error;
+    use crate::output::{INTSTR_LENGTH, error};
     use libc::{O_RDONLY, O_RDWR, sscanf, strncmp};
+
+    /// The c2rust `jobserver_get_auth`, kept verbatim as a differential
+    /// oracle: an `xmalloc`'d, `sprintf`-formatted auth string.
+    unsafe fn jobserver_get_auth_unsafe_oracle(ctx: &crate::execctx::ExecContext) -> *mut c_char {
+        if js_type_get(ctx) == JsType::Fifo {
+            let fifo_name = ctx
+                .fifo_name
+                .get()
+                .expect("a fifo jobserver always has a recorded path");
+            let auth =
+                xmalloc(fifo_name.count_bytes() + FIFO_PREFIX.to_bytes().len() + 1) as *mut c_char;
+            sprintf(auth, c"fifo:%s".as_ptr(), fifo_name.as_ptr());
+            auth
+        } else {
+            let fds = ctx.job_fds.0.get();
+            let auth = xmalloc(INTSTR_LENGTH * 2 + 2) as *mut c_char;
+            sprintf(auth, c"%d,%d".as_ptr(), fds[0], fds[1]);
+            auth
+        }
+    }
+
+    #[test]
+    fn jobserver_get_auth_matches_oracle() {
+        let ctx = crate::entry::install_default_exec_context_for_test();
+        let saved_type = js_type_get(&ctx);
+        let saved_fds = ctx.job_fds.0.get();
+        let saved_name = ctx.fifo_name.take();
+
+        let check = |case: &str| {
+            let new = jobserver_get_auth(&ctx);
+            // SAFETY: the oracle returns a fresh `xmalloc`'d NUL-terminated
+            // string, read once and freed once here.
+            let old = unsafe {
+                let p = jobserver_get_auth_unsafe_oracle(&ctx);
+                let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+                libc::free(p.cast());
+                s
+            };
+            assert_eq!(new, old, "{case}");
+        };
+
+        for (ty, fds) in [
+            (JsType::Pipe, [3, 4]),
+            (JsType::Pipe, [-1, -1]),
+            (JsType::Pipe, [i32::MAX, i32::MIN]),
+            (JsType::None, [7, 0]),
+        ] {
+            js_type_set(&ctx, ty);
+            ctx.job_fds.0.set(fds);
+            check(&format!("type {} fds {fds:?}", ty as u8));
+        }
+
+        js_type_set(&ctx, JsType::Fifo);
+        for name in [c"/tmp/GmFIFO123", c"", c"/tmp/dir with space/\xffx"] {
+            ctx.fifo_name.set(Some(name.to_owned()));
+            check(&format!("fifo {name:?}"));
+        }
+
+        js_type_set(&ctx, saved_type);
+        ctx.job_fds.0.set(saved_fds);
+        ctx.fifo_name.set(saved_name);
+    }
 
     /// The c2rust `O_TMPFILE` open loop from `os_anontmp`, kept verbatim as
     /// a differential oracle for `open_tmpfile_in`. Returns the fd or errno.
