@@ -968,32 +968,33 @@ pub unsafe fn lookup_special_var(ctx: &ExecContext, var: *mut variable) -> *mut 
     ctx.last_changenum.0.store(changenum, Relaxed);
     var
 }
-unsafe fn check_variable_reference(
+/// Warn (or error, per the `invalid-ref` warning action) when the variable
+/// reference `name_bytes` contains an unquoted blank or newline.
+///
+/// `loc` is the location reported with the diagnostic (the expanding
+/// variable's, else the makefile being read).
+fn check_variable_reference(
     ctx: &crate::execctx::ExecContext,
-    name: *const ::core::ffi::c_char,
-    length: size_t,
+    loc: Option<&Floc>,
+    name_bytes: &[u8],
 ) -> Result<(), crate::build_result::BuildError> {
     if !(warning::is_active(ctx, Type::InvalidRef)) {
         return Ok(());
     }
     // The reference is valid unless it contains an unquoted blank or newline.
-    let name_bytes = ::core::slice::from_raw_parts(name as *const u8, length);
     if !name_bytes
         .iter()
         .any(|&c| stop_set(c, MAP_BLANK | MAP_NEWLINE))
     {
         return Ok(());
     }
-    if warning::is_active(ctx, Type::InvalidRef) {
-        return emit_var_name_warning(
-            ctx,
-            ctx.expanding_var_floc().as_ref(),
-            warning::action(ctx, Type::InvalidRef) == Action::Error,
-            "invalid variable reference",
-            name_bytes,
-        );
-    }
-    Ok(())
+    emit_var_name_warning(
+        ctx,
+        loc,
+        warning::action(ctx, Type::InvalidRef) == Action::Error,
+        "invalid variable reference",
+        name_bytes,
+    )
 }
 /// # Safety
 ///
@@ -1004,7 +1005,11 @@ pub unsafe fn lookup_variable(
     name: *const ::core::ffi::c_char,
     length: size_t,
 ) -> Result<*mut variable, crate::build_result::BuildError> {
-    check_variable_reference(ctx, name, length)?;
+    check_variable_reference(
+        ctx,
+        ctx.expanding_var_floc().as_ref(),
+        ::core::slice::from_raw_parts(name.cast::<u8>(), length),
+    )?;
     Ok(search_variable_set_list(ctx, name, length))
 }
 /// Walk the current variable set list outward looking for `name`, honouring
@@ -1094,7 +1099,11 @@ pub unsafe fn lookup_variable_in_set(
         origin: 0,
         export: 0,
     };
-    check_variable_reference(ctx, name, length)?;
+    check_variable_reference(
+        ctx,
+        ctx.expanding_var_floc().as_ref(),
+        ::core::slice::from_raw_parts(name.cast::<u8>(), length),
+    )?;
     var_key.name = name as *mut ::core::ffi::c_char;
     var_key.length = length as ::core::ffi::c_uint;
     let Some(setr) = set.as_ref() else {
@@ -2871,6 +2880,58 @@ pub fn warn_undefined(
     )
 }
 
+#[cfg(test)]
+mod check_variable_reference_unsafe_oracle {
+    use super::*;
+
+    /// Verbatim pre-conversion implementation, preserved as a differential
+    /// test oracle.
+    unsafe fn check_variable_reference_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: *const ::core::ffi::c_char,
+        length: size_t,
+    ) -> Result<(), crate::build_result::BuildError> {
+        if !(warning::is_active(ctx, Type::InvalidRef)) {
+            return Ok(());
+        }
+        // The reference is valid unless it contains an unquoted blank or newline.
+        let name_bytes = ::core::slice::from_raw_parts(name as *const u8, length);
+        if !name_bytes
+            .iter()
+            .any(|&c| stop_set(c, MAP_BLANK | MAP_NEWLINE))
+        {
+            return Ok(());
+        }
+        if warning::is_active(ctx, Type::InvalidRef) {
+            return emit_var_name_warning(
+                ctx,
+                ctx.expanding_var_floc().as_ref(),
+                warning::action(ctx, Type::InvalidRef) == Action::Error,
+                "invalid variable reference",
+                name_bytes,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn safe_matches_oracle() {
+        crate::entry::initialize_stopchar_map();
+        let names: [&[u8]; 6] = [b"foo", b"foo bar", b"a\nb", b"", b"x\ty", b"$(x)"];
+        for action in [Action::Ignore, Action::Warn, Action::Error] {
+            let ctx = crate::execctx::ExecContext::default();
+            warning::set_action(&ctx, Type::InvalidRef, action);
+            for name in names {
+                let safe = check_variable_reference(&ctx, None, name);
+                // SAFETY: `name` is a live slice of exactly `name.len()` bytes.
+                let oracle = unsafe {
+                    check_variable_reference_unsafe_oracle(&ctx, name.as_ptr().cast(), name.len())
+                };
+                assert_eq!(format!("{safe:?}"), format!("{oracle:?}"), "{name:?}");
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod warn_undefined_unsafe_oracle {
     use super::*;
