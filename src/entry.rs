@@ -4677,30 +4677,118 @@ mod quote_for_env_tests {
 /// Drop the built-in suffix rules: free `.SUFFIXES`' builtin dependency chain
 /// and reset the `SUFFIXES` variable to empty. Split out of `disable_builtins`
 /// so that function stays a flat sequence of flag checks.
-///
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; the global rule/variable tables must be initialized.
-unsafe fn clear_builtin_rules(
+fn clear_builtin_rules(
     ctx: &crate::execctx::ExecContext,
 ) -> Result<(), crate::build_result::BuildError> {
-    if let Some(suffix_file) = crate::file::lookup_file(ctx, b".SUFFIXES") {
-        if let Some(node) = ctx.filenodes.get(suffix_file) {
-            let mut guard = node.lock().expect("file node poisoned");
-            if guard.builtin {
-                guard.deps.clear();
-            }
+    let suffix_node = crate::file::lookup_file(ctx, b".SUFFIXES")
+        .and_then(|suffix_file| ctx.filenodes.get(suffix_file));
+    if let Some(node) = suffix_node {
+        let mut guard = node.lock().expect("file node poisoned");
+        if guard.builtin {
+            guard.deps.clear();
         }
     }
-    crate::variable::define_named(
-        ctx,
-        b"SUFFIXES\0",
-        b"\0" as *const u8 as *const ::core::ffi::c_char,
-        o_default,
-        0,
-    )?;
+    // SAFETY: `define_named` is still the c2rust raw-pointer API (its value
+    // parameter is a `*const c_char`); the name literal is NUL-terminated and
+    // `c""` is a valid NUL-terminated string that outlives the call, which
+    // copies it into the current variable set.
+    unsafe { crate::variable::define_named(ctx, b"SUFFIXES\0", c"".as_ptr(), o_default, 0) }?;
     Ok(())
+}
+
+#[cfg(test)]
+mod clear_builtin_rules_tests {
+    use super::install_default_exec_context_for_test;
+    use crate::execctx::ExecContext;
+
+    /// The pre-cleanup c2rust body, kept verbatim as a differential oracle.
+    unsafe fn clear_builtin_rules_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+    ) -> Result<(), crate::build_result::BuildError> {
+        if let Some(suffix_file) = crate::file::lookup_file(ctx, b".SUFFIXES") {
+            if let Some(node) = ctx.filenodes.get(suffix_file) {
+                let mut guard = node.lock().expect("file node poisoned");
+                if guard.builtin {
+                    guard.deps.clear();
+                }
+            }
+        }
+        crate::variable::define_named(
+            ctx,
+            b"SUFFIXES\0",
+            b"\0" as *const u8 as *const ::core::ffi::c_char,
+            super::o_default,
+            0,
+        )?;
+        Ok(())
+    }
+
+    /// Build a context with `SUFFIXES = .c .o` and a `.SUFFIXES` node holding
+    /// one dependency, flagged `builtin` as requested.
+    fn seeded(builtin: bool) -> ExecContext {
+        let ctx = ExecContext::default();
+        // SAFETY: the global variable set must exist before `define_named`.
+        unsafe { crate::variable::init_hash_global_variable_set(&ctx) };
+        // SAFETY: `define_named` copies the NUL-terminated value literal.
+        let defined = unsafe {
+            crate::variable::define_named(
+                &ctx,
+                b"SUFFIXES\0",
+                c".c .o".as_ptr(),
+                super::o_default,
+                0,
+            )
+        };
+        assert!(defined.is_ok());
+        let id = crate::file::enter_file(&ctx, b".SUFFIXES");
+        let node = ctx.filenodes.get(id).expect(".SUFFIXES was just entered");
+        let mut guard = node.lock().expect("file node poisoned");
+        guard.builtin = builtin;
+        guard.deps.push(crate::dep::DepNode {
+            name: ".c".to_string(),
+            ..Default::default()
+        });
+        drop(guard);
+        ctx
+    }
+
+    /// `(SUFFIXES value, .SUFFIXES dependency count)` after the call.
+    fn observe(ctx: &ExecContext) -> (Vec<u8>, usize) {
+        // SAFETY: the name literal is valid for its stated length and the
+        // variable set was initialized by `seeded`.
+        let var = unsafe { crate::variable::lookup_variable(ctx, c"SUFFIXES".as_ptr(), 8) }
+            .expect("lookup SUFFIXES");
+        // SAFETY: `SUFFIXES` was defined by `seeded`, so `var` is non-null and
+        // its value is a valid NUL-terminated string.
+        let value = unsafe { core::ffi::CStr::from_ptr((*var).value) }
+            .to_bytes()
+            .to_vec();
+        let id = crate::file::lookup_file(ctx, b".SUFFIXES").expect(".SUFFIXES exists");
+        let deps = ctx
+            .filenodes
+            .get(id)
+            .expect(".SUFFIXES node")
+            .lock()
+            .expect("file node poisoned")
+            .deps
+            .len();
+        (value, deps)
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let _guard = install_default_exec_context_for_test();
+        for builtin in [true, false] {
+            let safe = seeded(builtin);
+            assert!(super::clear_builtin_rules(&safe).is_ok());
+            let oracle = seeded(builtin);
+            // SAFETY: `oracle` was initialized by `seeded`.
+            assert!(unsafe { clear_builtin_rules_unsafe_oracle(&oracle) }.is_ok());
+            let got = observe(&safe);
+            assert_eq!(got, observe(&oracle), "builtin = {builtin}");
+            assert_eq!(got, (Vec::new(), usize::from(!builtin)));
+        }
+    }
 }
 
 /// # Safety
