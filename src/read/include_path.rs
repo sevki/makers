@@ -94,42 +94,26 @@ pub fn construct_include_path(
             push_include_dir(&mut dirs, d);
         }
     }
-    // SAFETY: FFI boundary. The name is a static NUL-terminated C string and the
-    // value is a static empty C string, so every pointer arg is valid.
-    unsafe {
-        do_variable_definition(
-            ctx,
-            NILF,
-            b".INCLUDE_DIRS\0" as *const u8 as *const ::core::ffi::c_char,
-            b"\0" as *const u8 as *const ::core::ffi::c_char,
-            VariableAssignment {
-                origin: o_default,
-                flavor: f_simple,
-                conditional: false,
-                scope: s_global,
-            },
-        )?;
-    }
-    for dir in &dirs {
-        // Intern the path bytes to obtain a canonical, cache-owned pointer for
-        // the C variable machinery; no CString/manual NUL constructed here.
-        let value = crate::strcache::strcache_add_bytes(ctx, dir.as_os_str().as_bytes());
-        // SAFETY: FFI boundary. The name is a static C string and `value` is a
-        // strcache-interned, NUL-terminated C string valid for the call.
-        unsafe {
-            do_variable_definition(
-                ctx,
-                NILF,
-                b".INCLUDE_DIRS\0" as *const u8 as *const ::core::ffi::c_char,
-                value,
-                VariableAssignment {
-                    origin: o_default,
-                    flavor: f_append,
-                    conditional: false,
-                    scope: s_global,
-                },
-            )?;
-        }
+    // `.INCLUDE_DIRS` is first reset to empty (`:=`), then each directory is
+    // appended (`+=`) in search order. Each path is interned lazily, right
+    // before its definition, to obtain a canonical cache-owned C string.
+    let definitions = std::iter::once((c"".as_ptr(), f_simple)).chain(dirs.iter().map(|dir| {
+        (
+            crate::strcache::strcache_add_bytes(ctx, dir.as_os_str().as_bytes()),
+            f_append,
+        )
+    }));
+    for (value, flavor) in definitions {
+        let assignment = VariableAssignment {
+            origin: o_default,
+            flavor,
+            conditional: false,
+            scope: s_global,
+        };
+        // SAFETY: FFI boundary. The name is a static NUL-terminated C string and
+        // `value` is either a static empty C string or a strcache-interned,
+        // NUL-terminated C string that outlives the call.
+        unsafe { do_variable_definition(ctx, NILF, c".INCLUDE_DIRS".as_ptr(), value, assignment) }?;
     }
     crate::entry::with_options(ctx, |o| {
         *o.resolved_include_dirs.borrow_mut() = dirs;
@@ -285,8 +269,134 @@ mod tilde_expand_oracle {
 }
 
 #[cfg(test)]
+mod construct_include_path_oracle {
+    use super::*;
+
+    /// The pre-cleanup `construct_include_path`, kept verbatim as a
+    /// differential oracle.
+    pub(super) fn construct_include_path_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        arg_dirs: &[std::path::PathBuf],
+    ) -> Result<(), crate::build_result::BuildError> {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(target_os = "wasi")]
+        use std::os::wasi::ffi::OsStrExt;
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        let mut disable = false;
+        for dir in arg_dirs {
+            let bytes = dir.as_os_str().as_bytes();
+            if bytes == b"-" {
+                disable = true;
+                dirs.clear();
+            } else {
+                let expanded = expand_tilde_dir(bytes);
+                push_include_dir(&mut dirs, &expanded);
+            }
+        }
+        if !disable {
+            for d in ctx.default_include_directories() {
+                push_include_dir(&mut dirs, d);
+            }
+        }
+        // SAFETY: FFI boundary. The name is a static NUL-terminated C string and the
+        // value is a static empty C string, so every pointer arg is valid.
+        unsafe {
+            do_variable_definition(
+                ctx,
+                NILF,
+                b".INCLUDE_DIRS\0" as *const u8 as *const ::core::ffi::c_char,
+                b"\0" as *const u8 as *const ::core::ffi::c_char,
+                VariableAssignment {
+                    origin: o_default,
+                    flavor: f_simple,
+                    conditional: false,
+                    scope: s_global,
+                },
+            )?;
+        }
+        for dir in &dirs {
+            let value = crate::strcache::strcache_add_bytes(ctx, dir.as_os_str().as_bytes());
+            // SAFETY: FFI boundary. The name is a static C string and `value` is a
+            // strcache-interned, NUL-terminated C string valid for the call.
+            unsafe {
+                do_variable_definition(
+                    ctx,
+                    NILF,
+                    b".INCLUDE_DIRS\0" as *const u8 as *const ::core::ffi::c_char,
+                    value,
+                    VariableAssignment {
+                        origin: o_default,
+                        flavor: f_append,
+                        conditional: false,
+                        scope: s_global,
+                    },
+                )?;
+            }
+        }
+        crate::entry::with_options(ctx, |o| {
+            *o.resolved_include_dirs.borrow_mut() = dirs;
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{expand_tilde_dir, push_include_dir, tilde_expand, tilde_expand_oracle};
+    use super::{
+        construct_include_path, construct_include_path_oracle, expand_tilde_dir, push_include_dir,
+        tilde_expand, tilde_expand_oracle,
+    };
+
+    /// Run `f` on a fresh context and report the resulting `.INCLUDE_DIRS`
+    /// value and the resolved search path.
+    fn include_path_outcome(
+        f: fn(
+            &crate::execctx::ExecContext,
+            &[std::path::PathBuf],
+        ) -> Result<(), crate::build_result::BuildError>,
+        arg_dirs: &[std::path::PathBuf],
+    ) -> (Vec<u8>, Vec<std::path::PathBuf>) {
+        let ctx = fresh_ctx();
+        f(&ctx, arg_dirs).expect("defining .INCLUDE_DIRS succeeds");
+        // SAFETY: `.INCLUDE_DIRS` was just defined in this context, so the
+        // lookup yields a live variable whose value is a NUL-terminated string.
+        let value = unsafe {
+            let v = crate::variable::lookup_variable(&ctx, c".INCLUDE_DIRS".as_ptr(), 13)
+                .expect("lookup succeeds");
+            std::ffi::CStr::from_ptr((*v).value).to_bytes().to_vec()
+        };
+        let dirs = crate::entry::with_options(&ctx, |o| o.resolved_include_dirs.borrow().clone());
+        (value, dirs)
+    }
+
+    #[test]
+    fn construct_include_path_matches_oracle() {
+        let _g = crate::expand::VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir();
+        let cases: Vec<Vec<std::path::PathBuf>> = vec![
+            vec![],
+            vec![tmp.clone()],
+            vec![tmp.clone(), "/nonexistent/makers-xyz".into(), "/".into()],
+            vec![tmp.clone(), "-".into()],
+            vec!["-".into(), tmp.clone(), tmp.join("")],
+            vec!["~".into(), "~/".into()],
+        ];
+        for case in &cases {
+            let new = include_path_outcome(construct_include_path, case);
+            let old = include_path_outcome(
+                construct_include_path_oracle::construct_include_path_unsafe_oracle,
+                case,
+            );
+            assert_eq!(new, old, "{case:?}");
+        }
+        // `-` discards earlier dirs and the defaults; later dirs still count.
+        let (value, dirs) = include_path_outcome(construct_include_path, &cases[4]);
+        assert_eq!(dirs, vec![tmp.clone(), tmp.clone()]);
+        assert!(!value.is_empty());
+    }
 
     /// Run `name` through `f`, copying out and freeing the returned C string.
     unsafe fn run(
