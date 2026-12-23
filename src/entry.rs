@@ -3924,16 +3924,17 @@ fn build_clap_command(switches: &[CommandSwitch]) -> clap::Command {
         }
         let mut arg = Arg::new(format!("c{}", cs.c));
         if cs.c <= CHAR_MAX {
-            arg = arg.short(cs.c as u8 as char);
+            if let Ok(short) = u8::try_from(cs.c) {
+                arg = arg.short(char::from(short));
+            }
         }
         if !cs.long_name.is_null() {
             // SAFETY: `long_name` was just checked non-null; every table
             // entry's `long_name` is either null or a valid NUL-terminated
             // `&'static str` literal.
-            if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(cs.long_name) }.to_str() {
-                if !s.is_empty() {
-                    arg = arg.long(s.to_string());
-                }
+            let long_name = unsafe { ::core::ffi::CStr::from_ptr(cs.long_name) };
+            if let Some(s) = long_name.to_str().ok().filter(|s| !s.is_empty()) {
+                arg = arg.long(s.to_owned());
             }
         }
         arg = match cs.type_0 {
@@ -3949,11 +3950,12 @@ fn build_clap_command(switches: &[CommandSwitch]) -> clap::Command {
         };
         cmd = cmd.arg(arg);
     }
-    for alias in LONG_OPTION_ALIASES.iter() {
+    for alias in &LONG_OPTION_ALIASES {
         // SAFETY: every `LONG_OPTION_ALIASES` entry's `name` is a valid
         // NUL-terminated `&'static str` literal.
-        if let Ok(name) = unsafe { ::core::ffi::CStr::from_ptr(alias.name) }.to_str() {
-            let name = name.to_string();
+        let name = unsafe { ::core::ffi::CStr::from_ptr(alias.name) };
+        if let Ok(name) = name.to_str() {
+            let name = name.to_owned();
             cmd = cmd.mut_arg(format!("c{}", alias.val), move |a| a.alias(name));
         }
     }
@@ -4494,6 +4496,114 @@ fn quote_for_env(out: &mut Vec<u8>, input: &[u8]) {
             out.push(b'\\');
         }
         out.push(c);
+    }
+}
+
+#[cfg(test)]
+mod build_clap_command_tests {
+    use super::{
+        CHAR_MAX, CommandSwitch, LONG_OPTION_ALIASES, Options, build_clap_command, flag, flag_off,
+        ignore,
+    };
+
+    /// The previous `build_clap_command`, kept verbatim as a differential
+    /// oracle for the cast-free version.
+    fn build_clap_command_unsafe_oracle(switches: &[CommandSwitch]) -> clap::Command {
+        use clap::{Arg, ArgAction, Command, builder::OsStringValueParser};
+        let mut cmd = Command::new("make")
+            .no_binary_name(true)
+            .disable_help_flag(true)
+            .disable_version_flag(true);
+        for cs in switches {
+            if cs.c == 0 {
+                continue;
+            }
+            let mut arg = Arg::new(format!("c{}", cs.c));
+            if cs.c <= CHAR_MAX {
+                arg = arg.short(cs.c as u8 as char);
+            }
+            if !cs.long_name.is_null() {
+                // SAFETY: as in `build_clap_command`.
+                if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(cs.long_name) }.to_str() {
+                    if !s.is_empty() {
+                        arg = arg.long(s.to_string());
+                    }
+                }
+            }
+            arg = match cs.type_0 {
+                t if t == flag || t == flag_off || t == ignore => arg.action(ArgAction::Count),
+                _ if cs.noarg_value.is_null() => arg
+                    .action(ArgAction::Append)
+                    .num_args(1)
+                    .value_parser(OsStringValueParser::new()),
+                _ => arg
+                    .action(ArgAction::Append)
+                    .num_args(0..=1)
+                    .value_parser(OsStringValueParser::new()),
+            };
+            cmd = cmd.arg(arg);
+        }
+        for alias in LONG_OPTION_ALIASES.iter() {
+            // SAFETY: as in `build_clap_command`.
+            if let Ok(name) = unsafe { ::core::ffi::CStr::from_ptr(alias.name) }.to_str() {
+                let name = name.to_string();
+                cmd = cmd.mut_arg(format!("c{}", alias.val), move |a| a.alias(name));
+            }
+        }
+        cmd.arg(
+            Arg::new("__rest")
+                .action(ArgAction::Append)
+                .num_args(0..)
+                .allow_hyphen_values(false)
+                .value_parser(OsStringValueParser::new()),
+        )
+    }
+
+    type ArgShape = (String, Option<char>, Option<String>, Vec<String>, String, Option<String>);
+
+    fn shape(cmd: &clap::Command) -> Vec<ArgShape> {
+        cmd.get_arguments()
+            .map(|a| {
+                (
+                    a.get_id().to_string(),
+                    a.get_short(),
+                    a.get_long().map(str::to_owned),
+                    a.get_all_aliases()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    format!("{:?}", a.get_action()),
+                    a.get_num_args().map(|r| format!("{r:?}")),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matches_unsafe_oracle_on_default_table() {
+        let options = Options::new();
+        let switches: Vec<CommandSwitch> = options.switches.borrow().to_vec();
+        let new = build_clap_command(&switches);
+        let old = build_clap_command_unsafe_oracle(&switches);
+        assert_eq!(shape(&new), shape(&old));
+        assert!(new.get_arguments().any(|a| a.get_short() == Some('k')));
+        assert!(
+            new.get_arguments()
+                .any(|a| a.get_all_aliases().is_some_and(|al| al.contains(&"quiet")))
+        );
+    }
+
+    #[test]
+    fn parses_short_long_and_alias_spellings() {
+        let options = Options::new();
+        let switches: Vec<CommandSwitch> = options.switches.borrow().to_vec();
+        for argv in [["-s"], ["--silent"], ["--quiet"]] {
+            let m = build_clap_command(&switches)
+                .try_get_matches_from(argv)
+                .unwrap();
+            assert_eq!(m.get_count(&format!("c{}", i32::from(b's'))), 1);
+        }
     }
 }
 
