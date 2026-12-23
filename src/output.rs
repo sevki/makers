@@ -867,6 +867,33 @@ pub unsafe fn fatal_err(
     crate::build_result::BuildError::Failure
 }
 
+/// Byte-string counterpart to [`error`]: writes the same prefix, then `text`
+/// verbatim (no printf formatting, no UTF-8 requirement) and a newline.
+pub fn error_bytes(ctx: &ExecContext, floc: Option<&Floc>, text: &[u8]) {
+    let mut out: Vec<u8> = Vec::new();
+    push_error_prefix(ctx, &mut out, floc, ctx.makelevel(), false);
+    out.extend_from_slice(text);
+    out.push(b'\n');
+    msg::write_line(ctx, out, true);
+}
+
+/// Byte-string counterpart to [`fatal_err`]: writes the `*** `-marked prefix,
+/// `text` verbatim and `.  Stop.`, runs `die_cleanup`, and returns
+/// [`crate::build_result::BuildError::Failure`].
+pub fn fatal_err_bytes(
+    ctx: &ExecContext,
+    floc: Option<&Floc>,
+    text: &[u8],
+) -> crate::build_result::BuildError {
+    let mut out: Vec<u8> = Vec::new();
+    push_error_prefix(ctx, &mut out, floc, ctx.makelevel(), true);
+    out.extend_from_slice(text);
+    out.extend_from_slice(b".  Stop.\n");
+    msg::write_line(ctx, out, true);
+    crate::entry::die_cleanup(ctx, MAKE_FAILURE);
+    crate::build_result::BuildError::Failure
+}
+
 /// Bridge for call sites not yet converted to return `Result` that call an
 /// already-converted leaf: `foo(...).unwrap_or_else(exit_on_err)` reproduces
 /// today's exact exit behavior, since [`fatal_err`] already ran
