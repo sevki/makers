@@ -304,19 +304,17 @@ pub unsafe fn hash_free_items(ht: &mut HashTable) {
 /// Clear the table without freeing the items, resetting the statistics.
 ///
 /// # Safety
-/// `ht` must be initialized.
-pub unsafe fn hash_delete_items(ht: *mut HashTable) {
-    assert!(
-        ht.as_ref().expect("hash table pointer is null").ht_in_map() == 0,
-        "hash table modified during mapping"
-    );
+/// `ht` must be initialized (its `ht_vec` holding `ht_size` slots).
+pub unsafe fn hash_delete_items(ht: &mut HashTable) {
+    assert!(ht.ht_in_map() == 0, "hash table modified during mapping");
+    // The slot vector is a separate allocation from the `HashTable` header,
+    // so the slice does not alias `ht`.
     table_slots_mut(ht).fill(null_mut());
-    let htr = ht.as_mut().expect("hash table pointer is null");
-    htr.ht_fill = 0;
-    htr.ht_collisions = 0;
-    htr.ht_lookups = 0;
-    htr.ht_rehashes = 0;
-    htr.ht_empty_slots = htr.ht_size;
+    ht.ht_fill = 0;
+    ht.ht_collisions = 0;
+    ht.ht_lookups = 0;
+    ht.ht_rehashes = 0;
+    ht.ht_empty_slots = ht.ht_size;
 }
 
 /// Free the table's vector (and, when `free_items`, the items too).
@@ -1000,6 +998,59 @@ mod tests {
             assert!(state(a).0, "every slot is emptied");
             assert_eq!(a.ht_fill, 0);
             assert_eq!(a.ht_empty_slots, a.ht_size);
+            for ht in &mut tables {
+                unsafe { hash_free(ht, false) };
+            }
+        }
+    }
+
+    /// The pre-cleanup `hash_delete_items`, kept verbatim as a differential oracle.
+    unsafe fn hash_delete_items_unsafe_oracle(ht: *mut HashTable) {
+        assert!(
+            ht.as_ref().expect("hash table pointer is null").ht_in_map() == 0,
+            "hash table modified during mapping"
+        );
+        table_slots_mut(ht).fill(null_mut());
+        let htr = ht.as_mut().expect("hash table pointer is null");
+        htr.ht_fill = 0;
+        htr.ht_collisions = 0;
+        htr.ht_lookups = 0;
+        htr.ht_rehashes = 0;
+        htr.ht_empty_slots = htr.ht_size;
+    }
+
+    #[test]
+    fn hash_delete_items_matches_unsafe_oracle() {
+        // (items to insert, items to delete) — covers an empty table,
+        // deleted-slot sentinels, a rehashed table, and a fully deleted one.
+        let keys: Vec<u64> = (0..20u64).map(|i| i * 13 + 5).collect();
+        for (insert, delete) in [(0usize, 0usize), (5, 0), (5, 2), (20, 7), (20, 20)] {
+            let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+            for ht in &mut tables {
+                unsafe {
+                    hash_init(ht, 8, Some(test_hash_1), Some(test_hash_2), Some(test_cmp));
+                    for key in &keys[..insert] {
+                        hash_insert(ht, ::core::ptr::from_ref(key).cast());
+                    }
+                    for key in &keys[..delete] {
+                        hash_delete(ht, ::core::ptr::from_ref(key).cast());
+                    }
+                }
+            }
+            let [a, b] = &mut tables;
+            unsafe {
+                hash_delete_items(a);
+                hash_delete_items_unsafe_oracle(b);
+            }
+            assert_eq!(
+                table_snapshot(a, &keys),
+                table_snapshot(b, &keys),
+                "insert={insert} delete={delete}"
+            );
+            assert!(unsafe { table_slots(a) }.iter().all(|item| item.is_null()));
+            assert_eq!(a.ht_fill, 0);
+            assert_eq!(a.ht_empty_slots, a.ht_size);
+            assert_eq!((a.ht_collisions, a.ht_lookups, a.ht_rehashes), (0, 0, 0));
             for ht in &mut tables {
                 unsafe { hash_free(ht, false) };
             }
