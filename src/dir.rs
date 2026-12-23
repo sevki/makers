@@ -455,27 +455,17 @@ pub unsafe fn file_exists_p(
     // into the arm choice, so the seam costs this frame no decision point.
     crate::ar::ar_name_err(ctx, name).and_then(|is_ar| {
         if is_ar {
-            crate::ar::ar_member_date(ctx, name.as_ptr()).map(|date| i32::from(date != -1))
-        } else {
-            dir_lookup_exists_p(ctx, name)
+            return crate::ar::ar_member_date(ctx, name.as_ptr()).map(|date| i32::from(date != -1));
         }
+        // A plain path: look it up in the cache of its directory part.
+        // `split` owns the dirname buffer, so it must outlive the pointer below.
+        let split = split_dir(name);
+        let (dirname, base) = match &split {
+            None => (c".".as_ptr(), name),
+            Some((dirname, base)) => (dirname.as_ptr().cast::<c_char>(), *base),
+        };
+        dir_file_exists_p(ctx, dirname, base.as_ptr())
     })
-}
-
-/// Does the plain (non-archive) path `name` exist, per the directory cache?
-/// Split out of [`file_exists_p`] so its two arms stay one decision each.
-///
-/// # Safety
-/// As [`file_exists_p`]; `name` must be NUL-terminated.
-unsafe fn dir_lookup_exists_p(
-    ctx: &crate::execctx::ExecContext,
-    name: &::core::ffi::CStr,
-) -> Result<i32, crate::build_result::BuildError> {
-    // `split` owns the dirname buffer, so it must outlive the pointers below.
-    match split_dir(name) {
-        None => dir_file_exists_p(ctx, c".".as_ptr(), name.as_ptr()),
-        Some((dirname, base)) => dir_file_exists_p(ctx, dirname.as_ptr().cast(), base.as_ptr()),
-    }
 }
 
 /// Split `filename` at its final slash, look the directory part up, and
