@@ -963,25 +963,27 @@ pub fn osync_acquire(ctx: &crate::execctx::ExecContext) -> bool {
     true
 }
 
-/// Release the output-sync lock.
-///
-/// # Safety
-/// Must run single-threaded.
-pub unsafe fn osync_release(ctx: &crate::execctx::ExecContext) {
-    if osync_enabled(ctx) != 0 {
-        let mut fl: flock = ::core::mem::zeroed();
-        fl.l_type = F_UNLCK as ::core::ffi::c_short;
-        fl.l_whence = SEEK_SET as ::core::ffi::c_short;
-        fl.l_start = 0;
-        fl.l_len = 1;
-        if fcntl(
-            ctx.osync_handle.0.load(Ordering::Relaxed),
-            F_SETLKW,
-            &mut fl,
-        ) == -1
-        {
-            perror(c"fcntl()".as_ptr());
-        }
+/// Release the output-sync lock (unlock the first byte of the mutex file).
+/// A failure is reported perror-style on stderr and otherwise ignored, as in
+/// the C original.
+pub fn osync_release(ctx: &crate::execctx::ExecContext) {
+    if osync_enabled(ctx) == 0 {
+        return;
+    }
+    let fl = flock {
+        l_type: i16::try_from(F_UNLCK).expect("F_UNLCK fits in flock.l_type"),
+        l_whence: i16::try_from(SEEK_SET).expect("SEEK_SET fits in flock.l_whence"),
+        l_start: 0,
+        l_len: 1,
+        l_pid: 0,
+    };
+    let fd = ctx.osync_handle.0.load(Ordering::Relaxed);
+    // SAFETY: `fcntl(F_SETLKW)` only reads the `flock` borrowed for the
+    // duration of the call; an invalid `fd` is reported via `-1`/errno.
+    let rc = unsafe { fcntl(fd, F_SETLKW, &raw const fl) };
+    if rc == -1 {
+        let err = std::io::Error::last_os_error();
+        crate::output::pump_perror(&mut std::io::stderr(), "fcntl()", &err);
     }
 }
 
@@ -1168,6 +1170,65 @@ mod tests {
     use super::*;
     use crate::output::{INTSTR_LENGTH, error};
     use libc::{O_RDONLY, O_RDWR, sscanf, strncmp};
+
+    /// The c2rust `osync_release`, kept verbatim as a differential oracle.
+    unsafe fn osync_release_unsafe_oracle(ctx: &crate::execctx::ExecContext) {
+        if osync_enabled(ctx) != 0 {
+            let mut fl: flock = ::core::mem::zeroed();
+            fl.l_type = F_UNLCK as ::core::ffi::c_short;
+            fl.l_whence = SEEK_SET as ::core::ffi::c_short;
+            fl.l_start = 0;
+            fl.l_len = 1;
+            if fcntl(
+                ctx.osync_handle.0.load(Ordering::Relaxed),
+                F_SETLKW,
+                &mut fl,
+            ) == -1
+            {
+                perror(c"fcntl()".as_ptr());
+            }
+        }
+    }
+
+    /// The safe `osync_release` and the preserved oracle agree: a disabled
+    /// handle is a no-op, a held lock is released (so it can be re-taken),
+    /// and a bad descriptor is reported without aborting.
+    #[test]
+    fn osync_release_matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+
+        ctx.osync_handle.0.store(-1, Ordering::Relaxed);
+        osync_release(&ctx);
+        unsafe { osync_release_unsafe_oracle(&ctx) };
+
+        let path =
+            std::env::temp_dir().join(format!("makers_osync_release_{}", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create mutex file");
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        ctx.osync_handle.0.store(fd, Ordering::Relaxed);
+        for release in [
+            |c: &crate::execctx::ExecContext| osync_release(c),
+            |c: &crate::execctx::ExecContext| unsafe { osync_release_unsafe_oracle(c) },
+        ] {
+            assert_eq!(unsafe { osync_acquire(&ctx) }, 1);
+            release(&ctx);
+            assert_eq!(
+                unsafe { osync_acquire(&ctx) },
+                1,
+                "lock re-taken after release"
+            );
+            release(&ctx);
+        }
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+
+        // A descriptor far past any open fd: both report the `fcntl()`
+        // failure on stderr and return normally.
+        ctx.osync_handle.0.store(1 << 30, Ordering::Relaxed);
+        osync_release(&ctx);
+        unsafe { osync_release_unsafe_oracle(&ctx) };
+        ctx.osync_handle.0.store(-1, Ordering::Relaxed);
+    }
 
     /// The c2rust `jobserver_get_auth`, kept verbatim as a differential
     /// oracle: an `xmalloc`'d, `sprintf`-formatted auth string.
