@@ -553,7 +553,7 @@ pub unsafe extern "C" fn fatal_error_signal(sig: i32) {
     // The temp-stdin name lives on the *live* context (it is per-run cleanup
     // state, not part of the default/throwaway one) — reach it through the
     // CTX_PTR borrow channel like `remove_intermediates` below.
-    crate::entry::with_exec_context(|live_ctx| temp_stdin_unlink(live_ctx));
+    crate::entry::with_exec_context(temp_stdin_unlink);
     osync_clear();
     jobserver_clear();
 

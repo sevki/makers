@@ -849,7 +849,7 @@ pub unsafe fn open_anon_tmpfd(ctx: &crate::execctx::ExecContext) -> i32 {
 }
 
 /// `unlink(2)` of `name`, retrying on `EINTR` like the C call sites.
-fn remove_file_retrying(name: &::core::ffi::CStr) -> ::std::io::Result<()> {
+pub(crate) fn remove_file_retrying(name: &::core::ffi::CStr) -> ::std::io::Result<()> {
     let path = crate::fs::path(name.to_bytes());
     loop {
         match ::std::fs::remove_file(path) {

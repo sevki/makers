@@ -2067,25 +2067,32 @@ fn getcwd_into(buf: &mut [::core::ffi::c_char]) -> bool {
     false
 }
 
-/// # Safety
+/// Remove the temporary makefile that `-f -` copied stdin into, if one is
+/// registered and still live, and mark it gone (`stdin_offset = -1`).
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn temp_stdin_unlink(ctx: &crate::execctx::ExecContext) {
+/// A missing file is not an error; any other unlink failure is reported
+/// unless a fatal signal is being handled. errno is left set on failure,
+/// as the C `unlink` call left it.
+pub fn temp_stdin_unlink(ctx: &crate::execctx::ExecContext) {
+    if opt_stdin_offset(ctx) < 0 {
+        return;
+    }
     // A shared borrow, not a clone: this runs on the fatal-signal path, where
     // allocating is best avoided.
     let registered = ctx.temp_stdin_name.borrow();
-    if let (true, Some(nm)) = (opt_stdin_offset(ctx) >= 0, registered.as_deref()) {
-        let nm = nm.as_ptr();
-        with_options(ctx, |o| o.stdin_offset.set(-1));
-        let r = crate::misc::unlink_c(nm);
-        if r < 0 && *__errno_location() != ENOENT && !handling_fatal_signal(ctx) {
-            perror_with_name(
-                ctx,
-                b"unlink (temporary file): \0" as *const u8 as *const ::core::ffi::c_char,
-                nm,
-            );
-        }
+    let Some(nm) = registered.as_deref() else {
+        return;
+    };
+    with_options(ctx, |o| o.stdin_offset.set(-1));
+    let Err(e) = crate::misc::remove_file_retrying(nm) else {
+        return;
+    };
+    let code = e.raw_os_error().unwrap_or(0);
+    set_errno(code);
+    if code != ENOENT && !handling_fatal_signal(ctx) {
+        // SAFETY: both arguments are NUL-terminated C strings (a C-string
+        // literal and the registered `CStr`) that outlive the call.
+        unsafe { perror_with_name(ctx, c"unlink (temporary file): ".as_ptr(), nm.as_ptr()) };
     }
 }
 
@@ -7164,11 +7171,9 @@ mod jobserver_and_stdin_cleanup_tests {
         // `with_options`, which now reads `ctx.options` directly.
         // No temp stdin registered (defaults): must be a harmless no-op.
         let ctx = crate::execctx::ExecContext::default();
-        unsafe {
-            with_options(&ctx, |o| o.stdin_offset.set(-1));
-            *ctx.temp_stdin_name.borrow_mut() = None;
-            temp_stdin_unlink(&ctx);
-        }
+        with_options(&ctx, |o| o.stdin_offset.set(-1));
+        *ctx.temp_stdin_name.borrow_mut() = None;
+        temp_stdin_unlink(&ctx);
 
         // Real unlink path: create a temp file and register it.
         let dir = std::env::temp_dir();
@@ -7180,19 +7185,83 @@ mod jobserver_and_stdin_cleanup_tests {
 
         // Registered but `stdin_offset < 0` (no `-f -` in play): the file is
         // left alone.
-        unsafe {
-            with_options(&ctx, |o| o.stdin_offset.set(-1));
-            temp_stdin_unlink(&ctx);
-        }
+        with_options(&ctx, |o| o.stdin_offset.set(-1));
+        temp_stdin_unlink(&ctx);
         assert!(path.exists(), "no unlink while stdin_offset is unset");
 
         // Registered and live: unlinked, and the offset is reset.
-        unsafe {
-            with_options(&ctx, |o| o.stdin_offset.set(0));
-            temp_stdin_unlink(&ctx);
-        }
+        with_options(&ctx, |o| o.stdin_offset.set(0));
+        temp_stdin_unlink(&ctx);
         assert!(!path.exists(), "temp stdin file should have been unlinked");
         assert_eq!(crate::entry::opt_stdin_offset(&ctx), -1);
+    }
+
+    /// The pre-cleanup c2rust shape of `temp_stdin_unlink`, kept verbatim as a
+    /// differential oracle for the safe rewrite.
+    unsafe fn temp_stdin_unlink_unsafe_oracle(ctx: &crate::execctx::ExecContext) {
+        use super::{
+            __errno_location, ENOENT, handling_fatal_signal, opt_stdin_offset, perror_with_name,
+        };
+        let registered = ctx.temp_stdin_name.borrow();
+        if let (true, Some(nm)) = (opt_stdin_offset(ctx) >= 0, registered.as_deref()) {
+            let nm = nm.as_ptr();
+            with_options(ctx, |o| o.stdin_offset.set(-1));
+            let r = crate::misc::unlink_c(nm);
+            if r < 0 && *__errno_location() != ENOENT && !handling_fatal_signal(ctx) {
+                perror_with_name(
+                    ctx,
+                    b"unlink (temporary file): \0" as *const u8 as *const ::core::ffi::c_char,
+                    nm,
+                );
+            }
+        }
+    }
+
+    /// Drive the safe `temp_stdin_unlink` and the preserved oracle through the
+    /// same states — unset offset, unregistered name, live file, already-gone
+    /// file (ENOENT, silent) — and require identical file-system effects,
+    /// `stdin_offset`, and errno.
+    #[test]
+    fn temp_stdin_unlink_matches_unsafe_oracle() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        // (offset, registered, file present)
+        let cases = [
+            (-1, false, false),
+            (0, false, false),
+            (-1, true, true),
+            (0, true, true),
+            (3, true, true),
+            (0, true, false),
+        ];
+        for (i, &(offset, registered, present)) in cases.iter().enumerate() {
+            let mut outcomes = Vec::new();
+            for which in 0..2 {
+                let ctx = crate::execctx::ExecContext::default();
+                let path = dir.join(format!("makers_tsu_oracle_{pid}_{i}_{which}"));
+                let _ = std::fs::remove_file(&path);
+                if present {
+                    std::fs::write(&path, b"all:\n").unwrap();
+                }
+                if registered {
+                    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+                    *ctx.temp_stdin_name.borrow_mut() = Some(c);
+                }
+                with_options(&ctx, |o| o.stdin_offset.set(offset));
+                super::set_errno(0);
+                if which == 0 {
+                    temp_stdin_unlink(&ctx);
+                } else {
+                    // SAFETY: the registered name is a valid owned `CString`.
+                    unsafe { temp_stdin_unlink_unsafe_oracle(&ctx) };
+                }
+                // SAFETY: reads this thread's errno slot.
+                let errno = unsafe { *super::__errno_location() };
+                outcomes.push((path.exists(), crate::entry::opt_stdin_offset(&ctx), errno));
+                let _ = std::fs::remove_file(&path);
+            }
+            assert_eq!(outcomes[0], outcomes[1], "case {i}");
+        }
     }
 }
 
