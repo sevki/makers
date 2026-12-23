@@ -3974,7 +3974,7 @@ mod child_error_helper_tests {
             Floc, child_error_label, child_error_label_unsafe_oracle, child_error_parts,
             smode_or_empty,
         },
-        crate::output::{FmtArg, vformat_into},
+        crate::output::{FmtArg, vformat_into_oracle::vformat_into_unsafe_oracle as vformat_into},
         std::ffi::{CStr, CString},
     };
 

@@ -3238,7 +3238,7 @@ mod check_also_make_unsafe_oracle {
         let pcn = cname(peer.as_bytes());
         let mut old = Vec::new();
         unsafe {
-            crate::output::vformat_into(
+            crate::output::vformat_into_oracle::vformat_into_unsafe_oracle(
                 &mut old,
                 b"warning: pattern recipe did not update peer target '%s'\0"
                     as *const u8 as *const ::core::ffi::c_char,
@@ -3394,7 +3394,10 @@ mod complain_unsafe_oracle {
 
     use {
         super::{FmtArg, cname, complain, no_rule_message},
-        crate::{build_result::BuildError, file::enter_file, output::vformat_into},
+        crate::{
+            build_result::BuildError, file::enter_file,
+            output::vformat_into_oracle::vformat_into_unsafe_oracle as vformat_into,
+        },
     };
 
     /// Old body for (`fatal`, `parent`): `(fatal_err body, error body)` as
