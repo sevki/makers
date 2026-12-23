@@ -1048,7 +1048,7 @@ unsafe fn search_variable_set_list(
         let v: *mut variable = hash_find_item(
             &raw const (*set).table as *mut HashTable,
             &raw mut var_key as *const ::core::ffi::c_void,
-        ) as *mut variable;
+        );
         if !v.is_null() && (is_parent == 0 || (*v).private_var() == 0) {
             return if (*v).special() as i32 != 0 {
                 lookup_special_var(ctx, v)
@@ -1102,7 +1102,7 @@ pub unsafe fn lookup_variable_in_set(
     Ok(hash_find_item(
         &raw const setr.table as *mut HashTable,
         &raw mut var_key as *const ::core::ffi::c_void,
-    ) as *mut variable)
+    ))
 }
 /// # Safety
 ///

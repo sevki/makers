@@ -181,16 +181,17 @@ pub unsafe fn hash_find_slot(ht: *mut HashTable, key: *const c_void) -> *mut *mu
     }
 }
 
-/// Return the item matching `key`, or null.
+/// Return the item matching `key`, typed as the `T` the table stores, or
+/// null if no item matches.
 ///
 /// # Safety
-/// `ht` must be initialized and `key` valid for its callbacks.
-pub unsafe fn hash_find_item(ht: *mut HashTable, key: *const c_void) -> *mut c_void {
-    let slot = hash_find_slot(ht, key)
-        .as_mut()
-        .expect("hash_find_slot always returns a slot");
-    if is_real_item(*slot) {
-        *slot
+/// `ht` must be initialized and `key` valid for its callbacks; every item
+/// in the table must be a `T`.
+pub unsafe fn hash_find_item<T>(ht: *mut HashTable, key: *const c_void) -> *mut T {
+    // `hash_find_slot` always returns a pointer into the slot vector.
+    let item = *hash_find_slot(ht, key);
+    if is_real_item(item) {
+        item.cast()
     } else {
         null_mut()
     }
@@ -1302,6 +1303,60 @@ mod tests {
         for ht in &mut tables {
             unsafe { hash_free(ht, false) };
         }
+    }
+
+    /// The pre-cleanup `hash_find_item`, kept verbatim as a differential oracle.
+    unsafe fn hash_find_item_unsafe_oracle(ht: *mut HashTable, key: *const c_void) -> *mut c_void {
+        let slot = hash_find_slot(ht, key)
+            .as_mut()
+            .expect("hash_find_slot always returns a slot");
+        if is_real_item(*slot) {
+            *slot
+        } else {
+            null_mut()
+        }
+    }
+
+    #[test]
+    fn hash_find_item_matches_unsafe_oracle() {
+        let keys: Vec<u64> = (0..24u64).map(|i| i * 11 + 2).collect();
+        let mut ht: HashTable = unsafe { ::core::mem::zeroed() };
+        unsafe {
+            hash_init(
+                &raw mut ht,
+                8,
+                Some(test_hash_1),
+                Some(test_hash_2),
+                Some(test_cmp),
+            );
+            for key in &keys[..16] {
+                hash_insert(&raw mut ht, ::core::ptr::from_ref(key).cast());
+            }
+            // Leave deleted slots behind so lookups probe past them.
+            for key in &keys[..4] {
+                hash_delete(&raw mut ht, ::core::ptr::from_ref(key).cast());
+            }
+        }
+        // Deleted keys, present keys, and keys never inserted; each looked up
+        // through an equal-valued copy so the compare callback decides.
+        for (n, key) in keys.iter().enumerate() {
+            let probe = *key;
+            let p = (&raw const probe).cast::<c_void>();
+            let (got, want) = unsafe {
+                (
+                    hash_find_item::<u64>(&raw mut ht, p),
+                    hash_find_item_unsafe_oracle(&raw mut ht, p),
+                )
+            };
+            assert_eq!(got.cast::<c_void>(), want, "key {n}");
+            let expected = (4..16).contains(&n).then(|| ::core::ptr::from_ref(key));
+            assert_eq!(
+                got.cast_const(),
+                expected.unwrap_or(::core::ptr::null()),
+                "key {n}"
+            );
+        }
+        unsafe { hash_free(&mut ht, false) };
     }
 
     /// The pre-cleanup `hash_load`, kept verbatim as a differential oracle.

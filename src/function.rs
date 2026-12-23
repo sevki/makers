@@ -544,9 +544,8 @@ unsafe fn lookup_function(
         adds_command: 0,
         safe_fn: 0,
     };
-    hash_find_item(ctx.function_table.0.as_ptr(), (&raw const key).cast())
+    hash_find_item::<FunctionTableEntry>(ctx.function_table.0.as_ptr(), (&raw const key).cast())
         .cast_const()
-        .cast()
 }
 #[cfg(test)]
 mod lookup_function_tests {
@@ -587,7 +586,7 @@ mod lookup_function_tests {
         function_table_entry_key.name = s;
         function_table_entry_key.len =
             e.offset_from(s) as ::core::ffi::c_long as ::core::ffi::c_uchar;
-        hash_find_item(
+        hash_find_item::<::core::ffi::c_void>(
             ctx.function_table.0.as_ptr(),
             &raw mut function_table_entry_key as *const ::core::ffi::c_void,
         ) as *const FunctionTableEntry
