@@ -103,11 +103,23 @@ pub unsafe fn build_vpath_lists(
 
 /// Reverse the directive-built chain so vpaths are searched in the order their
 /// directives appeared in the makefile.
-///
-/// # Safety
-/// The chain links must be valid and the caller single-threaded with respect
-/// to them.
-unsafe fn reverse_vpath_chain(ctx: &crate::execctx::ExecContext) {
+fn reverse_vpath_chain(ctx: &crate::execctx::ExecContext) {
+    let mut reversed: *mut Vpath = null_mut();
+    let mut old = ctx.vpaths.0.get();
+    // SAFETY: every link in `ctx.vpaths` is null or a live, uniquely owned
+    // `Vpath` allocated by `construct_vpath_list`; each node is borrowed only
+    // for one iteration while its `next` link is swapped.
+    while let Some(node) = unsafe { old.as_mut() } {
+        old = ::core::mem::replace(&mut node.next, reversed);
+        reversed = node;
+    }
+    ctx.vpaths.0.set(reversed);
+}
+
+/// The original c2rust `reverse_vpath_chain`, kept verbatim as a test oracle
+/// for the safe-borrow version above.
+#[cfg(test)]
+unsafe fn reverse_vpath_chain_unsafe_oracle(ctx: &crate::execctx::ExecContext) {
     let mut reversed: *mut Vpath = null_mut();
     let mut old = ctx.vpaths.0.get();
     while !old.is_null() {
@@ -119,20 +131,77 @@ unsafe fn reverse_vpath_chain(ctx: &crate::execctx::ExecContext) {
     ctx.vpaths.0.set(reversed);
 }
 
+#[cfg(test)]
+mod reverse_vpath_chain_tests {
+    use super::*;
+
+    /// Build a chain of `n` bare nodes, tagged by `patlen`, head first.
+    fn chain(ctx: &crate::execctx::ExecContext, n: usize) {
+        let mut head: *mut Vpath = null_mut();
+        for tag in (0..n).rev() {
+            head = Box::into_raw(Box::new(Vpath {
+                next: head,
+                pattern: null(),
+                percent: null(),
+                patlen: tag,
+                searchpath: null_mut(),
+                npaths: 0,
+                maxlen: 0,
+            }));
+        }
+        ctx.vpaths.0.set(head);
+    }
+
+    /// Drain the chain, freeing its nodes, and return the tags in order.
+    fn drain(ctx: &crate::execctx::ExecContext) -> Vec<usize> {
+        let mut tags = Vec::new();
+        let mut p = ctx.vpaths.0.replace(null_mut());
+        while !p.is_null() {
+            // SAFETY: every node was created by `Box::into_raw` in `chain`.
+            let node = unsafe { Box::from_raw(p) };
+            tags.push(node.patlen);
+            p = node.next;
+        }
+        tags
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        for n in [0, 1, 2, 5] {
+            let safe = crate::execctx::ExecContext::default();
+            chain(&safe, n);
+            reverse_vpath_chain(&safe);
+            let oracle = crate::execctx::ExecContext::default();
+            chain(&oracle, n);
+            // SAFETY: the chain was just built from live boxed nodes.
+            unsafe { reverse_vpath_chain_unsafe_oracle(&oracle) };
+            let got = drain(&safe);
+            assert_eq!(got, drain(&oracle));
+            assert_eq!(got, (0..n).rev().collect::<Vec<_>>());
+        }
+    }
+}
+
 /// Build the `VPATH`/`GPATH` chains from the variables of those names. Split
 /// from [`build_vpath_lists`] so the `Result` seam #442 introduced sits in one
 /// small function rather than adding branches to the chain reversal above.
 ///
-/// # Safety
-/// As [`build_vpath_lists`].
-unsafe fn install_variable_vpaths(
+/// `VPATH` is installed before `GPATH`, and a rejected `VPATH` stops before
+/// `GPATH` is expanded, exactly as the two sequential calls in `vpath.c` do.
+fn install_variable_vpaths(
     ctx: &crate::execctx::ExecContext,
 ) -> Result<(), crate::build_result::BuildError> {
-    if let Some(list) = vpath_from_variable(ctx, b"VPATH\0")? {
-        ctx.general_vpath.0.set(list);
-    }
-    if let Some(list) = vpath_from_variable(ctx, b"GPATH\0")? {
-        ctx.gpaths.0.set(list);
+    for (name, chain) in [
+        (b"VPATH\0".as_slice(), &ctx.general_vpath),
+        (b"GPATH\0".as_slice(), &ctx.gpaths),
+    ] {
+        // SAFETY: `name` is NUL-terminated as `vpath_from_variable` expects,
+        // and `ExecContext` is `!Sync` (its chains are `Cell`s), so holding
+        // `&ExecContext` already makes this thread the only one touching the
+        // vpath chains and the variable buffer.
+        if let Some(list) = unsafe { vpath_from_variable(ctx, name) }? {
+            chain.0.set(list);
+        }
     }
     Ok(())
 }
@@ -1060,6 +1129,65 @@ mod vpath_variable_rejection_tests {
                 "a real search path yields a chain"
             );
             assert!(build_vpath_lists(&ctx).is_ok());
+        }
+    }
+
+    /// The pre-cleanup `install_variable_vpaths`, kept verbatim as an oracle.
+    unsafe fn install_variable_vpaths_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+    ) -> Result<(), crate::build_result::BuildError> {
+        if let Some(list) = vpath_from_variable(ctx, b"VPATH\0")? {
+            ctx.general_vpath.0.set(list);
+        }
+        if let Some(list) = vpath_from_variable(ctx, b"GPATH\0")? {
+            ctx.gpaths.0.set(list);
+        }
+        Ok(())
+    }
+
+    /// Shape of an installed chain: its search-path entries, or `None`.
+    fn chain_dirs(chain: &crate::execctx::VpathChain) -> Option<Vec<Vec<u8>>> {
+        let list = chain.0.get();
+        // SAFETY: a non-null chain head was just built by `vpath_from_variable`.
+        (!list.is_null()).then(|| unsafe {
+            super::searchpath_entries(list)
+                .iter()
+                .map(|&d| ::core::ffi::CStr::from_ptr(d).to_bytes().to_vec())
+                .collect()
+        })
+    }
+
+    /// The safe `install_variable_vpaths` installs the same `VPATH`/`GPATH`
+    /// chains as the original, and stops on the same rejection.
+    #[test]
+    fn install_variable_vpaths_matches_oracle() {
+        let cases: [(&str, &str); 5] = [
+            ("", ""),
+            ("src:include/", ""),
+            ("   ", "lib  obj"),
+            ("a:b", "c"),
+            ("$(word 1)", "c"),
+        ];
+        for (vpath, gpath) in cases {
+            let run = |oracle: bool| {
+                let ctx = fresh_ctx();
+                // SAFETY: fresh single-threaded context.
+                let result = unsafe {
+                    define_recursive(&ctx, "VPATH", vpath);
+                    define_recursive(&ctx, "GPATH", gpath);
+                    if oracle {
+                        install_variable_vpaths_unsafe_oracle(&ctx)
+                    } else {
+                        super::install_variable_vpaths(&ctx)
+                    }
+                };
+                (
+                    result.is_ok(),
+                    chain_dirs(&ctx.general_vpath),
+                    chain_dirs(&ctx.gpaths),
+                )
+            };
+            assert_eq!(run(false), run(true), "VPATH={vpath:?} GPATH={gpath:?}");
         }
     }
 

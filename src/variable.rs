@@ -1048,7 +1048,7 @@ unsafe fn search_variable_set_list(
         let v: *mut variable = hash_find_item(
             &raw const (*set).table as *mut HashTable,
             &raw mut var_key as *const ::core::ffi::c_void,
-        ) as *mut variable;
+        );
         if !v.is_null() && (is_parent == 0 || (*v).private_var() == 0) {
             return if (*v).special() as i32 != 0 {
                 lookup_special_var(ctx, v)
@@ -1102,7 +1102,7 @@ pub unsafe fn lookup_variable_in_set(
     Ok(hash_find_item(
         &raw const setr.table as *mut HashTable,
         &raw mut var_key as *const ::core::ffi::c_void,
-    ) as *mut variable)
+    ))
 }
 /// # Safety
 ///
@@ -2650,23 +2650,17 @@ pub unsafe fn assign_variable_definition(
     v: *mut variable,
     line: *const ::core::ffi::c_char,
 ) -> Result<*mut variable, crate::build_result::BuildError> {
-    let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
-    let name: *mut ::core::ffi::c_char;
     if parse_variable_definition(ctx, line, v).is_null() {
         return Ok(::core::ptr::null_mut::<variable>());
     }
-    alloca_allocations.push(::std::vec::from_elem(
-        0,
-        (*v).length.wrapping_add(1) as ::core::ffi::c_ulong as usize,
-    ));
-    name = alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
-    memcpy(
-        name as *mut ::core::ffi::c_void,
-        (*v).name as *const ::core::ffi::c_void,
-        (*v).length as size_t,
-    );
-    *name.offset((*v).length as isize) = 0;
-    install_expanded_variable_name(ctx, v, name)?;
+    // `parse_variable_definition` pointed `name` into `line` (not terminated)
+    // and recorded its byte length; copy it out as an owned, NUL-terminated
+    // buffer for the expander.
+    let parsed = &*v;
+    let len = usize::try_from(parsed.length).expect("variable name length fits in usize");
+    let mut name = ::core::slice::from_raw_parts(parsed.name.cast::<u8>(), len).to_vec();
+    name.push(0);
+    install_expanded_variable_name(ctx, v, name.as_ptr().cast())?;
     Ok(v)
 }
 
@@ -3925,6 +3919,82 @@ mod assign_variable_definition_tests {
                 b"FOO",
                 "the parsed name is the left-hand side"
             );
+        }
+    }
+
+    /// Verbatim c2rust body of `assign_variable_definition` (alloca buffer +
+    /// `memcpy` + manual terminator), kept as a differential oracle for the
+    /// slice-based rewrite.
+    unsafe fn assign_variable_definition_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        v: *mut variable,
+        line: *const ::core::ffi::c_char,
+    ) -> Result<*mut variable, crate::build_result::BuildError> {
+        let mut alloca_allocations: Vec<Vec<u8>> = Vec::new();
+        let name: *mut ::core::ffi::c_char;
+        if super::parse_variable_definition(ctx, line, v).is_null() {
+            return Ok(::core::ptr::null_mut::<variable>());
+        }
+        alloca_allocations.push(::std::vec::from_elem(
+            0,
+            (*v).length.wrapping_add(1) as ::core::ffi::c_ulong as usize,
+        ));
+        name = alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
+        super::memcpy(
+            name as *mut ::core::ffi::c_void,
+            (*v).name as *const ::core::ffi::c_void,
+            (*v).length as super::size_t,
+        );
+        *name.offset((*v).length as isize) = 0;
+        super::install_expanded_variable_name(ctx, v, name)?;
+        Ok(v)
+    }
+
+    /// The slice-based rewrite and the preserved oracle agree on the reject,
+    /// error and success paths: same null/non-null result, same expanded name.
+    #[test]
+    fn matches_unsafe_oracle() {
+        crate::entry::initialize_stopchar_map();
+        let _g = crate::expand::VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: zeroed `variable`s and valid NUL-terminated lines, the shape
+        // `try_variable_definition` passes to both implementations.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            super::init_hash_global_variable_set(&ctx);
+            for line in [
+                c"just_a_bare_word",
+                c"FOO = bar",
+                c"  BAR := baz",
+                c"X ?= y",
+                c"LONG_NAME_42 += more",
+                c"A$(EMPTY)B = c",
+                c"= value",
+            ] {
+                let mut new_v: variable = ::core::mem::zeroed();
+                let mut old_v: variable = ::core::mem::zeroed();
+                let new_r = assign_variable_definition(&ctx, &raw mut new_v, line.as_ptr());
+                let old_r =
+                    assign_variable_definition_unsafe_oracle(&ctx, &raw mut old_v, line.as_ptr());
+                match (new_r, old_r) {
+                    (Ok(n), Ok(o)) => {
+                        assert_eq!(n.is_null(), o.is_null(), "{line:?}");
+                        if !n.is_null() {
+                            assert_eq!(
+                                ::std::ffi::CStr::from_ptr(new_v.name),
+                                ::std::ffi::CStr::from_ptr(old_v.name),
+                                "{line:?}"
+                            );
+                            assert_eq!(new_v.length, old_v.length, "{line:?}");
+                            assert_eq!(new_v.flavor(), old_v.flavor(), "{line:?}");
+                        }
+                    }
+                    (Err(_), Err(_)) => {}
+                    _ => panic!("implementations disagree on {line:?}"),
+                }
+            }
         }
     }
 }

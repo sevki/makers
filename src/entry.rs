@@ -2637,8 +2637,6 @@ pub unsafe fn main_0(
         i_1 = 0;
         while i_1 < options.makefiles.borrow().len() {
             if options.makefiles.borrow()[i_1].as_bytes() == b"-" {
-                let mut newnm: *mut ::core::ffi::c_char =
-                    ::core::ptr::null_mut::<::core::ffi::c_char>();
                 if options.stdin_offset.get() >= 0 {
                     return Err(fatal_err(
                         &ctx,
@@ -2649,7 +2647,7 @@ pub unsafe fn main_0(
                         &[],
                     ));
                 }
-                let Some(mut outfile) = get_tmpfile(&ctx, &raw mut newnm) else {
+                let Some((mut outfile, newnm)) = get_tmpfile(&ctx) else {
                     return Err(fatal_err(
                         &ctx,
                         ::core::ptr::null_mut::<Floc>(),
@@ -2677,11 +2675,11 @@ pub unsafe fn main_0(
                             return Err(fatal_err(
                                 &ctx,
                                 ::core::ptr::null_mut::<Floc>(),
-                                (strlen(newnm) as size_t).wrapping_add(strlen(es) as size_t),
+                                newnm.as_bytes().len().wrapping_add(strlen(es) as size_t),
                                 b"fwrite: temporary file %s: %s\0"
                                     as *const u8 as *const ::core::ffi::c_char,
                                 &[
-                                    FmtArg::Str((newnm) as *const ::core::ffi::c_char),
+                                    FmtArg::Str(newnm.as_ptr()),
                                     FmtArg::Str(es as *const ::core::ffi::c_char),
                                 ],
                             ));
@@ -2689,13 +2687,12 @@ pub unsafe fn main_0(
                     }
                 }
                 drop(outfile);
-                let cached = strcache_add(&ctx, newnm);
+                let cached = strcache_add(&ctx, newnm.as_ptr());
                 options.makefiles.borrow_mut()[i_1] =
                     ::core::ffi::CStr::from_ptr(cached).to_owned();
                 options.stdin_offset.set(i_1 as i32);
                 *ctx.temp_stdin_name.borrow_mut() =
                     Some(::core::ffi::CStr::from_ptr(cached).to_owned());
-                free(newnm as *mut ::core::ffi::c_void);
             }
             i_1 = i_1.wrapping_add(1);
         }
@@ -3787,44 +3784,128 @@ struct OptionalArgSwitch {
 }
 
 fn optional_arg_switches(switches: &[CommandSwitch]) -> Vec<OptionalArgSwitch> {
-    let mut out = Vec::new();
-    for cs in switches {
-        if cs.c == 0 || cs.noarg_value.is_null() {
-            continue;
-        }
-        let short = if cs.c <= CHAR_MAX {
-            Some(format!("-{}", cs.c as u8 as char))
-        } else {
-            None
-        };
-        let mut longs = Vec::new();
-        if !cs.long_name.is_null() {
-            // SAFETY: `long_name` was just checked non-null; every table
-            // entry's `long_name` is either null or a valid NUL-terminated
-            // `&'static str` literal.
-            if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(cs.long_name) }.to_str() {
-                if !s.is_empty() {
-                    longs.push(format!("--{}", s));
+    // Only ever called below with a non-null `long_name` from the switch
+    // table or a `LONG_OPTION_ALIASES` `name`.
+    let table_str = |p: *const ::core::ffi::c_char| -> Option<&'static str> {
+        // SAFETY: every caller passes a non-null pointer to one of the
+        // switch/alias tables' NUL-terminated `'static` byte-string literals.
+        unsafe { ::core::ffi::CStr::from_ptr(p) }.to_str().ok()
+    };
+    switches
+        .iter()
+        .filter(|cs| cs.c != 0 && !cs.noarg_value.is_null())
+        .map(|cs| {
+            let short = u8::try_from(cs.c)
+                .ok()
+                .filter(|_| cs.c <= CHAR_MAX)
+                .map(|b| format!("-{}", char::from(b)));
+            let long_name = Some(cs.long_name)
+                .filter(|p| !p.is_null())
+                .and_then(table_str)
+                .filter(|s| !s.is_empty());
+            let aliases = LONG_OPTION_ALIASES
+                .iter()
+                .filter(|alias| alias.val == cs.c && alias.has_arg == optional_argument)
+                .filter_map(|alias| table_str(alias.name));
+            let longs = long_name
+                .into_iter()
+                .chain(aliases)
+                .map(|s| format!("--{s}"))
+                .collect();
+            OptionalArgSwitch {
+                c: cs.c,
+                short,
+                longs,
+                numeric_lookahead: cs.c == i32::from(b'j') || cs.c == i32::from(b'l'),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod optional_arg_switches_oracle {
+    use super::*;
+
+    fn optional_arg_switches_unsafe_oracle(switches: &[CommandSwitch]) -> Vec<OptionalArgSwitch> {
+        let mut out = Vec::new();
+        for cs in switches {
+            if cs.c == 0 || cs.noarg_value.is_null() {
+                continue;
+            }
+            let short = if cs.c <= CHAR_MAX {
+                Some(format!("-{}", cs.c as u8 as char))
+            } else {
+                None
+            };
+            let mut longs = Vec::new();
+            if !cs.long_name.is_null() {
+                // SAFETY: `long_name` was just checked non-null; every table
+                // entry's `long_name` is either null or a valid NUL-terminated
+                // `&'static str` literal.
+                if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(cs.long_name) }.to_str() {
+                    if !s.is_empty() {
+                        longs.push(format!("--{}", s));
+                    }
                 }
             }
-        }
-        for alias in LONG_OPTION_ALIASES.iter() {
-            if alias.val == cs.c && alias.has_arg == optional_argument {
-                // SAFETY: every `LONG_OPTION_ALIASES` entry's `name` is a
-                // valid NUL-terminated `&'static str` literal.
-                if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(alias.name) }.to_str() {
-                    longs.push(format!("--{}", s));
+            for alias in LONG_OPTION_ALIASES.iter() {
+                if alias.val == cs.c && alias.has_arg == optional_argument {
+                    // SAFETY: every `LONG_OPTION_ALIASES` entry's `name` is a
+                    // valid NUL-terminated `&'static str` literal.
+                    if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(alias.name) }.to_str() {
+                        longs.push(format!("--{}", s));
+                    }
                 }
             }
+            out.push(OptionalArgSwitch {
+                c: cs.c,
+                short,
+                longs,
+                numeric_lookahead: cs.c == 'j' as i32 || cs.c == 'l' as i32,
+            });
         }
-        out.push(OptionalArgSwitch {
-            c: cs.c,
-            short,
-            longs,
-            numeric_lookahead: cs.c == 'j' as i32 || cs.c == 'l' as i32,
-        });
+        out
     }
-    out
+
+    type Flat = (i32, Option<String>, Vec<String>, bool);
+
+    fn flatten(v: Vec<OptionalArgSwitch>) -> Vec<Flat> {
+        v.into_iter()
+            .map(|o| (o.c, o.short, o.longs, o.numeric_lookahead))
+            .collect()
+    }
+
+    #[test]
+    fn matches_oracle_on_real_switch_table() {
+        let table = switches_template();
+        let safe = flatten(optional_arg_switches(&table));
+        assert_eq!(safe, flatten(optional_arg_switches_unsafe_oracle(&table)));
+        // Sanity: the table really has optional-arg switches, including the
+        // `--max-load` alias for `-l` and the lookahead pair.
+        assert!(safe.iter().any(|(c, _, longs, la)| {
+            *c == i32::from(b'l') && *la && longs.iter().any(|l| l == "--max-load")
+        }));
+        assert!(
+            safe.iter()
+                .any(|(c, _, _, la)| *c == i32::from(b'j') && *la)
+        );
+        assert!(
+            safe.iter()
+                .any(|(c, short, _, _)| *c > CHAR_MAX && short.is_none())
+        );
+    }
+
+    #[test]
+    fn matches_oracle_on_empty_and_null_long_names() {
+        let mut table = switches_template().to_vec();
+        for cs in table.iter_mut().filter(|cs| !cs.noarg_value.is_null()) {
+            cs.long_name = ::core::ptr::null();
+        }
+        table[0].long_name = c"".as_ptr();
+        let safe = flatten(optional_arg_switches(&table));
+        assert_eq!(safe, flatten(optional_arg_switches_unsafe_oracle(&table)));
+        assert!(flatten(optional_arg_switches(&[])).is_empty());
+    }
 }
 
 /// Sentinel substituted for a *bare* optional-arg switch occurrence (see
@@ -3924,16 +4005,17 @@ fn build_clap_command(switches: &[CommandSwitch]) -> clap::Command {
         }
         let mut arg = Arg::new(format!("c{}", cs.c));
         if cs.c <= CHAR_MAX {
-            arg = arg.short(cs.c as u8 as char);
+            if let Ok(short) = u8::try_from(cs.c) {
+                arg = arg.short(char::from(short));
+            }
         }
         if !cs.long_name.is_null() {
             // SAFETY: `long_name` was just checked non-null; every table
             // entry's `long_name` is either null or a valid NUL-terminated
             // `&'static str` literal.
-            if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(cs.long_name) }.to_str() {
-                if !s.is_empty() {
-                    arg = arg.long(s.to_string());
-                }
+            let long_name = unsafe { ::core::ffi::CStr::from_ptr(cs.long_name) };
+            if let Some(s) = long_name.to_str().ok().filter(|s| !s.is_empty()) {
+                arg = arg.long(s.to_owned());
             }
         }
         arg = match cs.type_0 {
@@ -3949,11 +4031,12 @@ fn build_clap_command(switches: &[CommandSwitch]) -> clap::Command {
         };
         cmd = cmd.arg(arg);
     }
-    for alias in LONG_OPTION_ALIASES.iter() {
+    for alias in &LONG_OPTION_ALIASES {
         // SAFETY: every `LONG_OPTION_ALIASES` entry's `name` is a valid
         // NUL-terminated `&'static str` literal.
-        if let Ok(name) = unsafe { ::core::ffi::CStr::from_ptr(alias.name) }.to_str() {
-            let name = name.to_string();
+        let name = unsafe { ::core::ffi::CStr::from_ptr(alias.name) };
+        if let Ok(name) = name.to_str() {
+            let name = name.to_owned();
             cmd = cmd.mut_arg(format!("c{}", alias.val), move |a| a.alias(name));
         }
     }
@@ -4498,6 +4581,114 @@ fn quote_for_env(out: &mut Vec<u8>, input: &[u8]) {
 }
 
 #[cfg(test)]
+mod build_clap_command_tests {
+    use super::{
+        CHAR_MAX, CommandSwitch, LONG_OPTION_ALIASES, Options, build_clap_command, flag, flag_off,
+        ignore,
+    };
+
+    /// The previous `build_clap_command`, kept verbatim as a differential
+    /// oracle for the cast-free version.
+    fn build_clap_command_unsafe_oracle(switches: &[CommandSwitch]) -> clap::Command {
+        use clap::{Arg, ArgAction, Command, builder::OsStringValueParser};
+        let mut cmd = Command::new("make")
+            .no_binary_name(true)
+            .disable_help_flag(true)
+            .disable_version_flag(true);
+        for cs in switches {
+            if cs.c == 0 {
+                continue;
+            }
+            let mut arg = Arg::new(format!("c{}", cs.c));
+            if cs.c <= CHAR_MAX {
+                arg = arg.short(cs.c as u8 as char);
+            }
+            if !cs.long_name.is_null() {
+                // SAFETY: as in `build_clap_command`.
+                if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(cs.long_name) }.to_str() {
+                    if !s.is_empty() {
+                        arg = arg.long(s.to_string());
+                    }
+                }
+            }
+            arg = match cs.type_0 {
+                t if t == flag || t == flag_off || t == ignore => arg.action(ArgAction::Count),
+                _ if cs.noarg_value.is_null() => arg
+                    .action(ArgAction::Append)
+                    .num_args(1)
+                    .value_parser(OsStringValueParser::new()),
+                _ => arg
+                    .action(ArgAction::Append)
+                    .num_args(0..=1)
+                    .value_parser(OsStringValueParser::new()),
+            };
+            cmd = cmd.arg(arg);
+        }
+        for alias in LONG_OPTION_ALIASES.iter() {
+            // SAFETY: as in `build_clap_command`.
+            if let Ok(name) = unsafe { ::core::ffi::CStr::from_ptr(alias.name) }.to_str() {
+                let name = name.to_string();
+                cmd = cmd.mut_arg(format!("c{}", alias.val), move |a| a.alias(name));
+            }
+        }
+        cmd.arg(
+            Arg::new("__rest")
+                .action(ArgAction::Append)
+                .num_args(0..)
+                .allow_hyphen_values(false)
+                .value_parser(OsStringValueParser::new()),
+        )
+    }
+
+    type ArgShape = (String, Option<char>, Option<String>, Vec<String>, String, Option<String>);
+
+    fn shape(cmd: &clap::Command) -> Vec<ArgShape> {
+        cmd.get_arguments()
+            .map(|a| {
+                (
+                    a.get_id().to_string(),
+                    a.get_short(),
+                    a.get_long().map(str::to_owned),
+                    a.get_all_aliases()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    format!("{:?}", a.get_action()),
+                    a.get_num_args().map(|r| format!("{r:?}")),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matches_unsafe_oracle_on_default_table() {
+        let options = Options::new();
+        let switches: Vec<CommandSwitch> = options.switches.borrow().to_vec();
+        let new = build_clap_command(&switches);
+        let old = build_clap_command_unsafe_oracle(&switches);
+        assert_eq!(shape(&new), shape(&old));
+        assert!(new.get_arguments().any(|a| a.get_short() == Some('k')));
+        assert!(
+            new.get_arguments()
+                .any(|a| a.get_all_aliases().is_some_and(|al| al.contains(&"quiet")))
+        );
+    }
+
+    #[test]
+    fn parses_short_long_and_alias_spellings() {
+        let options = Options::new();
+        let switches: Vec<CommandSwitch> = options.switches.borrow().to_vec();
+        for argv in [["-s"], ["--silent"], ["--quiet"]] {
+            let m = build_clap_command(&switches)
+                .try_get_matches_from(argv)
+                .unwrap();
+            assert_eq!(m.get_count(&format!("c{}", i32::from(b's'))), 1);
+        }
+    }
+}
+
+#[cfg(test)]
 mod quote_for_env_tests {
     use super::{initialize_stopchar_map, quote_for_env, stopchar_map};
 
@@ -4567,30 +4758,118 @@ mod quote_for_env_tests {
 /// Drop the built-in suffix rules: free `.SUFFIXES`' builtin dependency chain
 /// and reset the `SUFFIXES` variable to empty. Split out of `disable_builtins`
 /// so that function stays a flat sequence of flag checks.
-///
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; the global rule/variable tables must be initialized.
-unsafe fn clear_builtin_rules(
+fn clear_builtin_rules(
     ctx: &crate::execctx::ExecContext,
 ) -> Result<(), crate::build_result::BuildError> {
-    if let Some(suffix_file) = crate::file::lookup_file(ctx, b".SUFFIXES") {
-        if let Some(node) = ctx.filenodes.get(suffix_file) {
-            let mut guard = node.lock().expect("file node poisoned");
-            if guard.builtin {
-                guard.deps.clear();
-            }
+    let suffix_node = crate::file::lookup_file(ctx, b".SUFFIXES")
+        .and_then(|suffix_file| ctx.filenodes.get(suffix_file));
+    if let Some(node) = suffix_node {
+        let mut guard = node.lock().expect("file node poisoned");
+        if guard.builtin {
+            guard.deps.clear();
         }
     }
-    crate::variable::define_named(
-        ctx,
-        b"SUFFIXES\0",
-        b"\0" as *const u8 as *const ::core::ffi::c_char,
-        o_default,
-        0,
-    )?;
+    // SAFETY: `define_named` is still the c2rust raw-pointer API (its value
+    // parameter is a `*const c_char`); the name literal is NUL-terminated and
+    // `c""` is a valid NUL-terminated string that outlives the call, which
+    // copies it into the current variable set.
+    unsafe { crate::variable::define_named(ctx, b"SUFFIXES\0", c"".as_ptr(), o_default, 0) }?;
     Ok(())
+}
+
+#[cfg(test)]
+mod clear_builtin_rules_tests {
+    use super::install_default_exec_context_for_test;
+    use crate::execctx::ExecContext;
+
+    /// The pre-cleanup c2rust body, kept verbatim as a differential oracle.
+    unsafe fn clear_builtin_rules_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+    ) -> Result<(), crate::build_result::BuildError> {
+        if let Some(suffix_file) = crate::file::lookup_file(ctx, b".SUFFIXES") {
+            if let Some(node) = ctx.filenodes.get(suffix_file) {
+                let mut guard = node.lock().expect("file node poisoned");
+                if guard.builtin {
+                    guard.deps.clear();
+                }
+            }
+        }
+        crate::variable::define_named(
+            ctx,
+            b"SUFFIXES\0",
+            b"\0" as *const u8 as *const ::core::ffi::c_char,
+            super::o_default,
+            0,
+        )?;
+        Ok(())
+    }
+
+    /// Build a context with `SUFFIXES = .c .o` and a `.SUFFIXES` node holding
+    /// one dependency, flagged `builtin` as requested.
+    fn seeded(builtin: bool) -> ExecContext {
+        let ctx = ExecContext::default();
+        // SAFETY: the global variable set must exist before `define_named`.
+        unsafe { crate::variable::init_hash_global_variable_set(&ctx) };
+        // SAFETY: `define_named` copies the NUL-terminated value literal.
+        let defined = unsafe {
+            crate::variable::define_named(
+                &ctx,
+                b"SUFFIXES\0",
+                c".c .o".as_ptr(),
+                super::o_default,
+                0,
+            )
+        };
+        assert!(defined.is_ok());
+        let id = crate::file::enter_file(&ctx, b".SUFFIXES");
+        let node = ctx.filenodes.get(id).expect(".SUFFIXES was just entered");
+        let mut guard = node.lock().expect("file node poisoned");
+        guard.builtin = builtin;
+        guard.deps.push(crate::dep::DepNode {
+            name: ".c".to_string(),
+            ..Default::default()
+        });
+        drop(guard);
+        ctx
+    }
+
+    /// `(SUFFIXES value, .SUFFIXES dependency count)` after the call.
+    fn observe(ctx: &ExecContext) -> (Vec<u8>, usize) {
+        // SAFETY: the name literal is valid for its stated length and the
+        // variable set was initialized by `seeded`.
+        let var = unsafe { crate::variable::lookup_variable(ctx, c"SUFFIXES".as_ptr(), 8) }
+            .expect("lookup SUFFIXES");
+        // SAFETY: `SUFFIXES` was defined by `seeded`, so `var` is non-null and
+        // its value is a valid NUL-terminated string.
+        let value = unsafe { core::ffi::CStr::from_ptr((*var).value) }
+            .to_bytes()
+            .to_vec();
+        let id = crate::file::lookup_file(ctx, b".SUFFIXES").expect(".SUFFIXES exists");
+        let deps = ctx
+            .filenodes
+            .get(id)
+            .expect(".SUFFIXES node")
+            .lock()
+            .expect("file node poisoned")
+            .deps
+            .len();
+        (value, deps)
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let _guard = install_default_exec_context_for_test();
+        for builtin in [true, false] {
+            let safe = seeded(builtin);
+            assert!(super::clear_builtin_rules(&safe).is_ok());
+            let oracle = seeded(builtin);
+            // SAFETY: `oracle` was initialized by `seeded`.
+            assert!(unsafe { clear_builtin_rules_unsafe_oracle(&oracle) }.is_ok());
+            let got = observe(&safe);
+            assert_eq!(got, observe(&oracle), "builtin = {builtin}");
+            assert_eq!(got, (Vec::new(), usize::from(!builtin)));
+        }
+    }
 }
 
 /// # Safety

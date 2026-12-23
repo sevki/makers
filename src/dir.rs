@@ -455,27 +455,17 @@ pub unsafe fn file_exists_p(
     // into the arm choice, so the seam costs this frame no decision point.
     crate::ar::ar_name_err(ctx, name).and_then(|is_ar| {
         if is_ar {
-            crate::ar::ar_member_date(ctx, name.as_ptr()).map(|date| i32::from(date != -1))
-        } else {
-            dir_lookup_exists_p(ctx, name)
+            return crate::ar::ar_member_date(ctx, name.as_ptr()).map(|date| i32::from(date != -1));
         }
+        // A plain path: look it up in the cache of its directory part.
+        // `split` owns the dirname buffer, so it must outlive the pointer below.
+        let split = split_dir(name);
+        let (dirname, base) = match &split {
+            None => (c".".as_ptr(), name),
+            Some((dirname, base)) => (dirname.as_ptr().cast::<c_char>(), *base),
+        };
+        dir_file_exists_p(ctx, dirname, base.as_ptr())
     })
-}
-
-/// Does the plain (non-archive) path `name` exist, per the directory cache?
-/// Split out of [`file_exists_p`] so its two arms stay one decision each.
-///
-/// # Safety
-/// As [`file_exists_p`]; `name` must be NUL-terminated.
-unsafe fn dir_lookup_exists_p(
-    ctx: &crate::execctx::ExecContext,
-    name: &::core::ffi::CStr,
-) -> Result<i32, crate::build_result::BuildError> {
-    // `split` owns the dirname buffer, so it must outlive the pointers below.
-    match split_dir(name) {
-        None => dir_file_exists_p(ctx, c".".as_ptr(), name.as_ptr()),
-        Some((dirname, base)) => dir_file_exists_p(ctx, dirname.as_ptr().cast(), base.as_ptr()),
-    }
 }
 
 /// Split `filename` at its final slash, look the directory part up, and
@@ -491,28 +481,34 @@ unsafe fn impossible_contents<'a, 'n>(
     ctx: &crate::execctx::ExecContext,
     filename: &'n ::core::ffi::CStr,
 ) -> Result<(&'a mut DirectoryContents, &'n ::core::ffi::CStr), crate::build_result::BuildError> {
-    // `split` owns the dirname buffer, so it must outlive the lookup below.
-    let split = split_dir(filename);
-    let (dirname, base) = match &split {
-        None => (c".".as_ptr(), filename),
-        Some((dirname, base)) => (dirname.as_ptr().cast::<c_char>(), *base),
-    };
-    find_directory(ctx, dirname).map(|d| {
-        let dir = d.as_mut().expect("find_directory never returns null");
-        if dir.contents.is_null() {
-            // The directory was never stat'd or couldn't be; create a standalone
-            // contents entry just to hold impossible names. It is not in the
-            // dev/ino table (there is no stat to key it by), so leak it like the
-            // former `xcalloc` did — the cache lives for the whole run.
-            dir.contents = Box::into_raw(Box::new(DirectoryContents {
-                key: None,
-                dirfiles: None,
-                counter: 0,
-                dirstream: None,
-            }));
-        }
-        (&mut *dir.contents, base)
-    })
+    let (mut contents, base) = split_for_contents(ctx, filename)?;
+    if contents.is_null() {
+        // The directory was never stat'd or couldn't be; create a standalone
+        // contents entry just to hold impossible names. It is not in the
+        // dev/ino table (there is no stat to key it by), so leak it like the
+        // former `xcalloc` did — the cache lives for the whole run.
+        //
+        // `split_for_contents` just ran `find_directory`, which always leaves
+        // an entry keyed by the dirname's bytes (no NUL) in `ctx.directories`,
+        // so reach it through the table instead of a raw `directory` pointer.
+        let split = split_dir(filename);
+        let key = split
+            .as_ref()
+            .and_then(|(dirname, _)| dirname.split_last())
+            .map_or(&b"."[..], |(_nul, bytes)| bytes);
+        let mut table = ctx.directories.0.borrow_mut();
+        let dir = table
+            .get_mut(key)
+            .expect("find_directory caches every name it looks up");
+        contents = Box::into_raw(Box::new(DirectoryContents {
+            key: None,
+            dirfiles: None,
+            counter: 0,
+            dirstream: None,
+        }));
+        dir.contents = contents;
+    }
+    Ok((&mut *contents, base))
 }
 
 /// Record that `filename` is an impossible target: make tried to build it
@@ -1641,6 +1637,72 @@ mod file_impossible_tests {
                 unsafe { split_for_contents_unsafe_oracle(&ctx, name.as_ptr()) }.expect("oracle");
             assert_eq!(dir, odir, "{name:?}");
             assert_eq!(base.as_ptr(), obase, "{name:?}");
+        }
+    }
+
+    /// The pre-cleanup `impossible_contents`, verbatim.
+    unsafe fn impossible_contents_unsafe_oracle<'a, 'n>(
+        ctx: &ExecContext,
+        filename: &'n CStr,
+    ) -> Result<(&'a mut DirectoryContents, &'n CStr), crate::build_result::BuildError> {
+        let split = split_dir(filename);
+        let (dirname, base) = match &split {
+            None => (c".".as_ptr(), filename),
+            Some((dirname, base)) => (dirname.as_ptr().cast::<c_char>(), *base),
+        };
+        find_directory(ctx, dirname).map(|d| {
+            let dir = d.as_mut().expect("find_directory never returns null");
+            if dir.contents.is_null() {
+                dir.contents = Box::into_raw(Box::new(DirectoryContents {
+                    key: None,
+                    dirfiles: None,
+                    counter: 0,
+                    dirstream: None,
+                }));
+            }
+            (&mut *dir.contents, base)
+        })
+    }
+
+    /// Both implementations hand back the same contents entry (the one the
+    /// directory now records) and the same borrowed basename, whether the
+    /// directory has real contents or needs a standalone entry.
+    #[test]
+    fn impossible_contents_matches_oracle() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let in_src = std::ffi::CString::new(format!("{manifest}/src/ghost.o")).unwrap();
+        let names: &[&CStr] = &[
+            c"plain.o",
+            c"no-such-dir.xyz/ghost.o",
+            c"no-such-dir.xyz/other.o",
+            c"/at-root.o",
+            c"dir/",
+            &in_src,
+        ];
+        for new_first in [true, false] {
+            let ctx = ExecContext::default();
+            for name in names {
+                let run = |oracle: bool| {
+                    let (dc, base) = if oracle {
+                        // SAFETY: the tables live on `ctx`; `dc` is used only
+                        // for its address before the next lookup.
+                        unsafe { impossible_contents_unsafe_oracle(&ctx, name) }
+                    } else {
+                        // SAFETY: as above.
+                        unsafe { super::impossible_contents(&ctx, name) }
+                    }.expect("lookup");
+                    (::core::ptr::from_mut(dc), base.as_ptr(), dc.key.is_none())
+                };
+                // A stat'd directory's second lookup is a cache hit on the same
+                // shared entry. A standalone (key-less) entry has counter 0, so
+                // every lookup invalidates it and both versions build a new one.
+                let first = run(!new_first);
+                let second = run(new_first);
+                assert_eq!((first.1, first.2), (second.1, second.2), "{name:?}");
+                if !first.2 {
+                    assert_eq!(first.0, second.0, "{name:?}");
+                }
+            }
         }
     }
 }

@@ -2,6 +2,22 @@
 
 # C2Rust Porting Rules
 
+## The goal: less `unsafe`
+
+The point of cleanup is to delete `unsafe`. A change is only progress if the crate-wide
+`unsafe_code` count (one per `unsafe` block or `unsafe fn`) goes **down**. Cast, pointer-type
+and comment wins do not count on their own.
+
+- Making an `unsafe fn` safe by wrapping its whole body in one `unsafe { .. }` block is
+  **zero progress**: the count is unchanged. Remove the unsafe operations themselves:
+  raw-pointer deref -> reference, slice or `Option`; pointer arithmetic -> slice indexing or
+  iterators; `malloc`/`free` -> `Vec`/`Box`; `strlen`/`strcpy`/`memcpy` -> `CStr`, slices,
+  `copy_from_slice`; libc calls that std covers -> the std call.
+- Prefer the change that deletes the most `unsafe` blocks, then fns. Fix a function's callers
+  when its signature changes, so `unsafe` disappears from them too.
+- If a function cannot lose any `unsafe` (a real libc FFI call, a signal handler), leave it
+  alone and say so in your final message. Do not shuffle or comment it.
+
 ## Lint budget: never raise a count (hard gate)
 
 Cleanup is graded by crate-wide counts from `cargo clippy --lib` of: `unsafe_code`

@@ -21,7 +21,7 @@ use libc::{
 
 use crate::{
     entry::{posix_pedantic, stopchar_map},
-    ffi_types::{mode_t, pid_t, size_t, ssize_t},
+    ffi_types::{mode_t, pid_t, size_t},
     file::nameseq,
     floc::Floc,
     output::{FmtArg, error, out_of_memory},
@@ -465,38 +465,27 @@ pub unsafe fn find_next_token(ptr: *mut *const c_char, lengthptr: *mut size_t) -
 /// # Safety
 /// `name` must be a valid NUL-terminated path.
 pub unsafe fn unlink_c(name: *const c_char) -> i32 {
-    #[cfg(unix)]
-    use std::os::unix::ffi::OsStrExt;
-    #[cfg(target_os = "wasi")]
-    use std::os::wasi::ffi::OsStrExt;
-    let os = ::std::ffi::OsStr::from_bytes(::core::ffi::CStr::from_ptr(name).to_bytes());
-    loop {
-        match ::std::fs::remove_file(os) {
-            Ok(()) => return 0,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                *__errno_location() = e.raw_os_error().unwrap_or(0);
-                return -1;
-            }
+    match remove_file_retrying(::core::ffi::CStr::from_ptr(name)) {
+        Ok(()) => 0,
+        Err(e) => {
+            crate::entry::set_errno(e.raw_os_error().unwrap_or(0));
+            -1
         }
     }
 }
 
-/// Write `len` bytes from `buffer` to `fd`, retrying on EINTR and short
-/// writes (`write_all`'s exact contract). Returns `len` on success or -1 on
-/// failure; errno is left set by the failing write(2).
+/// Write all of `bytes` to `fd`, retrying on EINTR and short writes
+/// (`write_all`'s exact contract). On failure errno is left set by the
+/// failing write(2), and the same error is returned.
 /// # Safety
-/// `buffer` must be valid for reads of `len` bytes; `fd` must be open.
-pub unsafe fn writebuf(fd: i32, buffer: *const c_void, len: size_t) -> ssize_t {
+/// `fd` must be an open descriptor that stays open for the whole call; it is
+/// borrowed, never closed.
+pub unsafe fn writebuf(fd: i32, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let bytes = ::core::slice::from_raw_parts(buffer as *const u8, len);
     // Borrow the fd as a File without taking ownership.
     let mut f =
         ::core::mem::ManuallyDrop::new(<std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd));
-    match f.write_all(bytes) {
-        Ok(()) => len as ssize_t,
-        Err(_) => -1,
-    }
+    f.write_all(bytes)
 }
 
 /// Fill `buf` from `fd`, retrying on EINTR and short reads. Returns the
@@ -859,29 +848,35 @@ pub(crate) fn remove_file_retrying(name: &::core::ffi::CStr) -> ::std::io::Resul
     }
 }
 
-/// Create a read-write temporary file (the former `fopen "wb+"`); `*name`
-/// receives the `xmalloc`'d file name. Returns `None` on failure (after
+/// Create a read-write temporary file (the former `fopen "wb+"`) and return
+/// it together with its owned name. Returns `None` on failure (after
 /// `open_named_tmpfd` reported the error). The C version's separate
 /// `fdopen` failure path is gone: wrapping an already-open fd in a
 /// `std::fs::File` cannot fail.
 ///
+/// Replaces the c2rust `name: *mut *mut c_char` out-parameter, whose
+/// `xmalloc`'d name every caller had to `free`.
+///
 /// # Safety
-/// `name` must be non-null and valid for writes; the caller takes ownership
-/// of `*name`.
+/// Always safe in practice; `unsafe` only for the libc temp-file calls.
 pub unsafe fn get_tmpfile(
     ctx: &crate::execctx::ExecContext,
-    name: *mut *mut c_char,
-) -> Option<std::fs::File> {
-    let name = name.as_mut().expect("get_tmpfile: name must be non-null");
-
+) -> Option<(std::fs::File, ::std::ffi::CString)> {
     let (fd, tmpnm) = open_named_tmpfd(ctx);
-    *name = tmpnm;
     if fd < 0 {
+        // `open_named_tmpfd` already reported the error; the name is null.
         return None;
     }
-    // SAFETY: `open_named_tmpfd` hands back exclusive ownership of an open
-    // fd; the `File` now owns it and closes it on drop.
-    Some(<std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd))
+    // Take an owned copy of the `xmalloc`'d name and release the original
+    // right away, so no raw char pointer outlives this call.
+    let name = ::core::ffi::CStr::from_ptr(tmpnm).to_owned();
+    free(tmpnm.cast());
+    // `open_named_tmpfd` hands back exclusive ownership of an open fd; the
+    // `File` now owns it and closes it on drop.
+    Some((
+        <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd),
+        name,
+    ))
 }
 
 #[cfg(test)]
@@ -899,8 +894,7 @@ mod bufio_tests {
         let mut f = tempfile_for_test();
         let data = b"raw fd round trip";
         unsafe {
-            let n = writebuf(f.as_raw_fd(), data.as_ptr().cast(), data.len());
-            assert_eq!(n, data.len() as isize);
+            writebuf(f.as_raw_fd(), data).expect("writebuf");
             f.rewind().expect("rewind");
             let mut buf = [0u8; 64];
             let n = readbuf(f.as_raw_fd(), &mut buf).expect("readbuf");
@@ -983,9 +977,67 @@ mod bufio_tests {
             .expect("open wo");
         let mut buf = [0u8; 4];
         unsafe {
-            assert_eq!(writebuf(rd.as_raw_fd(), buf.as_ptr().cast(), buf.len()), -1);
+            assert!(writebuf(rd.as_raw_fd(), &buf).is_err());
             assert!(readbuf(wr.as_raw_fd(), &mut buf).is_err());
         }
+    }
+
+    /// The pre-cleanup raw-pointer `writebuf`, kept verbatim as a test oracle.
+    unsafe fn writebuf_unsafe_oracle(
+        fd: i32,
+        buffer: *const ::core::ffi::c_void,
+        len: usize,
+    ) -> isize {
+        use std::io::Write;
+        let bytes = ::core::slice::from_raw_parts(buffer as *const u8, len);
+        // Borrow the fd as a File without taking ownership.
+        let mut f = ::core::mem::ManuallyDrop::new(
+            <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd),
+        );
+        match f.write_all(bytes) {
+            Ok(()) => len as isize,
+            Err(_) => -1,
+        }
+    }
+
+    /// The slice-based `writebuf` writes the same bytes and reports the same
+    /// success/failure as the raw-pointer oracle.
+    #[test]
+    fn writebuf_matches_unsafe_oracle() {
+        use std::io::{Read, Seek};
+        let data: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+        for len in [0usize, 1, 7, 60, 999, 5000] {
+            let mut new_f = tempfile_for_test();
+            let mut old_f = tempfile_for_test();
+            // SAFETY: both files are open for the whole call; `data` is valid
+            // for `len` reads.
+            let (new, old) = unsafe {
+                (
+                    writebuf(new_f.as_raw_fd(), &data[..len]),
+                    writebuf_unsafe_oracle(old_f.as_raw_fd(), data.as_ptr().cast(), len),
+                )
+            };
+            let new = new.map_or(-1, |()| isize::try_from(len).expect("fits"));
+            assert_eq!(new, old, "len {len}");
+            let mut new_out = Vec::new();
+            let mut old_out = Vec::new();
+            new_f.rewind().expect("rewind");
+            old_f.rewind().expect("rewind");
+            new_f.read_to_end(&mut new_out).expect("read");
+            old_f.read_to_end(&mut old_out).expect("read");
+            assert_eq!(new_out, old_out, "len {len}");
+        }
+        let rd = std::fs::File::open("/dev/null").expect("open ro");
+        let buf = [1u8; 4];
+        // SAFETY: `rd` is open; `buf` is valid for 4 reads.
+        let (new, old) = unsafe {
+            (
+                writebuf(rd.as_raw_fd(), &buf).is_err(),
+                writebuf_unsafe_oracle(rd.as_raw_fd(), buf.as_ptr().cast(), buf.len()),
+            )
+        };
+        assert!(new);
+        assert_eq!(old, -1);
     }
 
     fn tempfile_for_test() -> std::fs::File {
@@ -1112,27 +1164,67 @@ mod tmpfile_tests {
     fn get_tmpfile_round_trips_and_names_the_file() {
         use std::io::{Read, Seek, Write};
         let ctx = crate::execctx::ExecContext::default();
-        let mut name: *mut c_char = null_mut();
-        unsafe {
-            let mut fp = get_tmpfile(&ctx, &mut name).expect("get_tmpfile returned no file");
-            assert!(!name.is_null(), "get_tmpfile left the name unset");
+        let (mut fp, name) = unsafe { get_tmpfile(&ctx) }.expect("get_tmpfile returned no file");
+        assert!(
+            !name.as_bytes().is_empty(),
+            "get_tmpfile left the name empty"
+        );
 
-            let data = b"crap-coverage-probe\n";
-            fp.write_all(data).expect("write to temp file");
-            fp.rewind().expect("rewind temp file");
+        let data = b"crap-coverage-probe\n";
+        fp.write_all(data).expect("write to temp file");
+        fp.rewind().expect("rewind temp file");
 
-            let mut buf = [0u8; 32];
-            fp.read_exact(&mut buf[..data.len()]).expect("read back");
-            assert_eq!(&buf[..data.len()], data);
+        let mut buf = [0u8; 32];
+        fp.read_exact(&mut buf[..data.len()]).expect("read back");
+        assert_eq!(&buf[..data.len()], data);
 
-            drop(fp);
-            assert_eq!(
-                libc::unlink(name),
-                0,
-                "temp file should still exist to unlink"
-            );
-            libc::free(name.cast());
+        drop(fp);
+        super::remove_file_retrying(&name).expect("temp file should still exist to unlink");
+    }
+
+    /// The pre-cleanup out-parameter `get_tmpfile`, kept verbatim as a test
+    /// oracle.
+    unsafe fn get_tmpfile_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: *mut *mut c_char,
+    ) -> Option<std::fs::File> {
+        let name = name.as_mut().expect("get_tmpfile: name must be non-null");
+
+        let (fd, tmpnm) = open_named_tmpfd(ctx);
+        *name = tmpnm;
+        if fd < 0 {
+            return None;
         }
+        Some(<std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd))
+    }
+
+    /// The owned-name `get_tmpfile` and the out-parameter oracle both create
+    /// a fresh file from the same `<tmpdir>/GmXXXXXX` template: same name
+    /// shape, distinct files, both writable and still present on disk.
+    #[test]
+    fn get_tmpfile_matches_unsafe_oracle() {
+        use std::io::Write;
+        let ctx = crate::execctx::ExecContext::default();
+        let template = super::get_tmptemplate(&ctx).into_bytes();
+        let prefix = &template[..template.len() - b"XXXXXX".len()];
+
+        let (mut new_fp, new_name) = unsafe { get_tmpfile(&ctx) }.expect("safe version");
+        let mut raw: *mut c_char = null_mut();
+        let mut old_fp = unsafe { get_tmpfile_unsafe_oracle(&ctx, &mut raw) }.expect("oracle");
+        assert!(!raw.is_null());
+        let old_name = unsafe { ::core::ffi::CStr::from_ptr(raw) }.to_owned();
+        unsafe { libc::free(raw.cast()) };
+
+        for (fp, name) in [(&mut new_fp, &new_name), (&mut old_fp, &old_name)] {
+            let bytes = name.as_bytes();
+            assert_eq!(bytes.len(), template.len(), "{name:?}");
+            assert!(bytes.starts_with(prefix), "{name:?} vs {prefix:?}");
+            fp.write_all(b"x").expect("writable");
+        }
+        assert_ne!(new_name, old_name);
+        drop((new_fp, old_fp));
+        super::remove_file_retrying(&new_name).expect("safe file exists");
+        super::remove_file_retrying(&old_name).expect("oracle file exists");
     }
 
     // The anonymous path takes the `os_anontmp` / unlink-immediately branch and
@@ -1145,6 +1237,61 @@ mod tmpfile_tests {
             assert!(fd >= 0, "anonymous open_anon_tmpfd failed: {fd}");
             libc::close(fd);
         }
+    }
+
+    /// The pre-cleanup body of `unlink_c`, kept verbatim as a differential
+    /// oracle for the rewrite on top of `remove_file_retrying`/`set_errno`.
+    unsafe fn unlink_c_unsafe_oracle(name: *const ::core::ffi::c_char) -> i32 {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(target_os = "wasi")]
+        use std::os::wasi::ffi::OsStrExt;
+        let os = ::std::ffi::OsStr::from_bytes(::core::ffi::CStr::from_ptr(name).to_bytes());
+        loop {
+            match ::std::fs::remove_file(os) {
+                Ok(()) => return 0,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    *libc::__errno_location() = e.raw_os_error().unwrap_or(0);
+                    return -1;
+                }
+            }
+        }
+    }
+
+    // `unlink_c` and its preserved oracle agree on return value, errno and
+    // file-system effect for: a live file, a missing file (ENOENT), a
+    // directory (EISDIR/EPERM), and a path under a non-directory (ENOTDIR).
+    #[test]
+    fn unlink_c_matches_unsafe_oracle() {
+        let dir = std::env::temp_dir().join(format!("unlink_c_oracle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("subdir")).unwrap();
+        let file = dir.join("file");
+        let cpath =
+            |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        let run = |f: unsafe fn(*const ::core::ffi::c_char) -> i32, p: &std::ffi::CStr| unsafe {
+            *libc::__errno_location() = 0;
+            let r = f(p.as_ptr());
+            (r, *libc::__errno_location())
+        };
+        let cases = [
+            file.clone(),
+            dir.join("missing"),
+            dir.join("subdir"),
+            file.join("child"),
+        ];
+        for case in &cases {
+            let c = cpath(case);
+            std::fs::write(&file, b"x").unwrap();
+            let new = run(super::unlink_c, &c);
+            let new_exists = case.exists();
+            std::fs::write(&file, b"x").unwrap();
+            let old = run(unlink_c_unsafe_oracle, &c);
+            assert_eq!(new, old, "{case:?}");
+            assert_eq!(new_exists, case.exists(), "{case:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // `remove_file_retrying` unlinks an existing file and, on a missing one,

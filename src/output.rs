@@ -460,7 +460,7 @@ pub unsafe fn output_dump(ctx: &ExecContext, out: *mut output) {
     if !out_not_empty && !err_not_empty {
         return;
     }
-    if osync_acquire(ctx) == 0 {
+    if !osync_acquire(ctx) {
         msg::error(
             ctx,
             None,
@@ -569,16 +569,15 @@ pub unsafe fn output_start(ctx: &ExecContext) {
 /// # Safety
 /// `msg` must be null or a valid NUL-terminated string.
 pub unsafe fn outputs(ctx: &ExecContext, is_err: i32, msg: *const ::core::ffi::c_char) {
-    if msg.is_null() || *msg as i32 == 0 {
+    if msg.is_null() {
+        return;
+    }
+    let msg = ::core::ffi::CStr::from_ptr(msg);
+    if msg.is_empty() {
         return;
     }
     output_start(ctx);
-    _outputs(
-        ctx,
-        output_context().as_mut(),
-        is_err != 0,
-        ::core::ffi::CStr::from_ptr(msg),
-    );
+    _outputs(ctx, output_context().as_mut(), is_err != 0, msg);
 }
 // The former shared, growing printer buffer (`static mut fmtbuf` and its
 // `get_buffer` accessor) is gone: each printer builds its line in an owned
@@ -796,7 +795,7 @@ pub unsafe fn message(
     vformat_into(&mut out, fmt, args);
     out.push(b'\n');
     out.push(0);
-    outputs(ctx, 0, out.as_ptr() as *const ::core::ffi::c_char);
+    outputs(ctx, 0, out.as_ptr().cast());
 }
 
 /// printf-subset error to stderr with a file:line or program prefix.
@@ -863,7 +862,7 @@ pub unsafe fn fatal_err(
     vformat_into(&mut out, fmt, args);
     out.extend_from_slice(b".  Stop.\n");
     out.push(0);
-    outputs(ctx, 1, out.as_ptr() as *const ::core::ffi::c_char);
+    outputs(ctx, 1, out.as_ptr().cast());
     crate::entry::die_cleanup(ctx, MAKE_FAILURE);
     crate::build_result::BuildError::Failure
 }
@@ -887,14 +886,25 @@ pub unsafe fn perror_with_name(
     str: *const ::core::ffi::c_char,
     name: *const ::core::ffi::c_char,
 ) {
-    let err: *const ::core::ffi::c_char = strerror(*__errno_location());
+    let err = last_errno_text();
     error(
         ctx,
         null::<Floc>(),
         0,
         c"%s%s: %s".as_ptr(),
-        &[FmtArg::Str(str), FmtArg::Str(name), FmtArg::Str(err)],
+        &[
+            FmtArg::Str(str),
+            FmtArg::Str(name),
+            FmtArg::Str(err.as_ptr()),
+        ],
     );
+}
+
+/// The C `strerror(errno)` text for the calling thread's current `errno`.
+fn last_errno_text() -> ::std::ffi::CString {
+    let text = crate::misc::strerror_text(&::std::io::Error::last_os_error());
+    // `strerror` text never contains a NUL byte.
+    ::std::ffi::CString::new(text).unwrap_or_default()
 }
 /// Non-diverging counterpart to [`pfatal_with_name`]: same message, but
 /// returns the fatal condition as a [`crate::build_result::BuildError`]
@@ -992,11 +1002,7 @@ pub mod msg {
         bytes.push(0);
         // SAFETY: `outputs` reads up to the trailing NUL we just appended.
         unsafe {
-            outputs(
-                ctx,
-                if is_err { 1 } else { 0 },
-                bytes.as_ptr() as *const ::core::ffi::c_char,
-            );
+            outputs(ctx, i32::from(is_err), bytes.as_ptr().cast());
         }
     }
 
@@ -1158,6 +1164,31 @@ mod fatal_err_tests {
         assert!(!ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
 
         let e = unsafe { pfatal_with_name_err(&ctx, c"probe".as_ptr()) };
+
+        assert_eq!(e, crate::build_result::BuildError::Failure);
+        assert!(ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// [`fatal_err`] itself, with a file location and format arguments,
+    /// returns `BuildError::Failure` and marks the context dying.
+    #[test]
+    fn fatal_err_with_location_returns_failure_and_marks_dying() {
+        let ctx = ExecContext::default();
+        let loc = Floc {
+            filenm: Some(c"Makefile"),
+            lineno: 4,
+            offset: 1,
+        };
+
+        let e = unsafe {
+            fatal_err(
+                &ctx,
+                &loc,
+                0,
+                c"%s %d".as_ptr(),
+                &[FmtArg::Str(c"probe".as_ptr()), FmtArg::Int(7)],
+            )
+        };
 
         assert_eq!(e, crate::build_result::BuildError::Failure);
         assert!(ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
@@ -1518,6 +1549,70 @@ mod outputs_tests {
         }
     }
 
+    /// The pre-cleanup `outputs` body, kept verbatim as a differential oracle.
+    unsafe fn outputs_entry_unsafe_oracle(
+        ctx: &ExecContext,
+        is_err: i32,
+        msg: *const ::core::ffi::c_char,
+    ) {
+        use super::{output_context, output_start};
+        if msg.is_null() || *msg as i32 == 0 {
+            return;
+        }
+        output_start(ctx);
+        _outputs(
+            ctx,
+            output_context().as_mut(),
+            is_err != 0,
+            ::core::ffi::CStr::from_ptr(msg),
+        );
+    }
+
+    /// `outputs` and its preserved oracle agree on every guard case: both
+    /// skip null and empty messages, and both route a non-empty one to the
+    /// active sync descriptor for the selected stream.
+    #[test]
+    fn outputs_matches_entry_unsafe_oracle() {
+        type Entry = unsafe fn(&ExecContext, i32, *const ::core::ffi::c_char);
+        let ctx = crate::entry::install_default_exec_context_for_test();
+        let msgs: [*const ::core::ffi::c_char; 4] = [
+            ::core::ptr::null(),
+            c"".as_ptr(),
+            c"x\n".as_ptr(),
+            c"line one\nline two\n".as_ptr(),
+        ];
+        let run = |f: Entry, tag: &str, is_err: i32, msg| {
+            let out_path = temp_path(&format!("{tag}o"));
+            let err_path = temp_path(&format!("{tag}e"));
+            let mut o = unsafe { sync_output(open_temp_fd(&out_path), open_temp_fd(&err_path)) };
+            let prev = super::output_context();
+            super::set_output_context(&raw mut o);
+            unsafe { f(ctx, is_err, msg) };
+            super::set_output_context(prev);
+            unsafe {
+                libc::close(o.out);
+                libc::close(o.err);
+            }
+            let got = (read_all(&out_path), read_all(&err_path));
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
+            got
+        };
+        for msg in msgs {
+            for is_err in [0, 1] {
+                assert_eq!(
+                    run(super::outputs, "eos", is_err, msg),
+                    run(outputs_entry_unsafe_oracle, "eoo", is_err, msg),
+                );
+            }
+        }
+        assert_eq!(
+            run(super::outputs, "eon", 1, c"x\n".as_ptr()),
+            (String::new(), "x\n".to_string()),
+            "a non-empty message reaches the selected sync descriptor"
+        );
+    }
+
     /// The sticky stdout errno keeps the first recorded error, like libc's
     /// `ferror` flag: a later failure must not overwrite it. One test owns
     /// the process-global so orderings can't race.
@@ -1763,7 +1858,6 @@ mod outputs_tests {
             if out.syncout() as i32 != 0 {
                 let fd: i32 = if is_err { out.err } else { out.out };
                 if fd != OUTPUT_NONE {
-                    let len: crate::ffi_types::size_t = bytes.len() as crate::ffi_types::size_t;
                     unsafe {
                         let mut r: i32;
                         loop {
@@ -1772,11 +1866,7 @@ mod outputs_tests {
                                 break;
                             }
                         }
-                        crate::misc::writebuf(
-                            fd,
-                            bytes.as_ptr() as *const ::core::ffi::c_void,
-                            len,
-                        );
+                        let _ = crate::misc::writebuf(fd, bytes);
                     }
                 }
             }
@@ -1993,7 +2083,7 @@ mod output_dump_unsafe_oracle {
             ((*out).err != OUTPUT_NONE && lseek((*out).err, 0, SEEK_END) > 0) as i32;
         if outfd_not_empty != 0 || errfd_not_empty != 0 {
             let mut traced: i32 = 0;
-            if osync_acquire(ctx) == 0 {
+            if !osync_acquire(ctx) {
                 error(
                     ctx,
                     null::<Floc>(),
@@ -2166,6 +2256,63 @@ mod push_cstr_unsafe_oracle {
             unsafe { push_cstr(&mut oracle, p) };
 
             assert_eq!(safe, oracle, "mismatch for input {s:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod perror_with_name_unsafe_oracle {
+    //! `perror_with_name` now reads `errno` through `io::Error::last_os_error`
+    //! instead of a raw `strerror(*__errno_location())`. This keeps the
+    //! verbatim c2rust body as an oracle and checks the errno text both paths
+    //! hand to `error` is identical for every errno value (AGENTS rule 3).
+    use {
+        super::{FmtArg, error},
+        crate::{execctx::ExecContext, floc::Floc},
+        ::core::{ffi::CStr, ptr::null},
+        libc::{__errno_location, strerror},
+    };
+
+    /// Original c2rust implementation, preserved verbatim.
+    unsafe fn perror_with_name_unsafe_oracle(
+        ctx: &ExecContext,
+        str: *const ::core::ffi::c_char,
+        name: *const ::core::ffi::c_char,
+    ) {
+        let err: *const ::core::ffi::c_char = strerror(*__errno_location());
+        error(
+            ctx,
+            null::<Floc>(),
+            0,
+            c"%s%s: %s".as_ptr(),
+            &[FmtArg::Str(str), FmtArg::Str(name), FmtArg::Str(err)],
+        );
+    }
+
+    #[test]
+    fn errno_text_matches_oracle() {
+        for code in 0..=134 {
+            // SAFETY: `__errno_location` points at this thread's errno, and
+            // `strerror` returns a valid NUL-terminated string.
+            let want = unsafe {
+                *__errno_location() = code;
+                CStr::from_ptr(strerror(*__errno_location())).to_owned()
+            };
+            // SAFETY: as above.
+            unsafe { *__errno_location() = code };
+            assert_eq!(super::last_errno_text(), want, "errno {code}");
+        }
+    }
+
+    #[test]
+    fn both_report_without_crashing() {
+        let ctx = ExecContext::default();
+        // SAFETY: all strings are NUL-terminated literals; errno is ours.
+        unsafe {
+            *__errno_location() = libc::ENOENT;
+            super::perror_with_name(&ctx, c"unlink: ".as_ptr(), c"nofile".as_ptr());
+            *__errno_location() = libc::ENOENT;
+            perror_with_name_unsafe_oracle(&ctx, c"unlink: ".as_ptr(), c"nofile".as_ptr());
         }
     }
 }

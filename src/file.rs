@@ -334,7 +334,7 @@ pub use crate::recipe::Commands;
 use crate::{
     commands::{print_commands, set_file_variables},
     entry::{MAP_DIRSEP, db_level, second_expansion, stopchar_map, with_options},
-    expand::{expand_string_buf, expand_string_for_file},
+    expand::{expand_string_buf, expand_string_for_file, variable_buffer_byte},
     floc::Floc,
     output::{FmtArg, error, fatal_err, perror_with_name},
     read::parse_file_seq,
@@ -1303,47 +1303,50 @@ pub unsafe fn remove_intermediates(ctx: &crate::execctx::ExecContext, sig: i32) 
 /// before a `|`; the order-only ones after it are tagged `ignore_mtime`.
 /// `.WAIT` markers are recognised in both halves.
 ///
-/// # Safety
-///
-/// `p` must point at a live, NUL-terminated, writable buffer.
-pub unsafe fn split_prereqs(
+/// `list` is read up to its first NUL, if it has one, so a NUL-terminated
+/// expansion can be passed as is.
+pub fn split_prereqs(
     ctx: &crate::execctx::ExecContext,
-    mut p: *mut ::core::ffi::c_char,
+    list: &[u8],
 ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
     /// Recognise `.WAIT` pseudo-prerequisites.
     const PARSEFS_WAIT: i32 = 0x40;
-    let size = ::core::mem::size_of::<dep>();
-    let null = ::core::ptr::null::<::core::ffi::c_char>();
+    // The parser walks a NUL-terminated, writable C string; give it its own.
+    let mut buf: Vec<u8> = list.iter().copied().chain(::core::iter::once(0)).collect();
 
-    let names = parse_file_seq(
-        ctx,
-        &raw mut p,
-        size,
-        crate::entry::MAP_PIPE,
-        null,
-        PARSEFS_WAIT,
-    )?;
-    let mut deps: Vec<DepNode> = names
-        .into_iter()
-        .map(|n| dep_node_from_name(n.name, n.wait, false))
-        .collect();
-
-    // `p` now rests on the `|` separating the order-only prerequisites, or on
-    // the terminating NUL when there are none.
-    if p.as_ref().is_some_and(|&c| c != 0) {
-        p = p.add(1);
-        let order_only = parse_file_seq(
-            ctx,
-            &raw mut p,
-            size,
-            crate::entry::MAP_NUL,
-            null,
-            PARSEFS_WAIT,
-        )?;
-        deps.extend(order_only.into_iter().map(|n| DepNode {
-            ignore_mtime: true,
+    let mut deps: Vec<DepNode> = Vec::new();
+    let mut start = 0;
+    // Normal prerequisites stop at a `|` (MAP_PIPE); the order-only ones after
+    // it run to the terminating NUL (MAP_NUL).
+    for (stopmap, order_only) in [
+        (crate::entry::MAP_PIPE, false),
+        (crate::entry::MAP_NUL, true),
+    ] {
+        let base = buf.as_mut_ptr();
+        let mut p = buf[start..].as_mut_ptr().cast::<::core::ffi::c_char>();
+        // SAFETY: `p` points into `buf`, which is writable and NUL-terminated;
+        // the parser only advances `p` within it, stopping at the NUL.
+        let names = unsafe {
+            parse_file_seq(
+                ctx,
+                &raw mut p,
+                ::core::mem::size_of::<dep>(),
+                stopmap,
+                ::core::ptr::null(),
+                PARSEFS_WAIT,
+            )
+        }?;
+        deps.extend(names.into_iter().map(|n| DepNode {
+            ignore_mtime: order_only,
             ..dep_node_from_name(n.name, n.wait, false)
         }));
+        // `p` now rests on the `|` separating the order-only prerequisites, or
+        // on the terminating NUL when there are none.
+        let stop = p.addr() - base.addr();
+        if buf[stop] == 0 {
+            break;
+        }
+        start = stop + 1;
     }
     Ok(deps)
 }
@@ -1507,9 +1510,9 @@ pub unsafe fn expand_deps(
         // via the FileId form of `expand_string_for_file`.
         let mut name_c = name_bytes.clone();
         name_c.push(0);
-        let mut expanded = expand_string_for_file(ctx, &name_c, f)?;
+        let expanded = expand_string_for_file(ctx, &name_c, f)?;
 
-        let mut new = split_prereqs(ctx, expanded.as_mut_ptr().cast::<::core::ffi::c_char>())?;
+        let mut new = split_prereqs(ctx, &expanded)?;
         changed_dep = true;
         if new.is_empty() {
             continue;
@@ -1678,30 +1681,39 @@ pub unsafe fn snap_file(
 /// [`expand_extra_prereqs`] used by the per-target path in [`snap_file`], where
 /// the value lives on the [`FileNode`] (`Vec<TargetVariable>`) rather than behind
 /// a legacy `variable`.
-unsafe fn expand_extra_prereqs_value(
+fn expand_extra_prereqs_value(
     ctx: &crate::execctx::ExecContext,
     value: &[u8],
 ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
-    let mut value_c: Vec<u8> = value.to_vec();
-    value_c.push(0);
+    let value_c: Vec<u8> = value.iter().copied().chain(::core::iter::once(0)).collect();
     // The result is *borrowed*, not owned: `expand_string_buf` with a null
     // `buf` writes into `ctx.variable_buffer` and hands back a cursor into it,
     // exactly as the C `variable_expand` returns the shared `variable_buffer`
     // and leaves ownership with the caller's context. The `allocated_*`
     // wrappers are the ones that swap the buffer out and transfer ownership.
-    let expanded = expand_string_buf(
-        ctx,
-        ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        value_c.as_ptr().cast::<::core::ffi::c_char>(),
-        usize::MAX,
-    )?;
-    let mut prereqs = split_prereqs(ctx, expanded)?;
+    // SAFETY: `value_c` is a live NUL-terminated copy of `value`, so it does
+    // not alias the variable buffer the expansion writes into.
+    let cursor = unsafe {
+        expand_string_buf(
+            ctx,
+            ::core::ptr::null_mut(),
+            value_c.as_ptr().cast(),
+            usize::MAX,
+        )
+    }?;
+    // Read the NUL-terminated expansion back through the bounds-checked
+    // buffer accessor rather than dereferencing the cursor.
+    let start = cursor.addr() - ctx.variable_buffer.ptr().addr();
+    let expanded: Vec<u8> = (start..)
+        .map(|off| u8::from_ne_bytes(variable_buffer_byte(ctx, off).to_ne_bytes()))
+        .take_while(|&b| b != 0)
+        .collect();
+    let mut prereqs = split_prereqs(ctx, &expanded)?;
     // Resolve each prerequisite to a target and flag it so automatic variables
     // are ignored when it is evaluated.
-    for d in prereqs.iter_mut() {
-        let name_bytes = d.name.clone().into_bytes();
-        let fid = lookup_file(ctx, &name_bytes).unwrap_or_else(|| enter_file(ctx, &name_bytes));
-        d.file = Some(fid);
+    for d in &mut prereqs {
+        let name = d.name.as_bytes();
+        d.file = Some(lookup_file(ctx, name).unwrap_or_else(|| enter_file(ctx, name)));
         d.ignore_automatic_vars = true;
     }
     Ok(prereqs)
@@ -2354,11 +2366,9 @@ fn format_prereqs(deps: &[DepNode]) -> Vec<u8> {
 pub fn print_prereqs(deps: &[DepNode]) {
     crate::output::trace_out(&format_prereqs(deps));
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn print_file(ctx: &crate::execctx::ExecContext, fid: FileId) {
+/// Print the `make -p` database entry for `fid`: the head node followed by
+/// each of its inline double-colon entries. An unknown `fid` prints nothing.
+pub fn print_file(ctx: &crate::execctx::ExecContext, fid: FileId) {
     let Some(node) = ctx.filenodes.get(fid) else {
         return;
     };
@@ -2379,7 +2389,7 @@ pub unsafe fn print_file(ctx: &crate::execctx::ExecContext, fid: FileId) {
 /// used for the per-target/per-file variable dumps (inline double-colon entries
 /// share the head's identity). `has_double_colon` controls the `::`/`:` after
 /// the target name.
-unsafe fn print_file_node(
+fn print_file_node(
     ctx: &crate::execctx::ExecContext,
     fid: FileId,
     f: &FileNode,
@@ -2390,12 +2400,15 @@ unsafe fn print_file_node(
     }
     crate::output::trace_out(b"\n");
     if let Some(recipe) = f.recipe.as_ref() {
-        if recipe.recipe_prefix as i32 != crate::entry::opt_cmd_prefix(ctx) as i32 {
+        let prefix = recipe.recipe_prefix;
+        // Compared as C `int`s, exactly as before: on a signed-`char` target a
+        // prefix byte >= 0x80 never equals the stored option and is re-printed.
+        if i32::from(prefix) != i32::from(crate::entry::opt_cmd_prefix(ctx)) {
             crate::output::trace_out(b".RECIPEPREFIX = ");
-            let new_prefix = recipe.recipe_prefix as ::core::ffi::c_char;
+            let new_prefix = ::core::ffi::c_char::from_ne_bytes([prefix]);
             with_options(ctx, |o| o.cmd_prefix.set(new_prefix));
-            if new_prefix as i32 != RECIPEPREFIX_DEFAULT {
-                crate::output::trace_out(&[new_prefix as u8]);
+            if i32::from(new_prefix) != RECIPEPREFIX_DEFAULT {
+                crate::output::trace_out(&[prefix]);
             }
             crate::output::trace_out(b"\n");
         }
@@ -2482,9 +2495,10 @@ unsafe fn print_file_node(
                 crate::output::trace_out(b"#  Successfully updated.\n");
             }
             UpdateStatus::Question => {
-                if crate::entry::opt_question(ctx) {} else {
-                    panic!("assertion failed: question_flag");
-                };
+                assert!(
+                    crate::entry::opt_question(ctx),
+                    "assertion failed: question_flag"
+                );
                 crate::output::trace_out(b"#  Needs to be updated (-q is set).\n");
             }
             _ => {}
@@ -2631,6 +2645,41 @@ pub const FILE_TIMESTAMP_HI_RES: i32 = 1;
 #[cfg(test)]
 mod tests {
     use {super::*, crate::entry::initialize_stopchar_map, std::sync::Mutex};
+
+    /// `print_file` adopts a recipe's non-default `.RECIPEPREFIX` into the
+    /// `cmd_prefix` option (as the C `print_file` did) and ignores unknown ids.
+    #[test]
+    fn print_file_adopts_recipe_prefix() {
+        let ctx = crate::execctx::ExecContext::default();
+        let fid = enter_file(&ctx, b"pf-target");
+        {
+            let node = ctx.filenodes.get(fid).expect("entered file exists");
+            let mut n = node.lock().expect("file node lock poisoned");
+            n.recipe = Some(crate::recipe::Recipe {
+                recipe_prefix: b'>',
+                ..Default::default()
+            });
+            let entry = n.clone();
+            n.double_colon.push(entry);
+        }
+        assert_eq!(
+            i32::from(crate::entry::opt_cmd_prefix(&ctx)),
+            i32::from(b'\t')
+        );
+        print_file(&ctx, fid);
+        assert_eq!(
+            i32::from(crate::entry::opt_cmd_prefix(&ctx)),
+            i32::from(b'>')
+        );
+
+        // A context whose arena never saw `fid`: nothing is printed or adopted.
+        let empty = crate::execctx::ExecContext::default();
+        print_file(&empty, fid);
+        assert_eq!(
+            i32::from(crate::entry::opt_cmd_prefix(&empty)),
+            i32::from(b'\t')
+        );
+    }
 
     /// The previous `print_prereqs` body, verbatim except that `print_one`
     /// appends to a buffer instead of calling `trace_parts` (and the final
@@ -3134,16 +3183,14 @@ mod tests {
                 .collect()
         };
         let run = |input: &[u8], oracle: bool| {
-            let mut buf = input.to_vec();
-            buf.push(0);
-            let p = buf.as_mut_ptr().cast::<::core::ffi::c_char>();
-            // SAFETY: `buf` is a live, NUL-terminated, writable buffer.
-            let res = unsafe {
-                if oracle {
-                    split_prereqs_unsafe_oracle(&ctx, p)
-                } else {
-                    split_prereqs(&ctx, p)
-                }
+            let res = if oracle {
+                let mut buf = input.to_vec();
+                buf.push(0);
+                let p = buf.as_mut_ptr().cast::<::core::ffi::c_char>();
+                // SAFETY: `buf` is a live, NUL-terminated, writable buffer.
+                unsafe { split_prereqs_unsafe_oracle(&ctx, p) }
+            } else {
+                split_prereqs(&ctx, input)
             };
             summarize(res.expect("prerequisite list parses"))
         };
@@ -3155,10 +3202,15 @@ mod tests {
             b"| oo1 oo2",
             b"a .WAIT b | c .WAIT d",
             b"  x\ty  |  ",
+            b"a | b | c",
+            b"|",
         ];
         for input in inputs {
             assert_eq!(run(input, false), run(input, true), "input {input:?}");
         }
+        // A trailing NUL (as from a NUL-terminated expansion) ends the list.
+        assert_eq!(run(b"a | b\0", false), run(b"a | b", true));
+        assert_eq!(run(b"a\0b", false), run(b"a", true));
 
         let s = |n: &str, oo: bool, w: bool| (n.to_owned(), oo, w);
         assert_eq!(
@@ -3169,6 +3221,89 @@ mod tests {
                 s("c", true, false),
             ]
         );
+    }
+
+    /// Verbatim pre-cleanup `expand_extra_prereqs_value`, kept as the
+    /// differential oracle; it splits through the preserved pointer-based
+    /// `split_prereqs_unsafe_oracle`, as `split_prereqs` then took a pointer.
+    unsafe fn expand_extra_prereqs_value_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        value: &[u8],
+    ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
+        let mut value_c: Vec<u8> = value.to_vec();
+        value_c.push(0);
+        let expanded = expand_string_buf(
+            ctx,
+            ::core::ptr::null_mut::<::core::ffi::c_char>(),
+            value_c.as_ptr().cast::<::core::ffi::c_char>(),
+            usize::MAX,
+        )?;
+        let mut prereqs = split_prereqs_unsafe_oracle(ctx, expanded)?;
+        for d in prereqs.iter_mut() {
+            let name_bytes = d.name.clone().into_bytes();
+            let fid = lookup_file(ctx, &name_bytes).unwrap_or_else(|| enter_file(ctx, &name_bytes));
+            d.file = Some(fid);
+            d.ignore_automatic_vars = true;
+        }
+        Ok(prereqs)
+    }
+
+    /// `expand_extra_prereqs_value` expands, splits, and resolves each word to
+    /// a file flagged `ignore_automatic_vars`, agreeing with the preserved
+    /// pre-cleanup oracle.
+    #[test]
+    fn expand_extra_prereqs_value_matches_unsafe_oracle() {
+        let _g = FILE_GRAPH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _b = crate::expand::VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: test-only table setup on a fresh context, as in
+        // `expand_extra_prereqs_resolves_each_word`.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+        }
+        let summarize = |deps: Vec<DepNode>| -> Vec<(String, Option<FileId>, bool, bool, bool)> {
+            deps.into_iter()
+                .map(|d| {
+                    (
+                        d.name,
+                        d.file,
+                        d.ignore_mtime,
+                        d.wait_here,
+                        d.ignore_automatic_vars,
+                    )
+                })
+                .collect()
+        };
+        let inputs: &[&[u8]] = &[
+            b"",
+            b"extra_a extra_b",
+            b"extra_a | extra_oo",
+            b"$$extra_dollar",
+            b"$(EXTRA_PREREQS_UNDEFINED_PROBE) extra_c",
+            b"extra_a .WAIT extra_d",
+        ];
+        for input in inputs {
+            let new = summarize(expand_extra_prereqs_value(&ctx, input).expect("expands"));
+            // SAFETY: the oracle only reads `input` through its own
+            // NUL-terminated copy.
+            let old = summarize(
+                unsafe { expand_extra_prereqs_value_unsafe_oracle(&ctx, input) }.expect("expands"),
+            );
+            assert_eq!(new, old, "input {input:?}");
+        }
+
+        let deps = expand_extra_prereqs_value(&ctx, b"extra_e | extra_f").expect("expands");
+        assert_eq!(deps.len(), 2);
+        assert!(deps.iter().all(|d| d.ignore_automatic_vars));
+        assert!(!deps[0].ignore_mtime && deps[1].ignore_mtime);
+        assert_eq!(deps[0].file, lookup_file(&ctx, b"extra_e"));
+        assert!(deps[0].file.is_some());
+        let dollar = expand_extra_prereqs_value(&ctx, b"$$x").expect("expands");
+        assert_eq!(dollar[0].name, "$x");
     }
 
     /// `enter_prereqs([], _)` is a no-op returning an empty list.
