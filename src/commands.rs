@@ -587,7 +587,7 @@ pub unsafe extern "C" fn fatal_error_signal(sig: i32) {
         for &(child, _, _) in &chain {
             // Same boundary as the reaps below: this is a kernel-invoked
             // signal handler with no Rust frame to carry a `Result`.
-            crate::entry::with_exec_context(|live_ctx| delete_child_targets(live_ctx, child))
+            crate::entry::with_exec_context(|live_ctx| delete_child_targets(live_ctx, &mut *child))
                 .unwrap_or_else(|e| exit_on_err(e));
         }
     }
@@ -756,36 +756,26 @@ fn delete_target(
 }
 
 /// Delete the targets of `child` (and everything its rule also makes) if they
-/// might be incompletely built.
-///
-/// # Safety
-///
-/// `child` must be a valid child record.
-pub unsafe fn delete_child_targets(
+/// might be incompletely built. Does nothing if the child's targets were
+/// already deleted or it never started (`pid < 0`).
+pub fn delete_child_targets(
     ctx: &ExecContext,
-    child: *mut Child,
+    child: &mut Child,
 ) -> Result<(), crate::build_result::BuildError> {
-    if (*child).deleted() != 0 || (*child).pid < 0 {
+    if child.deleted() != 0 || child.pid < 0 {
         return Ok(());
     }
-    let cf = (*child).file;
+    let cf = child.file;
     delete_target(ctx, cf, None)?;
     // Each sibling the rule also makes is deleted on behalf of this target.
-    let (cf_name, also) = {
-        match ctx.filenodes.get(cf) {
-            Some(node) => {
-                let g = node.lock().expect("file node poisoned");
-                (g.name.clone(), g.also_make.clone())
-            }
-            None => (Vec::new(), Vec::new()),
-        }
-    };
-    for d in &also {
-        if let Some(did) = d.file {
-            delete_target(ctx, did, Some(&cf_name))?;
-        }
+    let (cf_name, also) = ctx.filenodes.get(cf).map_or_else(Default::default, |node| {
+        let g = node.lock().expect("file node poisoned");
+        (g.name.clone(), g.also_make.clone())
+    });
+    for did in also.iter().filter_map(|d| d.file) {
+        delete_target(ctx, did, Some(&cf_name))?;
     }
-    (*child).set_deleted(1);
+    child.set_deleted(1);
     Ok(())
 }
 
@@ -912,6 +902,114 @@ mod finish_list_unsafe_oracle {
         check(&[b'x', 0x00, 0xff, b' '], 4);
         // Single written byte.
         check(&[b' ', 0xff], 1);
+    }
+}
+
+#[cfg(test)]
+mod delete_child_targets_unsafe_oracle {
+    //! `delete_child_targets` now borrows `&mut Child` instead of taking a raw
+    //! pointer. The verbatim pointer-based version is kept as a differential
+    //! oracle (AGENTS rule 3).
+    use {
+        super::delete_target,
+        crate::{
+            execctx::ExecContext,
+            file::{FileId, enter_file},
+            job::Child,
+            output::output,
+        },
+    };
+
+    /// Verbatim c2rust-era implementation.
+    unsafe fn delete_child_targets(
+        ctx: &ExecContext,
+        child: *mut Child,
+    ) -> Result<(), crate::build_result::BuildError> {
+        if (*child).deleted() != 0 || (*child).pid < 0 {
+            return Ok(());
+        }
+        let cf = (*child).file;
+        delete_target(ctx, cf, None)?;
+        let (cf_name, also) = {
+            match ctx.filenodes.get(cf) {
+                Some(node) => {
+                    let g = node.lock().expect("file node poisoned");
+                    (g.name.clone(), g.also_make.clone())
+                }
+                None => (Vec::new(), Vec::new()),
+            }
+        };
+        for d in &also {
+            if let Some(did) = d.file {
+                delete_target(ctx, did, Some(&cf_name))?;
+            }
+        }
+        (*child).set_deleted(1);
+        Ok(())
+    }
+
+    fn child(file: FileId, pid: libc::pid_t, deleted: u32) -> Child {
+        Child {
+            cmd_name: ::core::ptr::null_mut(),
+            environment: ::core::ptr::null_mut(),
+            output: output {
+                out: 0,
+                err: 0,
+                syncout: 0,
+            },
+            next: ::core::ptr::null_mut(),
+            file,
+            entry: 0,
+            sh_batch_file: ::core::ptr::null_mut(),
+            command_lines: Vec::new(),
+            line_flags: Vec::new(),
+            command_line: 0,
+            command_buf: Vec::new(),
+            command_ptr: ::core::ptr::null_mut(),
+            pid,
+            remote: 0,
+            noerror: 0,
+            good_stdin: 0,
+            deleted,
+            recursive: 0,
+            jobslot: 0,
+            dontcare: 0,
+        }
+    }
+
+    /// Run both versions on identical children and compare the outcome and
+    /// the resulting `deleted` flag.
+    fn check(pid: libc::pid_t, deleted: u32) {
+        let ctx = ExecContext::default();
+        // A target that does not exist on disk: nothing is unlinked or
+        // reported, so only the bookkeeping is observable.
+        let file = enter_file(&ctx, b"delete-child-targets-oracle-no-such-file");
+
+        let mut safe = child(file, pid, deleted);
+        let safe_ok = super::delete_child_targets(&ctx, &mut safe).is_ok();
+
+        let mut oracle = child(file, pid, deleted);
+        // SAFETY: `oracle` is a live, exclusively borrowed local.
+        let oracle_ok = unsafe { delete_child_targets(&ctx, &raw mut oracle) }.is_ok();
+
+        assert_eq!(safe_ok, oracle_ok, "pid={pid} deleted={deleted}");
+        assert_eq!(
+            safe.deleted(),
+            oracle.deleted(),
+            "pid={pid} deleted={deleted}"
+        );
+    }
+
+    #[test]
+    fn differential() {
+        // Started, not yet deleted: marked deleted.
+        check(1, 0);
+        check(0, 0);
+        // Already deleted: untouched.
+        check(1, 1);
+        // Never started: untouched.
+        check(-1, 0);
+        check(-1, 1);
     }
 }
 

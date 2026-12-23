@@ -1085,7 +1085,7 @@ pub unsafe fn reap_children(
                     .store(is_target as i32, Ordering::Relaxed);
             }
             if exit_sig != 0 || ctx.delete_on_error.0.load(Ordering::Relaxed) != 0 {
-                delete_child_targets(ctx, c)?;
+                delete_child_targets(ctx, &mut *c)?;
             }
         } else {
             if child_failed != 0 {
@@ -1115,7 +1115,7 @@ pub unsafe fn reap_children(
                 }
                 if file_update_status_entry(ctx, (*c).file, (*c).entry) as i32 != us_success as i32
                 {
-                    delete_child_targets(ctx, c)?;
+                    delete_child_targets(ctx, &mut *c)?;
                 }
             } else {
                 set_file_update_status_entry(ctx, (*c).file, (*c).entry, us_success);
