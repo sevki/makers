@@ -55,8 +55,29 @@ A rewrite that leaves every count equal still fails. Aim for a concrete net drop
   or restructure so none is needed.
 - Stay within 3 files: do not change a shared function's signature or return type
   if that forces edits to several callers; keep the signature and convert inside.
-- Real C callbacks (signal handlers, function-pointer table entries) keep their
-  `unsafe extern "C" fn` signature; clean the body only.
+
+### `extern "C"`: remove it; document what has to stay
+
+Every `extern "C" fn` this crate defines is a candidate for removal. When you touch
+one (or a function whose pointer is typed `unsafe extern "C" fn(..)`):
+
+1. Find every use: `grep -rn 'name' src/`. If all uses are direct Rust calls, or
+   Rust code taking its address, drop `extern "C"` (and `unsafe` if the body no
+   longer needs it). Retype any `Option<unsafe extern "C" fn(..)>` aliases that
+   only Rust code uses to plain `fn(..)`.
+2. It must stay `extern "C"` only if a C API receives its address: a handler for
+   `sigaction`/`signal`, an `atexit` callback, a callback passed to libc
+   (`qsort`, `glob`, `ftw`, ...), or a function pointer in a struct libc reads.
+   Calling it through a Rust wrapper is not a reason to keep it.
+3. Every `extern "C" fn` that stays gets a `///` doc comment directly above it
+   saying what registers it and why the C ABI is required, e.g. "Registered with
+   `sigaction` for SIGUSR1, so it must be a C-ABI function." Add the comment even
+   to ones you did not otherwise change. A bare `extern "C"` with no comment is a
+   defect.
+4. Do not touch `extern "C" { .. }` import blocks for libc functions; those
+   declare C symbols and are not what this rule is about.
+5. If dropping the ABI would force edits in more than 3 files or raise a counted
+   lint, keep it, document it per step 3, and say so in your final message.
 
 ## Issue tracking and project management
 
