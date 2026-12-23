@@ -1810,29 +1810,18 @@ fn classify_output_sync(value: &[u8]) -> Option<i32> {
         _ => None,
     }
 }
-/// # Safety
-///
-/// Reads the global `FLAGS.output_sync_option` / `FLAGS.sync_mutex` C strings; both must be
-/// null or valid NUL-terminated strings, and this must run single-threaded
-/// during option decoding.
-pub unsafe fn decode_output_sync_flags(
+/// Resolve the `-O`/`--output-sync` argument into `options.output_sync` and
+/// adopt an inherited `--sync-mutex`, if either was given. An unknown
+/// output-sync type is reported as a fatal error and returned.
+pub fn decode_output_sync_flags(
     ctx: &crate::execctx::ExecContext,
     options: &Options,
 ) -> Result<(), crate::build_result::BuildError> {
-    if let Some(opt) = options.output_sync_option.borrow().as_ref() {
-        match classify_output_sync(opt.as_bytes()) {
-            Some(mode) => options.output_sync.set(mode),
-            None => {
-                let c = ::std::ffi::CString::new(opt.as_bytes()).unwrap_or_default();
-                return Err(fatal_err(
-                    ctx,
-                    ::core::ptr::null_mut::<Floc>(),
-                    opt.len() as size_t,
-                    b"unknown output-sync type '%s'\0" as *const u8 as *const ::core::ffi::c_char,
-                    &[FmtArg::Str((c.as_ptr()) as *const ::core::ffi::c_char)],
-                ));
-            }
-        }
+    if let Some(opt) = options.output_sync_option.borrow().as_deref() {
+        let mode = classify_output_sync(opt.as_bytes()).ok_or_else(|| {
+            crate::output::msg::fatal_err(ctx, None, &format!("unknown output-sync type '{opt}'"))
+        })?;
+        options.output_sync.set(mode);
     }
     if let Some(mtx) = options.sync_mutex.borrow().as_ref() {
         let c = ::std::ffi::CString::new(mtx.as_bytes()).unwrap_or_default();
@@ -4408,19 +4397,15 @@ fn decode_switches(
         }
     }
 
-    // SAFETY: none of these take raw pointers or impose a precondition
-    // beyond a valid `&ExecContext`/`&Options`, which we have. The
-    // bad-switch path runs the same end-of-run cleanup the retired `die`
+    // The bad-switch path runs the same end-of-run cleanup the retired `die`
     // did and then returns the failure to `main_0` (#432 Phase B, #537).
-    unsafe {
-        if bad != 0 && origin == o_command {
-            print_usage(ctx, options, bad);
-            die_cleanup(ctx, MAKE_FAILURE);
-            return Err(crate::build_result::BuildError::Failure);
-        }
-        decode_debug_flags(ctx, options)?;
-        decode_output_sync_flags(ctx, options)?;
+    if bad != 0 && origin == o_command {
+        print_usage(ctx, options, bad);
+        die_cleanup(ctx, MAKE_FAILURE);
+        return Err(crate::build_result::BuildError::Failure);
     }
+    decode_debug_flags(ctx, options)?;
+    decode_output_sync_flags(ctx, options)?;
     if options.warn_undefined_variables.get() {
         crate::warning::decode_actions(ctx, "undefined-var", None);
         options.warn_undefined_variables.set(false);
@@ -7822,10 +7807,69 @@ mod decode_switches_error_paths {
         let ctx = ExecContext::default();
         let options = Options::new();
         *options.output_sync_option.borrow_mut() = Some("bogus".to_string());
-        // SAFETY: `decode_output_sync_flags` reads the two option strings,
-        // both of which are live `String`s here, and needs a valid context.
-        let r = unsafe { decode_output_sync_flags(&ctx, &options) };
+        let r = decode_output_sync_flags(&ctx, &options);
         assert_eq!(r, Err(BuildError::Failure));
+    }
+
+    /// The pre-cleanup c2rust-shaped implementation, kept verbatim as a
+    /// differential oracle for the safe `decode_output_sync_flags`.
+    unsafe fn decode_output_sync_flags_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        options: &Options,
+    ) -> Result<(), crate::build_result::BuildError> {
+        use super::{Floc, FmtArg, classify_output_sync, fatal_err, osync_parse_mutex, size_t};
+        if let Some(opt) = options.output_sync_option.borrow().as_ref() {
+            match classify_output_sync(opt.as_bytes()) {
+                Some(mode) => options.output_sync.set(mode),
+                None => {
+                    let c = ::std::ffi::CString::new(opt.as_bytes()).unwrap_or_default();
+                    return Err(fatal_err(
+                        ctx,
+                        ::core::ptr::null_mut::<Floc>(),
+                        opt.len() as size_t,
+                        b"unknown output-sync type '%s'\0"
+                            as *const u8 as *const ::core::ffi::c_char,
+                        &[FmtArg::Str((c.as_ptr()) as *const ::core::ffi::c_char)],
+                    ));
+                }
+            }
+        }
+        if let Some(mtx) = options.sync_mutex.borrow().as_ref() {
+            let c = ::std::ffi::CString::new(mtx.as_bytes()).unwrap_or_default();
+            osync_parse_mutex(ctx, &c)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_output_sync_flags_matches_unsafe_oracle() {
+        let inputs = [
+            None,
+            Some("none"),
+            Some("line"),
+            Some("target"),
+            Some("recurse"),
+            Some("bogus"),
+            Some(""),
+            Some("LINE"),
+        ];
+        for input in inputs {
+            let run = |oracle: bool| {
+                let _ctx = install_default_exec_context_for_test();
+                let ctx = ExecContext::default();
+                let options = Options::new();
+                *options.output_sync_option.borrow_mut() = input.map(str::to_string);
+                let r = if oracle {
+                    // SAFETY: the oracle only reads the live option `String`s
+                    // and a valid context, exactly like the safe version.
+                    unsafe { decode_output_sync_flags_unsafe_oracle(&ctx, &options) }
+                } else {
+                    decode_output_sync_flags(&ctx, &options)
+                };
+                (r, options.output_sync.get())
+            };
+            assert_eq!(run(false), run(true), "output-sync {input:?}");
+        }
     }
 
     #[test]
@@ -7840,8 +7884,7 @@ mod decode_switches_error_paths {
             let ctx = ExecContext::default();
             let options = Options::new();
             *options.output_sync_option.borrow_mut() = Some(name.to_string());
-            // SAFETY: as above.
-            let r = unsafe { decode_output_sync_flags(&ctx, &options) };
+            let r = decode_output_sync_flags(&ctx, &options);
             assert_eq!(r, Ok(()), "output-sync {name:?} should be accepted");
             assert_eq!(options.output_sync.get(), mode);
         }
