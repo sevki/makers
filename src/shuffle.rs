@@ -101,18 +101,25 @@ fn initial_seed(time: libc::time_t, pid: libc::time_t) -> u32 {
     ((time ^ pid) as u32).wrapping_add(1)
 }
 
+/// `time(NULL)` for a given instant: whole seconds since the Unix epoch, or
+/// `-1` (C's error value) for an instant before the epoch or out of `time_t`
+/// range.
+fn epoch_secs(now: std::time::SystemTime) -> libc::time_t {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| libc::time_t::try_from(d.as_secs()).ok())
+        .unwrap_or(-1)
+}
+
 /// Return the next value from the xorshift PRNG, self-seeding from the time
 /// and PID on first use.
 fn make_rand(ctx: &crate::execctx::ExecContext) -> u32 {
     let mut cfg = ctx.shuffle.get();
     let mut next = if cfg.prng == 0 {
-        // `time(NULL)`: whole seconds since the Unix epoch.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|d| libc::time_t::try_from(d.as_secs()).ok())
-            .unwrap_or(-1);
-        initial_seed(now, libc::time_t::from(crate::misc::make_pid()))
+        initial_seed(
+            epoch_secs(std::time::SystemTime::now()),
+            libc::time_t::from(crate::misc::make_pid()),
+        )
     } else {
         cfg.prng
     };
@@ -238,6 +245,18 @@ pub fn shuffle_goals_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epoch_secs_counts_whole_seconds_after_the_epoch() {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(100_999);
+        assert_eq!(epoch_secs(t), 100);
+    }
+
+    #[test]
+    fn epoch_secs_is_minus_one_before_the_epoch() {
+        let t = std::time::UNIX_EPOCH - std::time::Duration::from_secs(5);
+        assert_eq!(epoch_secs(t), -1);
+    }
 
     #[test]
     fn set_mode_reverse_is_reported_by_get_mode() {
