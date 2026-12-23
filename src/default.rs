@@ -437,20 +437,12 @@ pub unsafe fn define_default_variables(
     if options.no_builtin_variables.get() {
         return Ok(());
     }
-    // `try_for_each` rather than a `for` + `?`: the table is pure data and the
-    // rejection is the whole result, so the iteration costs this frame no
-    // decision point of its own.
+    // `define_named` takes the NUL-terminated name, derives its length, and
+    // targets the current variable set, so no length cast or raw set deref
+    // is needed here.
     DEFAULT_VARIABLES.iter().try_for_each(|&(name, value)| {
-        define_variable_in_set(
-            ctx,
-            name.as_ptr(),
-            name.to_bytes().len() as size_t,
-            value.as_ptr(),
-            o_default,
-            1,
-            (*ctx.variable_globals.current_variable_set_list.get()).set,
-            null::<Floc>(),
-        ).map(|_| ())
+        crate::variable::define_named(ctx, name.to_bytes_with_nul(), value.as_ptr(), o_default, 1)
+            .map(|_| ())
     })
 }
 
@@ -581,5 +573,87 @@ mod tests {
         let got = suffixes_var(&ctx);
         assert_eq!(got, suffixes_var(&oracle_ctx));
         assert_eq!(got, Some((Vec::new(), u32::from(o_default), false)));
+    }
+
+    /// The pre-cleanup body of `define_default_variables`, kept verbatim as an
+    /// oracle.
+    unsafe fn define_default_variables_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        options: &crate::entry::Options,
+    ) -> Result<(), crate::build_result::BuildError> {
+        if options.no_builtin_variables.get() {
+            return Ok(());
+        }
+        DEFAULT_VARIABLES.iter().try_for_each(|&(name, value)| {
+            define_variable_in_set(
+                ctx,
+                name.as_ptr(),
+                name.to_bytes().len() as size_t,
+                value.as_ptr(),
+                o_default,
+                1,
+                (*ctx.variable_globals.current_variable_set_list.get()).set,
+                null::<Floc>(),
+            ).map(|_| ())
+        })
+    }
+
+    /// `(value, origin, recursive)` of every default variable in `ctx`.
+    fn default_vars(ctx: &crate::execctx::ExecContext) -> Vec<Option<(Vec<u8>, u32, bool)>> {
+        DEFAULT_VARIABLES
+            .iter()
+            .map(|&(name, _)| {
+                // SAFETY: single-threaded test; the lookup returns null or a
+                // live entry whose `value` is NUL-terminated and owned by the set.
+                unsafe {
+                    let v = crate::variable::lookup_variable(
+                        ctx,
+                        name.as_ptr(),
+                        name.to_bytes().len() as size_t,
+                    )
+                    .expect("lookup")
+                    .as_ref()?;
+                    Some((
+                        core::ffi::CStr::from_ptr(v.value).to_bytes().to_vec(),
+                        u32::from(v.origin()),
+                        v.recursive() != 0,
+                    ))
+                }
+            })
+            .collect()
+    }
+
+    fn run_define(no_builtin: bool, oracle: bool) -> Vec<Option<(Vec<u8>, u32, bool)>> {
+        let options = crate::entry::Options::default();
+        options.no_builtin_variables.set(no_builtin);
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: single-threaded test with a fresh, exclusively owned context.
+        unsafe {
+            crate::variable::init_hash_global_variable_set(&ctx);
+            if oracle {
+                define_default_variables_unsafe_oracle(&ctx, &options).expect("oracle");
+            } else {
+                define_default_variables(&ctx, &options).expect("define");
+            }
+        }
+        default_vars(&ctx)
+    }
+
+    #[test]
+    fn define_default_variables_matches_oracle() {
+        let got = run_define(false, false);
+        assert_eq!(got, run_define(false, true));
+        let expected: Vec<_> = DEFAULT_VARIABLES
+            .iter()
+            .map(|&(_, value)| Some((value.to_bytes().to_vec(), u32::from(o_default), true)))
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn define_default_variables_no_builtin_matches_oracle() {
+        let got = run_define(true, false);
+        assert_eq!(got, run_define(true, true));
+        assert!(got.iter().all(Option::is_none));
     }
 }
