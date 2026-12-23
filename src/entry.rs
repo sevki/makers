@@ -3738,30 +3738,24 @@ pub unsafe fn reset_makeflags(
     options: &Options,
     origin: variable_origin,
 ) -> Result<(), crate::build_result::BuildError> {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "wasi")]
+    use std::os::wasi::ffi::OsStrExt;
+    const NAME: &[u8] = b"MAKEFLAGS";
     options.env_overrides.set(false);
-    decode_env_switches(
-        ctx,
-        options,
-        b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char,
-        (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t).wrapping_sub(1),
-        origin,
-    )?;
-    {
-        let include_dirs = options.include_dirs.borrow();
-        let inc_paths: Vec<std::path::PathBuf> = include_dirs
-            .iter()
-            .map(|s| {
-                #[cfg(unix)]
-                use std::os::unix::ffi::OsStrExt;
-                #[cfg(target_os = "wasi")]
-                use std::os::wasi::ffi::OsStrExt;
-                std::path::PathBuf::from(std::ffi::OsStr::from_bytes(s.as_bytes()))
-            })
-            .collect();
-        construct_include_path(ctx, &inc_paths)?;
-    }
+    decode_env_switches(ctx, options, NAME.as_ptr().cast(), NAME.len(), origin)?;
+    // The `Ref` on `include_dirs` is a temporary of this statement, so it is
+    // released before `construct_include_path` runs.
+    let inc_paths: Vec<std::path::PathBuf> = options
+        .include_dirs
+        .borrow()
+        .iter()
+        .map(|s| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(s.as_bytes())))
+        .collect();
+    construct_include_path(ctx, &inc_paths)?;
     disable_builtins(ctx, options)?;
-    define_makeflags(ctx, options, opt_rebuilding_makefiles(ctx) as i32)?;
+    define_makeflags(ctx, options, i32::from(opt_rebuilding_makefiles(ctx)))?;
     Ok(())
 }
 /// Switch chars whose `CommandSwitch.type_0` is `flag`/`flag_off` and which
@@ -7963,6 +7957,32 @@ mod decode_switches_error_paths {
         // `options` are freshly built and valid for the call.
         let r = unsafe { super::reset_makeflags(&ctx, &options, super::o_env) };
         assert!(r.is_ok(), "a clean context has no MAKEFLAGS to reject");
+    }
+
+    /// A `MAKEFLAGS` value is read back by name (the `NAME` literal and its
+    /// length) and decoded into `options`, including the dash-less legacy form.
+    #[test]
+    fn reset_makeflags_decodes_the_makeflags_variable() {
+        super::initialize_stopchar_map();
+        let _ctx = install_default_exec_context_for_test();
+        let ctx = ExecContext::default();
+        // SAFETY: the global variable set and builtin function table must exist
+        // before `decode_env_switches` and `define_makeflags` look anything up.
+        unsafe {
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::function::hash_init_function_table(&ctx);
+        }
+        // SAFETY: `define_named` copies the NUL-terminated value literal.
+        let defined = unsafe {
+            crate::variable::define_named(&ctx, b"MAKEFLAGS\0", c"k".as_ptr(), super::o_file, 0)
+        };
+        assert!(defined.is_ok());
+        let options = Options::new();
+        assert!(!options.keep_going.get());
+        // SAFETY: as in `reset_makeflags_succeeds_on_a_clean_context`.
+        let r = unsafe { super::reset_makeflags(&ctx, &options, super::o_env) };
+        assert!(r.is_ok());
+        assert!(options.keep_going.get(), "MAKEFLAGS=k must set keep_going");
     }
 
     #[test]
