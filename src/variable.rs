@@ -599,33 +599,25 @@ fn emit_var_name_warning(
     Ok(())
 }
 
-unsafe fn check_valid_name(
+/// Warn about (or reject, per the `invalid-var` policy) a variable name that
+/// contains an unquoted blank or newline.
+fn check_valid_name(
     ctx: &crate::execctx::ExecContext,
-    flocp: *const Floc,
-    name: *const ::core::ffi::c_char,
-    length: size_t,
+    floc: Option<&Floc>,
+    name: &[u8],
 ) -> Result<(), crate::build_result::BuildError> {
-    if !(warning::is_active(ctx, Type::InvalidVar)) {
-        return Ok(());
-    }
-    // The name is valid unless it contains an unquoted blank or newline.
-    let name_bytes = ::core::slice::from_raw_parts(name as *const u8, length);
-    if !name_bytes
-        .iter()
-        .any(|&c| stop_set(c, MAP_BLANK | MAP_NEWLINE))
+    if !warning::is_active(ctx, Type::InvalidVar)
+        || !name.iter().any(|&c| stop_set(c, MAP_BLANK | MAP_NEWLINE))
     {
         return Ok(());
     }
-    if warning::is_active(ctx, Type::InvalidVar) {
-        return emit_var_name_warning(
-            ctx,
-            flocp.as_ref(),
-            warning::action(ctx, Type::InvalidVar) == Action::Error,
-            "invalid variable name",
-            name_bytes,
-        );
-    }
-    Ok(())
+    emit_var_name_warning(
+        ctx,
+        floc,
+        warning::action(ctx, Type::InvalidVar) == Action::Error,
+        "invalid variable name",
+        name,
+    )
 }
 /// # Safety
 ///
@@ -736,7 +728,12 @@ pub unsafe fn define_variable_in_set(
         origin: 0,
         export: 0,
     };
-    check_valid_name(ctx, flocp, name, length)?;
+    let floc = flocp.as_ref();
+    check_valid_name(
+        ctx,
+        floc,
+        ::core::slice::from_raw_parts(name.cast(), length),
+    )?;
     // Route SET through a checked reference; null means the global set.
     let set = if set.is_null() {
         ctx.variable_globals.global_variable_set.as_ptr()
@@ -794,7 +791,7 @@ pub unsafe fn define_variable_in_set(
             .fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
     }
     vr.value = xstrdup(value);
-    if let Some(floc) = flocp.as_ref() {
+    if let Some(floc) = floc {
         vr.fileinfo = *floc;
     }
     vr.set_origin(origin as variable_origin);
@@ -862,7 +859,11 @@ pub unsafe fn undefine_variable_in_set(
     origin: variable_origin,
     set: *mut variable_set,
 ) -> Result<(), crate::build_result::BuildError> {
-    check_valid_name(ctx, flocp, name, length)?;
+    check_valid_name(
+        ctx,
+        flocp.as_ref(),
+        ::core::slice::from_raw_parts(name.cast(), length),
+    )?;
     let env_overrides = crate::entry::env_overrides(ctx);
     // `-e` promotes an environment-origin undefine to env-override strength.
     let origin = if env_overrides && origin == o_env {
@@ -4389,6 +4390,84 @@ mod var_name_rejection_tests {
         // SAFETY: as above.
         let v = unsafe { lookup_variable(&ctx, name.as_ptr(), 5) }.expect("well-formed name");
         assert!(v.is_null());
+    }
+
+    /// The pre-conversion raw-pointer `check_valid_name`, kept verbatim as a
+    /// differential oracle for the safe slice-based version.
+    unsafe fn check_valid_name_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        flocp: *const crate::floc::Floc,
+        name: *const ::core::ffi::c_char,
+        length: super::size_t,
+    ) -> Result<(), BuildError> {
+        use super::{MAP_BLANK, MAP_NEWLINE, emit_var_name_warning, stop_set};
+        if !(crate::warning::is_active(ctx, Type::InvalidVar)) {
+            return Ok(());
+        }
+        // The name is valid unless it contains an unquoted blank or newline.
+        let name_bytes = ::core::slice::from_raw_parts(name as *const u8, length);
+        if !name_bytes
+            .iter()
+            .any(|&c| stop_set(c, MAP_BLANK | MAP_NEWLINE))
+        {
+            return Ok(());
+        }
+        if crate::warning::is_active(ctx, Type::InvalidVar) {
+            return emit_var_name_warning(
+                ctx,
+                flocp.as_ref(),
+                crate::warning::action(ctx, Type::InvalidVar) == Action::Error,
+                "invalid variable name",
+                name_bytes,
+            );
+        }
+        Ok(())
+    }
+
+    /// The safe `check_valid_name` agrees with the preserved raw-pointer
+    /// version for every policy and a spread of good and bad names.
+    #[test]
+    fn check_valid_name_matches_unsafe_oracle() {
+        let names: [&[u8]; 7] = [
+            b"",
+            b"PLAIN",
+            b"foo bar",
+            b"foo\tbar",
+            b"foo\nbar",
+            b"trailing ",
+            b"a$(b)c",
+        ];
+        let floc = crate::floc::Floc {
+            filenm: None,
+            lineno: 3,
+            offset: 0,
+        };
+        for action in [Action::Ignore, Action::Warn, Action::Error] {
+            let ctx = fresh_ctx();
+            crate::warning::set_action(&ctx, Type::InvalidVar, action);
+            for name in names {
+                for loc in [None, Some(&floc)] {
+                    let safe = super::check_valid_name(&ctx, loc, name);
+                    let flocp = loc.map_or(::core::ptr::null(), ::core::ptr::from_ref);
+                    // SAFETY: `name` is a live slice of exactly `name.len()`
+                    // bytes and `flocp` is null or points at `floc`.
+                    let oracle = unsafe {
+                        check_valid_name_unsafe_oracle(
+                            &ctx,
+                            flocp,
+                            name.as_ptr().cast(),
+                            name.len(),
+                        )
+                    };
+                    assert_eq!(
+                        format!("{safe:?}"),
+                        format!("{oracle:?}"),
+                        "action {action:?}, name {:?}",
+                        String::from_utf8_lossy(name)
+                    );
+                }
+            }
+        }
     }
 }
 
