@@ -886,14 +886,25 @@ pub unsafe fn perror_with_name(
     str: *const ::core::ffi::c_char,
     name: *const ::core::ffi::c_char,
 ) {
-    let err: *const ::core::ffi::c_char = strerror(*__errno_location());
+    let err = last_errno_text();
     error(
         ctx,
         null::<Floc>(),
         0,
         c"%s%s: %s".as_ptr(),
-        &[FmtArg::Str(str), FmtArg::Str(name), FmtArg::Str(err)],
+        &[
+            FmtArg::Str(str),
+            FmtArg::Str(name),
+            FmtArg::Str(err.as_ptr()),
+        ],
     );
+}
+
+/// The C `strerror(errno)` text for the calling thread's current `errno`.
+fn last_errno_text() -> ::std::ffi::CString {
+    let text = crate::misc::strerror_text(&::std::io::Error::last_os_error());
+    // `strerror` text never contains a NUL byte.
+    ::std::ffi::CString::new(text).unwrap_or_default()
 }
 /// Non-diverging counterpart to [`pfatal_with_name`]: same message, but
 /// returns the fatal condition as a [`crate::build_result::BuildError`]
@@ -2250,6 +2261,63 @@ mod push_cstr_unsafe_oracle {
             unsafe { push_cstr(&mut oracle, p) };
 
             assert_eq!(safe, oracle, "mismatch for input {s:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod perror_with_name_unsafe_oracle {
+    //! `perror_with_name` now reads `errno` through `io::Error::last_os_error`
+    //! instead of a raw `strerror(*__errno_location())`. This keeps the
+    //! verbatim c2rust body as an oracle and checks the errno text both paths
+    //! hand to `error` is identical for every errno value (AGENTS rule 3).
+    use {
+        super::{FmtArg, error},
+        crate::{execctx::ExecContext, floc::Floc},
+        ::core::{ffi::CStr, ptr::null},
+        libc::{__errno_location, strerror},
+    };
+
+    /// Original c2rust implementation, preserved verbatim.
+    unsafe fn perror_with_name_unsafe_oracle(
+        ctx: &ExecContext,
+        str: *const ::core::ffi::c_char,
+        name: *const ::core::ffi::c_char,
+    ) {
+        let err: *const ::core::ffi::c_char = strerror(*__errno_location());
+        error(
+            ctx,
+            null::<Floc>(),
+            0,
+            c"%s%s: %s".as_ptr(),
+            &[FmtArg::Str(str), FmtArg::Str(name), FmtArg::Str(err)],
+        );
+    }
+
+    #[test]
+    fn errno_text_matches_oracle() {
+        for code in 0..=134 {
+            // SAFETY: `__errno_location` points at this thread's errno, and
+            // `strerror` returns a valid NUL-terminated string.
+            let want = unsafe {
+                *__errno_location() = code;
+                CStr::from_ptr(strerror(*__errno_location())).to_owned()
+            };
+            // SAFETY: as above.
+            unsafe { *__errno_location() = code };
+            assert_eq!(super::last_errno_text(), want, "errno {code}");
+        }
+    }
+
+    #[test]
+    fn both_report_without_crashing() {
+        let ctx = ExecContext::default();
+        // SAFETY: all strings are NUL-terminated literals; errno is ours.
+        unsafe {
+            *__errno_location() = libc::ENOENT;
+            super::perror_with_name(&ctx, c"unlink: ".as_ptr(), c"nofile".as_ptr());
+            *__errno_location() = libc::ENOENT;
+            perror_with_name_unsafe_oracle(&ctx, c"unlink: ".as_ptr(), c"nofile".as_ptr());
         }
     }
 }
