@@ -590,18 +590,18 @@ pub fn jobserver_clear() {
 ///
 /// # Safety
 /// The jobserver must be set up; must run single-threaded.
-pub unsafe fn jobserver_release(ctx: &crate::execctx::ExecContext, is_fatal: i32) {
-    let mut r: i32;
+pub unsafe fn jobserver_release(ctx: &crate::execctx::ExecContext, is_fatal: bool) {
     let wfd = ctx.job_fds.0.get()[1];
-    let token_byte: c_char = token;
-    loop {
-        r = write(wfd, &raw const token_byte as *const c_void, 1) as i32;
-        if !(r == -1 && *__errno_location() == EINTR) {
-            break;
+    // Retry on EINTR; any other outcome (one byte written, or a real error)
+    // ends the loop.
+    let written = loop {
+        let n = write(wfd, ::core::ptr::from_ref(&token).cast(), 1);
+        if n != -1 || last_errno() != EINTR {
+            break n;
         }
-    }
-    if r != 1 {
-        if is_fatal != 0 {
+    };
+    if written != 1 {
+        if is_fatal {
             pfatal_with_name(ctx, c"write jobserver".as_ptr());
         }
         perror_with_name(ctx, c"write".as_ptr(), c"".as_ptr());
@@ -1471,6 +1471,55 @@ mod tests {
         let left = ctx.job_fds.0.get();
         assert_eq!(left[1], -1, "write side closed and recorded as -1");
         unsafe { libc::close(left[0]) };
+    }
+
+    /// The c2rust body of `jobserver_release`, kept verbatim as a
+    /// differential oracle for the cleaned-up version.
+    unsafe fn jobserver_release_unsafe_oracle(ctx: &crate::execctx::ExecContext, is_fatal: i32) {
+        let mut r: i32;
+        let wfd = ctx.job_fds.0.get()[1];
+        let token_byte: c_char = token;
+        loop {
+            r = write(wfd, &raw const token_byte as *const c_void, 1) as i32;
+            if !(r == -1 && *__errno_location() == EINTR) {
+                break;
+            }
+        }
+        if r != 1 {
+            if is_fatal != 0 {
+                pfatal_with_name(ctx, c"write jobserver".as_ptr());
+            }
+            perror_with_name(ctx, c"write".as_ptr(), c"".as_ptr());
+        }
+    }
+
+    /// `jobserver_release` writes exactly one `+` token to the jobserver's
+    /// write end, same as the c2rust oracle; with a bad write fd and
+    /// `is_fatal == false` both report the error and return.
+    #[test]
+    fn jobserver_release_matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        let mut fds: [i32; 2] = [-1, -1];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe()");
+        ctx.job_fds.0.set(fds);
+
+        unsafe { jobserver_release(&ctx, false) };
+        unsafe { jobserver_release_unsafe_oracle(&ctx, 0) };
+        unsafe { jobserver_release(&ctx, true) };
+        unsafe { jobserver_release_unsafe_oracle(&ctx, 1) };
+
+        let mut buf = [0u8; 8];
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(n, 4, "one token byte per release");
+        assert_eq!(&buf[..4], b"++++");
+
+        // A closed write end: both versions report and return (non-fatal).
+        unsafe { libc::close(fds[1]) };
+        ctx.job_fds.0.set([fds[0], -1]);
+        unsafe { jobserver_release(&ctx, false) };
+        unsafe { jobserver_release_unsafe_oracle(&ctx, 0) };
+
+        unsafe { libc::close(fds[0]) };
     }
 
     /// An empty jobserver pipe drains to zero tokens rather than blocking:

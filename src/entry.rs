@@ -5177,7 +5177,7 @@ pub unsafe fn clean_jobserver(ctx: &crate::execctx::ExecContext, status: i32) {
         if status == 2 {
             // Keep the one implicit token; hand every other one back.
             while ctx.jobserver_tokens.0.fetch_sub(1, Ordering::Relaxed) > 1 {
-                jobserver_release(ctx, 0);
+                jobserver_release(ctx, false);
             }
         } else {
             crate::output::msg::error(
