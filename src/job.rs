@@ -1682,63 +1682,48 @@ fn fold_ref_continuation(
     }
 }
 
-/// Collapse one `$(...)`/`${...}` reference body in place. `ref_0` points just
-/// past the `$`, at the opening paren; the body is copied to `out`, folding
-/// continuations via [`fold_ref_continuation`], until the matching (nesting-
-/// aware) close paren. Returns the advanced `(out, in_0)` cursors.
-///
-/// # Safety
-///
-/// Cursors must point within one writable, NUL-terminated recipe-line buffer,
-/// with `ref_0` at the reference's opening paren.
-unsafe fn collapse_one_ref(
-    mut out: *mut ::core::ffi::c_char,
-    mut in_0: *mut ::core::ffi::c_char,
-    ref_0: *mut ::core::ffi::c_char,
-) -> (*mut ::core::ffi::c_char, *mut ::core::ffi::c_char) {
-    let openparen: ::core::ffi::c_char = *ref_0;
-    let closeparen: ::core::ffi::c_char = (if openparen as i32 == '(' as i32 {
-        ')' as i32
-    } else {
-        '}' as i32
-    }) as ::core::ffi::c_char;
-    let fresh0 = in_0;
-    in_0 = in_0.offset(1_i32 as isize);
-    let fresh1 = out;
-    out = out.offset(1_i32 as isize);
-    *fresh1 = *fresh0;
-    let outref: *mut ::core::ffi::c_char = out;
-    let mut count: i32 = 0;
-    while *in_0 as i32 != 0 {
-        if *in_0 as i32 == '\\' as i32 && *in_0.offset(1_i32 as isize) as i32 == '\n' as i32 {
-            // `outref..=NUL` is one writable, NUL-terminated span: every byte
-            // before the line's terminator is non-NUL (copies and folds only
-            // ever write non-NUL bytes), and `outref <= ref_0 + 1 <= in_0`.
-            let len = ::core::ffi::CStr::from_ptr(outref).count_bytes() + 1;
-            let line = std::slice::from_raw_parts_mut(outref.cast::<u8>(), len);
+/// Collapse one `$(...)`/`${...}` reference body in place. `line` is the whole
+/// recipe line including its NUL terminator; `in_0` indexes the reference's
+/// opening paren (just past the `$`) and `out` the write cursor (`out <= in_0`).
+/// The body is copied to `out`, folding continuations via
+/// [`fold_ref_continuation`], until the matching (nesting-aware) close paren
+/// or the terminator. Returns the advanced `(out, in_0)` indices.
+fn collapse_one_ref(line: &mut [u8], mut out: usize, mut in_0: usize) -> (usize, usize) {
+    let openparen = line[in_0];
+    let closeparen = if openparen == b'(' { b')' } else { b'}' };
+    line[out] = line[in_0];
+    out += 1;
+    in_0 += 1;
+    let outref = out;
+    let body_start = in_0;
+    let mut depth: usize = 0;
+    // Copies and folds only ever write non-NUL bytes, so the first NUL stays
+    // the line's terminator and `in_0 + 1` is in bounds whenever `line[in_0]`
+    // is non-NUL.
+    while line[in_0] != 0 {
+        let c = line[in_0];
+        if c == b'\\' && line[in_0 + 1] == b'\n' {
             let (o, i) = fold_ref_continuation(
-                line,
-                out.addr() - outref.addr(),
-                in_0.addr() - outref.addr(),
-                ref_0.addr() + 1 - outref.addr(),
+                &mut line[outref..],
+                out - outref,
+                in_0 - outref,
+                body_start - outref,
             );
-            out = outref.wrapping_add(o);
-            in_0 = outref.wrapping_add(i);
+            out = outref + o;
+            in_0 = outref + i;
         } else {
-            if *in_0 as i32 == closeparen as i32 && {
-                count -= 1;
-                count < 0
-            } {
-                break;
+            if c == closeparen {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
             }
-            if *in_0 as i32 == openparen as i32 {
-                count += 1;
+            if c == openparen {
+                depth += 1;
             }
-            let fresh5 = in_0;
-            in_0 = in_0.offset(1_i32 as isize);
-            let fresh6 = out;
-            out = out.offset(1_i32 as isize);
-            *fresh6 = *fresh5;
+            line[out] = c;
+            out += 1;
+            in_0 += 1;
         }
     }
     (out, in_0)
@@ -1775,7 +1760,13 @@ unsafe fn collapse_dollar_refs(line: *mut ::core::ffi::c_char) {
         out = out.offset(ref_0.offset_from(in_0) as ::core::ffi::c_long as isize);
         in_0 = ref_0;
         if *ref_0 as i32 == '(' as i32 || *ref_0 as i32 == '{' as i32 {
-            (out, in_0) = collapse_one_ref(out, in_0, ref_0);
+            // `line..=NUL` is one writable, NUL-terminated span: compaction
+            // only ever writes non-NUL bytes before the terminator, and
+            // `line <= out <= in_0` lie within it.
+            let buf = std::slice::from_raw_parts_mut(line.cast::<u8>(), strlen(line) + 1);
+            let (o, i) = collapse_one_ref(buf, out.addr() - line.addr(), in_0.addr() - line.addr());
+            out = line.wrapping_add(o);
+            in_0 = line.wrapping_add(i);
         }
     }
     if out != in_0 {
@@ -3885,6 +3876,94 @@ mod collapse_dollar_refs_tests {
         check_fold("xx$(  \\\n y)", 3, 2, 3, 6);
         // Continuation followed directly by the terminator.
         check_fold("$(a \\\n", 1, 2, 4, 4);
+    }
+
+    /// Original c2rust raw-pointer implementation of `collapse_one_ref`,
+    /// preserved verbatim as a differential oracle.
+    unsafe fn collapse_one_ref_unsafe_oracle(
+        mut out: *mut ::core::ffi::c_char,
+        mut in_0: *mut ::core::ffi::c_char,
+        ref_0: *mut ::core::ffi::c_char,
+    ) -> (*mut ::core::ffi::c_char, *mut ::core::ffi::c_char) {
+        let openparen: ::core::ffi::c_char = *ref_0;
+        let closeparen: ::core::ffi::c_char = (if openparen as i32 == '(' as i32 {
+            ')' as i32
+        } else {
+            '}' as i32
+        }) as ::core::ffi::c_char;
+        let fresh0 = in_0;
+        in_0 = in_0.offset(1_i32 as isize);
+        let fresh1 = out;
+        out = out.offset(1_i32 as isize);
+        *fresh1 = *fresh0;
+        let outref: *mut ::core::ffi::c_char = out;
+        let mut count: i32 = 0;
+        while *in_0 as i32 != 0 {
+            if *in_0 as i32 == '\\' as i32 && *in_0.offset(1_i32 as isize) as i32 == '\n' as i32 {
+                let len = ::core::ffi::CStr::from_ptr(outref).count_bytes() + 1;
+                let line = std::slice::from_raw_parts_mut(outref.cast::<u8>(), len);
+                let (o, i) = super::fold_ref_continuation(
+                    line,
+                    out.addr() - outref.addr(),
+                    in_0.addr() - outref.addr(),
+                    ref_0.addr() + 1 - outref.addr(),
+                );
+                out = outref.wrapping_add(o);
+                in_0 = outref.wrapping_add(i);
+            } else {
+                if *in_0 as i32 == closeparen as i32 && {
+                    count -= 1;
+                    count < 0
+                } {
+                    break;
+                }
+                if *in_0 as i32 == openparen as i32 {
+                    count += 1;
+                }
+                let fresh5 = in_0;
+                in_0 = in_0.offset(1_i32 as isize);
+                let fresh6 = out;
+                out = out.offset(1_i32 as isize);
+                *fresh6 = *fresh5;
+            }
+        }
+        (out, in_0)
+    }
+
+    /// Drive the safe `collapse_one_ref` and the preserved oracle over the same
+    /// buffer, with `out`/`in_0` as absolute indices (`in_0` at the paren).
+    fn check_one_ref(input: &str, out: usize, in_0: usize) {
+        let mut safe: Vec<u8> = input.bytes().chain(std::iter::once(0)).collect();
+        let mut oracle = safe.clone();
+        let (o, i) = super::collapse_one_ref(&mut safe, out, in_0);
+        let base = oracle.as_mut_ptr().cast::<::core::ffi::c_char>();
+        let (oo, oi) = unsafe {
+            let (po, pi) =
+                collapse_one_ref_unsafe_oracle(base.add(out), base.add(in_0), base.add(in_0));
+            (po.offset_from(base), pi.offset_from(base))
+        };
+        assert_eq!(safe, oracle, "buffer mismatch for {input:?}");
+        assert_eq!(
+            (o, i),
+            (usize::try_from(oo).unwrap(), usize::try_from(oi).unwrap()),
+            "cursor mismatch for {input:?}"
+        );
+    }
+
+    #[test]
+    fn collapse_one_ref_matches_oracle() {
+        crate::entry::initialize_stopchar_map();
+        check_one_ref("$(foo)", 1, 1);
+        check_one_ref("${foo} rest", 1, 1);
+        check_one_ref("$(a $(b) (c)) z", 1, 1);
+        check_one_ref("${a {b} c} z", 1, 1);
+        check_one_ref("$(unterminated", 1, 1);
+        check_one_ref("$(foo \\\n   bar)", 1, 1);
+        check_one_ref("$(a \\\\\nb)", 1, 1);
+        check_one_ref("$(a \\\n", 1, 1);
+        // Compaction gap: out lags in.
+        check_one_ref("ab$(x \\\n  y)tail", 1, 3);
+        check_one_ref("ab${x(}tail", 0, 3);
     }
 }
 
