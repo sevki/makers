@@ -1224,7 +1224,7 @@ pub unsafe fn free_child(
     // behaviour of the C code, and the box is dropped only at the very end.
     let mut child = ::core::mem::ManuallyDrop::new(Box::from_raw(child));
     crate::output::output_close(ctx, &raw mut child.output);
-    release_jobserver_token(ctx, ::core::ptr::from_mut::<Child>(&mut child))?;
+    release_jobserver_token(ctx, &child)?;
     if handling_fatal_signal(ctx) {
         return Ok(());
     }
@@ -1248,37 +1248,38 @@ pub unsafe fn free_child(
 /// jobserver paths only fire under specific token/debug conditions and are
 /// exercised by the parallel-build integration tests rather than unit tests.
 ///
-/// # Safety
-///
-/// `child` must be a valid `child` whose `file` is live; the jobserver globals
-/// must be initialized.
-unsafe fn release_jobserver_token(
+/// The child is only used for its `file` and, in messages, its address (the
+/// C original's `%p`).
+fn release_jobserver_token(
     ctx: &crate::execctx::ExecContext,
-    child: *mut Child,
+    child: &Child,
 ) -> Result<(), crate::build_result::BuildError> {
-    let name_buf = file_name_cstr(ctx, (*child).file);
-    let name = name_buf.as_ptr() as *const ::core::ffi::c_char;
+    let name_buf = file_name_cstr(ctx, child.file);
+    // `file_name_cstr` always NUL-terminates; stopping at the first NUL is
+    // exactly what the C `strlen`/`%s` saw.
+    let name = ::core::ffi::CStr::from_bytes_until_nul(&name_buf).map_or(&[][..], |s| s.to_bytes());
+    let addr = ptr_bytes(::core::ptr::from_ref(child));
     if jobserver_tokens(ctx) == 0 {
-        return Err(fatal_err(
+        return Err(crate::output::msg::fatal_err(
             ctx,
-            ::core::ptr::null_mut::<Floc>(),
-            INTSTR_LENGTH.wrapping_add(strlen(name) as size_t),
-            b"INTERNAL: freeing child %p (%s) but no tokens left\0"
-                as *const u8 as *const ::core::ffi::c_char,
-            &[
-                FmtArg::Ptr((child) as *const ::core::ffi::c_void),
-                FmtArg::Str((name) as *const ::core::ffi::c_char),
-            ],
+            None,
+            &format!(
+                "INTERNAL: freeing child {} ({}) but no tokens left",
+                String::from_utf8_lossy(&addr),
+                String::from_utf8_lossy(name),
+            ),
         ));
     }
     if jobserver_enabled(ctx) != 0 && jobserver_tokens(ctx) > 1 {
-        jobserver_release(ctx, 1);
+        // SAFETY: the jobserver is enabled, so its fds in `ctx.job_fds` were
+        // set up by jobserver setup; releasing one token just writes a byte.
+        unsafe { jobserver_release(ctx, 1) };
         if 0x4_i32 & db_level(ctx) != 0 {
             crate::output::trace_parts(&[
                 b"Released token for child ",
-                &ptr_bytes(child),
+                &addr,
                 b" (",
-                ::core::ffi::CStr::from_ptr(name).to_bytes(),
+                name,
                 b").\n",
             ]);
         }
@@ -4678,7 +4679,7 @@ mod free_child_tests {
         child: *mut Child,
     ) -> Result<(), BuildError> {
         crate::output::output_close(ctx, &raw mut (*child).output);
-        release_jobserver_token(ctx, child)?;
+        release_jobserver_token(ctx, &*child)?;
         if super::handling_fatal_signal(ctx) {
             return Ok(());
         }
@@ -4755,5 +4756,88 @@ mod free_child_tests {
         }
         assert_eq!(run(1, false), (true, 0));
         assert!(!run(0, false).0);
+    }
+
+    /// The pre-cleanup c2rust-derived body of `release_jobserver_token`,
+    /// verbatim: raw `*mut Child`, printf-style `fatal_err`, and `CStr::from_ptr`.
+    unsafe fn release_jobserver_token_unsafe_oracle(
+        ctx: &ExecContext,
+        child: *mut Child,
+    ) -> Result<(), BuildError> {
+        use super::{
+            Floc, FmtArg, INTSTR_LENGTH, db_level, fatal_err, file_name_cstr, jobserver_enabled,
+            jobserver_release, jobserver_tokens, ptr_bytes, size_t, strlen,
+        };
+        let name_buf = file_name_cstr(ctx, (*child).file);
+        let name = name_buf.as_ptr() as *const ::core::ffi::c_char;
+        if jobserver_tokens(ctx) == 0 {
+            return Err(fatal_err(
+                ctx,
+                ::core::ptr::null_mut::<Floc>(),
+                INTSTR_LENGTH.wrapping_add(strlen(name) as size_t),
+                b"INTERNAL: freeing child %p (%s) but no tokens left\0"
+                    as *const u8 as *const ::core::ffi::c_char,
+                &[
+                    FmtArg::Ptr((child) as *const ::core::ffi::c_void),
+                    FmtArg::Str((name) as *const ::core::ffi::c_char),
+                ],
+            ));
+        }
+        if jobserver_enabled(ctx) != 0 && jobserver_tokens(ctx) > 1 {
+            jobserver_release(ctx, 1);
+            if 0x4_i32 & db_level(ctx) != 0 {
+                crate::output::trace_parts(&[
+                    b"Released token for child ",
+                    &ptr_bytes(child),
+                    b" (",
+                    ::core::ffi::CStr::from_ptr(name).to_bytes(),
+                    b").\n",
+                ]);
+            }
+        }
+        ctx.jobserver_tokens.0.fetch_sub(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Run `release_jobserver_token` (or its oracle) on a fresh context
+    /// holding `tokens` tokens; report success and the tokens left.
+    fn run_release(tokens: u32, oracle: bool) -> (bool, u32) {
+        let ctx = test_ctx();
+        ctx.jobserver_tokens.0.store(tokens, Ordering::Relaxed);
+        let file = ctx.filenodes.intern(FileNode::new(b"target\0".to_vec()));
+        let c = boxed_child(file);
+        let res = if oracle {
+            // SAFETY: `c` is a live `Box::into_raw` child owned by this test.
+            unsafe { release_jobserver_token_unsafe_oracle(&ctx, c) }
+        } else {
+            // SAFETY: `c` is a live `Box::into_raw` child owned by this test.
+            release_jobserver_token(&ctx, unsafe { &*c })
+        };
+        // SAFETY: `c` came from `Box::into_raw` and is not used afterwards.
+        let child = unsafe { Box::from_raw(c) };
+        // SAFETY: `cmd_name` was `xstrdup`ed and `environment` is null.
+        unsafe {
+            free_childbase(&mut ChildBase {
+                cmd_name: child.cmd_name,
+                environment: child.environment,
+                output: child.output,
+            });
+        }
+        (res.is_ok(), ctx.jobserver_tokens.0.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn release_safe_and_oracle_agree() {
+        // 1 and 3 tokens with no jobserver: only the local count drops; 0: the
+        // "no tokens left" internal error leaves the count untouched.
+        for tokens in [1, 3, 0] {
+            assert_eq!(
+                run_release(tokens, false),
+                run_release(tokens, true),
+                "tokens={tokens}"
+            );
+        }
+        assert_eq!(run_release(3, false), (true, 2));
+        assert_eq!(run_release(0, false), (false, 0));
     }
 }
