@@ -5837,7 +5837,7 @@ pub unsafe fn define_new_function(
     }
     ent =
         xmalloc(::core::mem::size_of::<FunctionTableEntry>() as size_t) as *mut FunctionTableEntry;
-    (*ent).name = strcache_add(ctx, name);
+    (*ent).name = strcache_add(ctx, ::core::ffi::CStr::from_ptr(name)).as_ptr();
     (*ent).len = len as ::core::ffi::c_uchar;
     (*ent).minimum_args = min as ::core::ffi::c_uchar;
     (*ent).maximum_args = max as ::core::ffi::c_uchar;

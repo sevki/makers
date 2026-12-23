@@ -363,7 +363,7 @@ pub unsafe fn construct_vpath_list(
     (*path).maxlen = maxvpath;
     (*path).next = ctx.vpaths.0.get();
     ctx.vpaths.0.set(path);
-    (*path).pattern = strcache_add(ctx, pattern);
+    (*path).pattern = strcache_add(ctx, ::core::ffi::CStr::from_ptr(pattern)).as_ptr();
     (*path).patlen = strlen(pattern);
     // `find_percent` already unquoted `pattern` in place, and the cached copy
     // is byte-identical, so the `%` sits at the same offset. Reuse that

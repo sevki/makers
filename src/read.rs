@@ -334,7 +334,7 @@ pub unsafe fn read_all_makefiles(
         }
         eval_makefile(
             ctx,
-            strcache_add(ctx, name),
+            strcache_add(ctx, CStr::from_ptr(name)).as_ptr(),
             (RM_NO_DEFAULT_GOAL | RM_INCLUDED | RM_DONTCARE) as ::core::ffi::c_ushort,
         )?;
     }
@@ -599,8 +599,7 @@ unsafe fn eval_makefile(
             }
         }
     }
-    filename = strcache_add(ctx, filename);
-    let filename_bytes = CStr::from_ptr(filename).to_bytes();
+    let filename_bytes = strcache_add(ctx, CStr::from_ptr(filename)).to_bytes();
     let file_id =
         lookup_file(ctx, filename_bytes).unwrap_or_else(|| enter_file(ctx, filename_bytes));
     {
@@ -2514,7 +2513,7 @@ unsafe fn record_target_var(
             // recompute the `%` offset into the cached copy so the stored
             // pattern survives until the build-phase lookup.
             let percent_off = percent.offset_from(name);
-            let cached_name = strcache_add(ctx, name);
+            let cached_name = strcache_add(ctx, CStr::from_ptr(name)).as_ptr();
             let cached_percent = cached_name.offset(percent_off);
             p = create_pattern_var(ctx, cached_name, cached_percent);
             (*p).variable.fileinfo = *flocp;
@@ -3050,7 +3049,7 @@ unsafe fn record_files(
             let mut nb = entry.name.clone();
             nb.push(0);
             let mut np: *const ::core::ffi::c_char =
-                strcache_add(ctx, nb.as_ptr() as *const ::core::ffi::c_char);
+                strcache_add(ctx, CStr::from_bytes_until_nul(&nb).unwrap_or_default()).as_ptr();
             let ip = find_percent_cached(ctx, &mut np);
             if ip.is_null() {
                 return Err(crate::output::fatal_err(
@@ -4897,7 +4896,8 @@ mod find_percent_cached_unsafe_oracle {
                     as *const ::core::ffi::c_char
             }
             crate::parser::FindPercentCached::Collapsed { buf, idx } => {
-                let cached = strcache_add(ctx, buf.as_ptr() as *const ::core::ffi::c_char);
+                let cached = strcache_add(ctx, CStr::from_bytes_until_nul(&buf).unwrap_or_default())
+                    .as_ptr();
                 *string = cached;
                 match idx {
                     Some(i) => ::core::slice::from_raw_parts(

@@ -2730,12 +2730,10 @@ pub unsafe fn main_0(
                     }
                 }
                 drop(outfile);
-                let cached = strcache_add(&ctx, newnm.as_ptr());
-                options.makefiles.borrow_mut()[i_1] =
-                    ::core::ffi::CStr::from_ptr(cached).to_owned();
+                let cached = strcache_add(&ctx, &newnm);
+                options.makefiles.borrow_mut()[i_1] = cached.to_owned();
                 options.stdin_offset.set(i_1 as i32);
-                *ctx.temp_stdin_name.borrow_mut() =
-                    Some(::core::ffi::CStr::from_ptr(cached).to_owned());
+                *ctx.temp_stdin_name.borrow_mut() = Some(cached.to_owned());
             }
             i_1 = i_1.wrapping_add(1);
         }
@@ -2843,7 +2841,7 @@ pub unsafe fn main_0(
         .makefiles
         .borrow()
         .iter()
-        .map(|s| strcache_add(&ctx, s.as_ptr()))
+        .map(|s| strcache_add(&ctx, s).as_ptr())
         .collect();
     let makefiles_empty = options.makefiles.borrow().is_empty();
     read_files = read_all_makefiles(
@@ -4161,7 +4159,6 @@ fn apply_value_switch(
     } else {
         ::std::ffi::CString::new(raw_value.as_bytes()).unwrap_or_default()
     };
-    let coptarg = resolved.as_ptr();
     if cs.type_0 == string {
         let s = resolved.to_string_lossy().into_owned();
         opt_set_str(options, cs.c, s);
@@ -4221,12 +4218,7 @@ fn apply_value_switch(
                     });
                 }
                 options.stdin_offset.set(list.len() as i32);
-                // SAFETY: `strcache_add` requires a valid NUL-terminated C
-                // string; `coptarg` is `resolved.as_ptr()`, a live `CString`.
-                // Its return value is a strcache-owned, valid NUL-terminated
-                // string for the process lifetime.
-                let cached = unsafe { strcache_add(ctx, coptarg) };
-                let name = unsafe { ::core::ffi::CStr::from_ptr(cached) }.to_owned();
+                let name = strcache_add(ctx, &resolved).to_owned();
                 *ctx.temp_stdin_name.borrow_mut() = Some(name.clone());
                 name
             } else {

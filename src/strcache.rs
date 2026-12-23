@@ -122,13 +122,10 @@ fn intern(ctx: &crate::execctx::ExecContext, bytes: &[u8]) -> *const c_char {
 /// Nothing to set up — interners initialize lazily on first use.
 pub fn strcache_init() {}
 
-/// Intern the NUL-terminated C string `str` and return the canonical pointer.
-///
-/// # Safety
-///
-/// `str` must point to a valid NUL-terminated C string.
-pub unsafe fn strcache_add(ctx: &crate::execctx::ExecContext, str: *const c_char) -> *const c_char {
-    intern(ctx, CStr::from_ptr(str).to_bytes())
+/// Intern the C string `s` and return the canonical, process-lifetime copy.
+/// Callers that need the C-facing pointer take `.as_ptr()` of the result.
+pub fn strcache_add(ctx: &crate::execctx::ExecContext, s: &CStr) -> &'static CStr {
+    strcache_intern(ctx, s.to_bytes())
 }
 
 /// Intern the first `len` bytes of `str` and return the canonical pointer. The
@@ -294,6 +291,29 @@ mod tests {
         // The context is gone; the interned name is still valid.
         assert_eq!(name.to_bytes(), b"strcache-intern-test/Makefile");
         assert_eq!(name.to_bytes_with_nul().last(), Some(&0));
+    }
+
+    /// `strcache_add` interns a `&CStr` by its bytes: the result is the same
+    /// canonical entry `strcache_add_bytes` hands out, and it is cached.
+    #[test]
+    fn strcache_add_interns_cstr_bytes() {
+        let ctx = crate::execctx::ExecContext::default();
+        let owned = std::ffi::CString::new("strcache-add-test/foo.mk").unwrap();
+        let cached = strcache_add(&ctx, &owned);
+        assert_eq!(cached, owned.as_c_str());
+        assert_ne!(
+            cached.as_ptr(),
+            owned.as_ptr(),
+            "the cache keeps its own copy"
+        );
+        assert_eq!(
+            cached.as_ptr(),
+            strcache_add_bytes(&ctx, b"strcache-add-test/foo.mk")
+        );
+        assert!(
+            ::core::ptr::eq(cached, strcache_add(&ctx, c"strcache-add-test/foo.mk"))
+        );
+        assert_ne!(strcache_iscached(cached.as_ptr()), 0);
     }
 
     #[test]

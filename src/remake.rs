@@ -2451,7 +2451,7 @@ unsafe fn library_search(
                 if !mtime_ptr.is_null() {
                     *mtime_ptr = mtime;
                 }
-                file = strcache_add(ctx, libbuf);
+                file = strcache_add(ctx, ::core::ffi::CStr::from_ptr(libbuf)).as_ptr();
                 break;
             } else {
                 let mut vpath_index: ::core::ffi::c_uint = 0;
@@ -2520,7 +2520,7 @@ unsafe fn library_search(
                     if mtime != NONEXISTENT_MTIME as uintmax_t
                         && (file.is_null() || vpath_index_0 < best_vpath)
                     {
-                        file = strcache_add(ctx, buf);
+                        file = strcache_add(ctx, ::core::ffi::CStr::from_ptr(buf)).as_ptr();
                         best_vpath = vpath_index_0;
                         if !mtime_ptr.is_null() {
                             *mtime_ptr = mtime;
