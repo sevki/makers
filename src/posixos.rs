@@ -813,7 +813,7 @@ pub unsafe fn osync_setup(ctx: &crate::execctx::ExecContext) {
     // `nm` is an `xmalloc`'d name (null on failure): keep an owned copy and
     // free the original, which this function used to adopt as-is.
     let name = (!nm.is_null()).then(|| CStr::from_ptr(nm).to_owned());
-    free(nm as *mut c_void);
+    free(nm.cast());
     ctx.osync_tmpfile.set(name);
     ctx.osync_handle.0.store(h, Ordering::Relaxed);
     fd_noinherit(h);
