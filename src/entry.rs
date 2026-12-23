@@ -5207,46 +5207,45 @@ pub unsafe fn print_data_base(ctx: &crate::execctx::ExecContext) {
         b"\n\n",
     ]);
 }
+/// Settle the jobserver at the end of a run (or before re-exec): return any
+/// tokens this make still holds, have the master make drain the pipe and
+/// check the count, then clear the jobserver state.
+///
+/// A `status` of 2 (make failed) releases held tokens back to the pipe; any
+/// other status treats held tokens as an internal accounting bug and
+/// diagnoses it instead.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// Releases, drains and closes the live jobserver fds owned by `ctx`; must
+/// run single-threaded on the live run's context.
 pub unsafe fn clean_jobserver(ctx: &crate::execctx::ExecContext, status: i32) {
-    if jobserver_enabled(ctx) != 0 && jobserver_tokens(ctx) != 0 {
-        if status != 2 {
-            error(
-                ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                INTSTR_LENGTH,
-                b"INTERNAL: exiting with %u jobserver tokens (should be 0)!\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Uint(jobserver_tokens(ctx) as u64)],
-            );
-        } else {
-            loop {
-                ctx.jobserver_tokens.0.fetch_sub(1, Ordering::Relaxed);
-                if jobserver_tokens(ctx) == 0 {
-                    break;
-                }
+    let held = jobserver_tokens(ctx);
+    if jobserver_enabled(ctx) != 0 && held != 0 {
+        if status == 2 {
+            // Keep the one implicit token; hand every other one back.
+            while ctx.jobserver_tokens.0.fetch_sub(1, Ordering::Relaxed) > 1 {
                 jobserver_release(ctx, 0);
             }
+        } else {
+            crate::output::msg::error(
+                ctx,
+                None,
+                &format!("INTERNAL: exiting with {held} jobserver tokens (should be 0)!"),
+            );
         }
     }
     let master_slots = master_job_slots(ctx);
     if master_slots != 0 {
-        let tokens: ::core::ffi::c_uint =
-            (1 as ::core::ffi::c_uint).wrapping_add(jobserver_acquire_all(ctx));
+        let tokens = jobserver_acquire_all(ctx).wrapping_add(1);
         if tokens != master_slots {
-            error(
+            crate::output::msg::error(
                 ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                INTSTR_LENGTH.wrapping_mul(2),
-                b"INTERNAL: exiting with %u jobserver tokens available; should be %u!\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-                &[
-                    FmtArg::Uint((tokens) as u32 as u64),
-                    FmtArg::Uint((master_slots) as u32 as u64),
-                ],
+                None,
+                &format!(
+                    "INTERNAL: exiting with {tokens} jobserver tokens available; \
+                     should be {master_slots}!"
+                ),
             );
         }
     }
