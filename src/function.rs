@@ -4633,8 +4633,8 @@ pub unsafe fn func_shell_base(
     trim_newlines: i32,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
     let mut child: ChildBase = ChildBase {
-        cmd_name: ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        environment: ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+        cmd_name: None,
+        environment: None,
         output: output {
             out: 0,
             err: 0,
@@ -4670,7 +4670,7 @@ pub unsafe fn func_shell_base(
     // run on the error path too (the cleanup-paths contract from #561).
     let rejected: Option<crate::build_result::BuildError> = 'shell: {
         child.environment = match target_environment(ctx, None, 0) {
-            Ok(env) => env,
+            Ok(env) => Some(env),
             Err(e) => break 'shell Some(e),
         };
         if pipe(&raw mut pipedes as *mut i32) < 0 {

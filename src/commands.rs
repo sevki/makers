@@ -948,8 +948,8 @@ mod delete_child_targets_unsafe_oracle {
 
     fn child(file: FileId, pid: libc::pid_t, deleted: u32) -> Child {
         Child {
-            cmd_name: ::core::ptr::null_mut(),
-            environment: ::core::ptr::null_mut(),
+            cmd_name: None,
+            environment: None,
             output: output {
                 out: 0,
                 err: 0,

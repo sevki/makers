@@ -1986,6 +1986,15 @@ pub fn should_export(ctx: &crate::execctx::ExecContext, v: &variable) -> bool {
     let export_all = crate::entry::opt_export_all_variables(ctx);
     should_export_decision(v.export(), v.origin(), v.exportable() != 0, export_all)
 }
+/// Turn one [`concat`]-built `NAME=value` buffer into an environment entry.
+/// `concat` NUL-terminates and its parts are C-string bytes, so the buffer
+/// holds exactly one NUL, at the end.
+fn env_entry(bytes: Vec<u8>) -> ::std::ffi::CString {
+    ::std::ffi::CString::from_vec_with_nul(bytes).expect("concat yields one trailing NUL")
+}
+/// Build the environment for a child process (for `file`'s recipe, or for
+/// `$(shell)` when `file` is `None`).
+///
 /// # Safety
 ///
 /// C-style API operating on raw pointers inherited from the c2rust
@@ -1994,7 +2003,7 @@ pub unsafe fn target_environment(
     ctx: &crate::execctx::ExecContext,
     file: Option<FileId>,
     recursive: i32,
-) -> Result<*mut *mut ::core::ffi::c_char, crate::build_result::BuildError> {
+) -> Result<crate::job::ChildEnv, crate::build_result::BuildError> {
     let set_list: *mut variable_set_list;
     // For a target context, build the transient per-file variable chain and
     // install it as current so the nested `recursively_expand_for_file` calls
@@ -2028,8 +2037,6 @@ pub unsafe fn target_environment(
     };
     let mut v_slot: *mut *mut variable;
     let mut v_end: *mut *mut variable;
-    let result_0: *mut *mut ::core::ffi::c_char;
-    let mut result: *mut *mut ::core::ffi::c_char;
     let mut invalid: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
     let mut added_shell: i32 = ctx.shell_var.0.get().value.is_null() as i32;
     let mut found_makelevel: i32 = 0;
@@ -2113,12 +2120,7 @@ pub unsafe fn target_environment(
         }
         s = sr.next;
     }
-    result_0 = xmalloc(
-        (table.ht_fill as size_t)
-            .wrapping_add(3)
-            .wrapping_mul(::core::mem::size_of::<*mut ::core::ffi::c_char>() as size_t),
-    ) as *mut *mut ::core::ffi::c_char;
-    result = result_0;
+    let mut result: Vec<::std::ffi::CString> = Vec::new();
     v_slot = table.ht_vec as *mut *mut variable;
     v_end = v_slot.offset(table.ht_size as isize);
     // Held rather than `?`-ed inside the walk: the teardown at the tail — the
@@ -2276,13 +2278,11 @@ pub unsafe fn target_environment(
                         }
                     }
                 }
-                let fresh10 = result;
-                result = result.offset(1_i32 as isize);
-                *fresh10 = xstrdup(concat(&[
+                result.push(env_entry(concat(&[
                     cstr_bytes_or_empty((*v_0).name),
                     b"=",
                     cstr_bytes_or_empty(value),
-                ]).as_ptr() as *const ::core::ffi::c_char);
+                ])));
                 free(cp as *mut ::core::ffi::c_void);
             }
         }
@@ -2290,27 +2290,17 @@ pub unsafe fn target_environment(
     }
     if added_shell == 0 {
         let shell_var = ctx.shell_var.0.get();
-        let fresh11 = result;
-        result = result.offset(1_i32 as isize);
-        *fresh11 = xstrdup(concat(&[
+        result.push(env_entry(concat(&[
             cstr_bytes_or_empty(shell_var.name),
             b"=",
             cstr_bytes_or_empty(shell_var.value),
-        ]).as_ptr() as *const ::core::ffi::c_char);
+        ])));
     }
     if found_makelevel == 0 {
-        let mut val_0: [::core::ffi::c_char; 33] = [0; 33];
-        sprintf(
-            &raw mut val_0 as *mut ::core::ffi::c_char,
-            b"%s=%u\0" as *const u8 as *const ::core::ffi::c_char,
-            MAKELEVEL_NAME.as_ptr(),
-            ctx.makelevel().wrapping_add(1),
-        );
-        let fresh12 = result;
-        result = result.offset(1_i32 as isize);
-        *fresh12 = xstrdup(&raw mut val_0 as *mut ::core::ffi::c_char);
+        // `MAKELEVEL=<n>`, the former `sprintf("%s=%u", ...)`.
+        let level = format!("{}", ctx.makelevel().wrapping_add(1));
+        result.push(env_entry(concat(&[b"MAKELEVEL", b"=", level.as_bytes()])));
     }
-    *result = ::core::ptr::null_mut::<::core::ffi::c_char>();
     hash_free(&mut table, false);
     if file.is_none() {
         ctx.env_recursion
@@ -2326,11 +2316,8 @@ pub unsafe fn target_environment(
     match rejected {
         // The environment block is incomplete, so it is released rather than
         // handed to a caller that would treat it as a finished `envp`.
-        Some(e) => {
-            free(result_0 as *mut ::core::ffi::c_void);
-            Err(e)
-        }
-        None => Ok(result_0),
+        Some(e) => Err(e),
+        None => Ok(crate::job::ChildEnv::new(result)),
     }
 }
 /// Apply the side effect of assigning one of the special variables
