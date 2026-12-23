@@ -819,17 +819,6 @@ pub unsafe fn error(
     outputs(ctx, 1, out.as_ptr().cast());
 }
 
-/// Safe, location-less counterpart to [`error`] for an already-formatted
-/// byte message: writes `<program prefix><msg>\n` to stderr. Bytes are
-/// copied verbatim, so non-UTF-8 file names print exactly as with `%s`.
-pub(crate) fn error_bytes(ctx: &ExecContext, msg: &[u8]) {
-    let mut out: Vec<u8> = Vec::new();
-    push_error_prefix(ctx, &mut out, None, ctx.makelevel(), false);
-    out.extend_from_slice(msg);
-    out.push(b'\n');
-    msg::write_line(ctx, out, true);
-}
-
 /// Like [`error`] but adds the `*** ` marker and `.  Stop.` suffix, then
 /// dies with `MAKE_FAILURE`.
 ///

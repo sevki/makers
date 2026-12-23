@@ -1250,7 +1250,7 @@ pub fn remove_intermediates(ctx: &crate::execctx::ExecContext, sig: i32) {
             let mut msg = b"*** deleting intermediate file '".to_vec();
             msg.extend_from_slice(cname.to_bytes());
             msg.push(b'\'');
-            crate::output::error_bytes(ctx, &msg);
+            crate::output::error_bytes(ctx, None, &msg);
         } else {
             if !doneany && 0x1_i32 & db_level(ctx) != 0 {
                 crate::output::trace_out(b"Removing intermediate files...\n");
@@ -1269,7 +1269,7 @@ pub fn remove_intermediates(ctx: &crate::execctx::ExecContext, sig: i32) {
             msg.extend_from_slice(cname.to_bytes());
             msg.extend_from_slice(b": ");
             msg.extend_from_slice(crate::misc::strerror_text(&e).as_bytes());
-            crate::output::error_bytes(ctx, &msg);
+            crate::output::error_bytes(ctx, None, &msg);
             doneany = false;
         }
     }

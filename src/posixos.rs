@@ -15,8 +15,8 @@ use std::sync::atomic::Ordering;
 
 use libc::{
     __errno_location, EAGAIN, EBADF, EINTR, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, FD_SET,
-    O_APPEND, O_EXCL, O_NONBLOCK, O_WRONLY, SEEK_SET, close, fcntl, free, open, perror, read,
-    sigset_t, sprintf, strcmp, strerror, timespec, write,
+    O_APPEND, O_EXCL, O_NONBLOCK, O_WRONLY, SEEK_SET, close, fcntl, free, open, read, sigset_t,
+    sprintf, strcmp, strerror, timespec, write,
 };
 // `flock`/`mkfifo`/`pipe`/`pselect`/`sigemptyset` and the `F_SETLKW`/
 // `F_UNLCK`/`F_WRLCK`/`O_TMPFILE` constants are part of the jobserver/
