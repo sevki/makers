@@ -2637,8 +2637,6 @@ pub unsafe fn main_0(
         i_1 = 0;
         while i_1 < options.makefiles.borrow().len() {
             if options.makefiles.borrow()[i_1].as_bytes() == b"-" {
-                let mut newnm: *mut ::core::ffi::c_char =
-                    ::core::ptr::null_mut::<::core::ffi::c_char>();
                 if options.stdin_offset.get() >= 0 {
                     return Err(fatal_err(
                         &ctx,
@@ -2649,7 +2647,7 @@ pub unsafe fn main_0(
                         &[],
                     ));
                 }
-                let Some(mut outfile) = get_tmpfile(&ctx, &raw mut newnm) else {
+                let Some((mut outfile, newnm)) = get_tmpfile(&ctx) else {
                     return Err(fatal_err(
                         &ctx,
                         ::core::ptr::null_mut::<Floc>(),
@@ -2677,11 +2675,11 @@ pub unsafe fn main_0(
                             return Err(fatal_err(
                                 &ctx,
                                 ::core::ptr::null_mut::<Floc>(),
-                                (strlen(newnm) as size_t).wrapping_add(strlen(es) as size_t),
+                                newnm.as_bytes().len().wrapping_add(strlen(es) as size_t),
                                 b"fwrite: temporary file %s: %s\0"
                                     as *const u8 as *const ::core::ffi::c_char,
                                 &[
-                                    FmtArg::Str((newnm) as *const ::core::ffi::c_char),
+                                    FmtArg::Str(newnm.as_ptr()),
                                     FmtArg::Str(es as *const ::core::ffi::c_char),
                                 ],
                             ));
@@ -2689,13 +2687,12 @@ pub unsafe fn main_0(
                     }
                 }
                 drop(outfile);
-                let cached = strcache_add(&ctx, newnm);
+                let cached = strcache_add(&ctx, newnm.as_ptr());
                 options.makefiles.borrow_mut()[i_1] =
                     ::core::ffi::CStr::from_ptr(cached).to_owned();
                 options.stdin_offset.set(i_1 as i32);
                 *ctx.temp_stdin_name.borrow_mut() =
                     Some(::core::ffi::CStr::from_ptr(cached).to_owned());
-                free(newnm as *mut ::core::ffi::c_void);
             }
             i_1 = i_1.wrapping_add(1);
         }

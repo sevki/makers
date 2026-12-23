@@ -859,29 +859,35 @@ pub(crate) fn remove_file_retrying(name: &::core::ffi::CStr) -> ::std::io::Resul
     }
 }
 
-/// Create a read-write temporary file (the former `fopen "wb+"`); `*name`
-/// receives the `xmalloc`'d file name. Returns `None` on failure (after
+/// Create a read-write temporary file (the former `fopen "wb+"`) and return
+/// it together with its owned name. Returns `None` on failure (after
 /// `open_named_tmpfd` reported the error). The C version's separate
 /// `fdopen` failure path is gone: wrapping an already-open fd in a
 /// `std::fs::File` cannot fail.
 ///
+/// Replaces the c2rust `name: *mut *mut c_char` out-parameter, whose
+/// `xmalloc`'d name every caller had to `free`.
+///
 /// # Safety
-/// `name` must be non-null and valid for writes; the caller takes ownership
-/// of `*name`.
+/// Always safe in practice; `unsafe` only for the libc temp-file calls.
 pub unsafe fn get_tmpfile(
     ctx: &crate::execctx::ExecContext,
-    name: *mut *mut c_char,
-) -> Option<std::fs::File> {
-    let name = name.as_mut().expect("get_tmpfile: name must be non-null");
-
+) -> Option<(std::fs::File, ::std::ffi::CString)> {
     let (fd, tmpnm) = open_named_tmpfd(ctx);
-    *name = tmpnm;
     if fd < 0 {
+        // `open_named_tmpfd` already reported the error; the name is null.
         return None;
     }
-    // SAFETY: `open_named_tmpfd` hands back exclusive ownership of an open
-    // fd; the `File` now owns it and closes it on drop.
-    Some(<std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd))
+    // Take an owned copy of the `xmalloc`'d name and release the original
+    // right away, so no raw char pointer outlives this call.
+    let name = ::core::ffi::CStr::from_ptr(tmpnm).to_owned();
+    free(tmpnm.cast());
+    // `open_named_tmpfd` hands back exclusive ownership of an open fd; the
+    // `File` now owns it and closes it on drop.
+    Some((
+        <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd),
+        name,
+    ))
 }
 
 #[cfg(test)]
@@ -1112,27 +1118,67 @@ mod tmpfile_tests {
     fn get_tmpfile_round_trips_and_names_the_file() {
         use std::io::{Read, Seek, Write};
         let ctx = crate::execctx::ExecContext::default();
-        let mut name: *mut c_char = null_mut();
-        unsafe {
-            let mut fp = get_tmpfile(&ctx, &mut name).expect("get_tmpfile returned no file");
-            assert!(!name.is_null(), "get_tmpfile left the name unset");
+        let (mut fp, name) = unsafe { get_tmpfile(&ctx) }.expect("get_tmpfile returned no file");
+        assert!(
+            !name.as_bytes().is_empty(),
+            "get_tmpfile left the name empty"
+        );
 
-            let data = b"crap-coverage-probe\n";
-            fp.write_all(data).expect("write to temp file");
-            fp.rewind().expect("rewind temp file");
+        let data = b"crap-coverage-probe\n";
+        fp.write_all(data).expect("write to temp file");
+        fp.rewind().expect("rewind temp file");
 
-            let mut buf = [0u8; 32];
-            fp.read_exact(&mut buf[..data.len()]).expect("read back");
-            assert_eq!(&buf[..data.len()], data);
+        let mut buf = [0u8; 32];
+        fp.read_exact(&mut buf[..data.len()]).expect("read back");
+        assert_eq!(&buf[..data.len()], data);
 
-            drop(fp);
-            assert_eq!(
-                libc::unlink(name),
-                0,
-                "temp file should still exist to unlink"
-            );
-            libc::free(name.cast());
+        drop(fp);
+        super::remove_file_retrying(&name).expect("temp file should still exist to unlink");
+    }
+
+    /// The pre-cleanup out-parameter `get_tmpfile`, kept verbatim as a test
+    /// oracle.
+    unsafe fn get_tmpfile_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: *mut *mut c_char,
+    ) -> Option<std::fs::File> {
+        let name = name.as_mut().expect("get_tmpfile: name must be non-null");
+
+        let (fd, tmpnm) = open_named_tmpfd(ctx);
+        *name = tmpnm;
+        if fd < 0 {
+            return None;
         }
+        Some(<std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd))
+    }
+
+    /// The owned-name `get_tmpfile` and the out-parameter oracle both create
+    /// a fresh file from the same `<tmpdir>/GmXXXXXX` template: same name
+    /// shape, distinct files, both writable and still present on disk.
+    #[test]
+    fn get_tmpfile_matches_unsafe_oracle() {
+        use std::io::Write;
+        let ctx = crate::execctx::ExecContext::default();
+        let template = super::get_tmptemplate(&ctx).into_bytes();
+        let prefix = &template[..template.len() - b"XXXXXX".len()];
+
+        let (mut new_fp, new_name) = unsafe { get_tmpfile(&ctx) }.expect("safe version");
+        let mut raw: *mut c_char = null_mut();
+        let mut old_fp = unsafe { get_tmpfile_unsafe_oracle(&ctx, &mut raw) }.expect("oracle");
+        assert!(!raw.is_null());
+        let old_name = unsafe { ::core::ffi::CStr::from_ptr(raw) }.to_owned();
+        unsafe { libc::free(raw.cast()) };
+
+        for (fp, name) in [(&mut new_fp, &new_name), (&mut old_fp, &old_name)] {
+            let bytes = name.as_bytes();
+            assert_eq!(bytes.len(), template.len(), "{name:?}");
+            assert!(bytes.starts_with(prefix), "{name:?} vs {prefix:?}");
+            fp.write_all(b"x").expect("writable");
+        }
+        assert_ne!(new_name, old_name);
+        drop((new_fp, old_fp));
+        super::remove_file_retrying(&new_name).expect("safe file exists");
+        super::remove_file_retrying(&old_name).expect("oracle file exists");
     }
 
     // The anonymous path takes the `os_anontmp` / unlink-immediately branch and
