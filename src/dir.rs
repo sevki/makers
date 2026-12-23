@@ -478,65 +478,57 @@ unsafe fn dir_lookup_exists_p(
     }
 }
 
-/// Record that `filename` is an impossible target: make tried to build it
-/// and couldn't, so don't consider it again this command.
+/// Split `filename` at its final slash, look the directory part up, and
+/// return its cached contents — creating a standalone entry when the
+/// directory has none — alongside the base name. Split out of
+/// [`file_impossible`] so that function needs no raw-pointer access.
 ///
 /// # Safety
-///
-/// `filename` must be NUL-terminated; the directory tables must be
-/// initialized.
-/// Split `filename` at its final slash and look the directory part up,
-/// returning it alongside the base name. Split out of [`file_impossible`] so
-/// both arms share one lookup and the `Result` seam costs that frame no
-/// decision point.
-///
-/// # Safety
-/// `filename` must be NUL-terminated; the directory tables must be initialized.
-unsafe fn split_for_directory(
+/// The directory tables must be initialized. The returned contents borrow
+/// is backed by the context's directory cache, which is never freed, and
+/// must not be held across another access to the same entry.
+unsafe fn impossible_contents<'a, 'n>(
     ctx: &crate::execctx::ExecContext,
-    filename: *const c_char,
-) -> Result<(*mut directory, *const c_char), crate::build_result::BuildError> {
-    match split_dir(::core::ffi::CStr::from_ptr(filename)) {
-        None => find_directory(ctx, c".".as_ptr()).map(|d| (d, filename)),
-        Some((dirname, base)) => {
-            find_directory(ctx, dirname.as_ptr().cast()).map(|d| (d, base.as_ptr()))
+    filename: &'n ::core::ffi::CStr,
+) -> Result<(&'a mut DirectoryContents, &'n ::core::ffi::CStr), crate::build_result::BuildError> {
+    // `split` owns the dirname buffer, so it must outlive the lookup below.
+    let split = split_dir(filename);
+    let (dirname, base) = match &split {
+        None => (c".".as_ptr(), filename),
+        Some((dirname, base)) => (dirname.as_ptr().cast::<c_char>(), *base),
+    };
+    find_directory(ctx, dirname).map(|d| {
+        let dir = d.as_mut().expect("find_directory never returns null");
+        if dir.contents.is_null() {
+            // The directory was never stat'd or couldn't be; create a standalone
+            // contents entry just to hold impossible names. It is not in the
+            // dev/ino table (there is no stat to key it by), so leak it like the
+            // former `xcalloc` did — the cache lives for the whole run.
+            dir.contents = Box::into_raw(Box::new(DirectoryContents {
+                key: None,
+                dirfiles: None,
+                counter: 0,
+                dirstream: None,
+            }));
         }
-    }
+        (&mut *dir.contents, base)
+    })
 }
 
 /// Record that `filename` is an impossible target: make tried to build it
 /// and couldn't, so don't consider it again this command.
-///
-/// # Safety
-///
-/// `filename` must be NUL-terminated; the directory tables must be
-/// initialized.
-pub unsafe fn file_impossible(
+pub fn file_impossible(
     ctx: &crate::execctx::ExecContext,
-    filename: *const c_char,
+    filename: &::core::ffi::CStr,
 ) -> Result<(), crate::build_result::BuildError> {
-    let (dir, filename) = split_for_directory(ctx, filename)?;
-    let dir = dir.as_mut().expect("find_directory never returns null");
-
-    if dir.contents.is_null() {
-        // The directory was never stat'd or couldn't be; create a standalone
-        // contents entry just to hold impossible names. It is not in the dev/ino
-        // table (there is no stat to key it by), so leak it like the former
-        // `xcalloc` did — the cache lives for the whole run.
-        dir.contents = Box::into_raw(Box::new(DirectoryContents {
-            key: None,
-            dirfiles: None,
-            counter: 0,
-            dirstream: None,
-        }));
-    }
-    let dc = dir.contents.as_mut().expect("just ensured non-null");
-    let key = ::core::ffi::CStr::from_ptr(filename).to_bytes();
+    // SAFETY: the directory tables live on `ctx`, and `dc` is used only for
+    // the single insert below, before any other directory-cache access.
+    let (dc, base) = unsafe { impossible_contents(ctx, filename) }?;
     // First record wins, matching the FFI table's no-replace insert: an
     // existing (real) entry for this name is left untouched.
     dc.dirfiles
         .get_or_insert_with(FxHashMap::default)
-        .entry(Box::from(key))
+        .entry(Box::from(base.to_bytes()))
         .or_insert(DirFileEntry {
             kind: None,
             impossible: true,
@@ -1371,8 +1363,7 @@ mod open_dirstream_tests {
         // An impossible marker for a name not on disk is left out of the snapshot.
         let ghost = std::ffi::CString::new(format!("{manifest}/src/ghost-impossible.o")).unwrap();
         let with_ghost = check(&src, |ctx| {
-            // SAFETY: `ghost` is NUL-terminated.
-            unsafe { file_impossible(ctx, ghost.as_ptr()) }.expect("file_impossible");
+            file_impossible(ctx, &ghost).expect("file_impossible");
         }).expect("src is a readable directory");
         assert!(
             !with_ghost
@@ -1380,5 +1371,106 @@ mod open_dirstream_tests {
                 .any(|(n, _)| &**n == b"ghost-impossible.o")
         );
         assert_eq!(with_ghost, entries);
+    }
+}
+
+/// `file_impossible` differentially tested against its pre-cleanup body.
+#[cfg(test)]
+mod file_impossible_tests {
+    use super::{
+        DirFileEntry, DirectoryContents, directory, file_impossible, file_impossible_p,
+        find_directory, split_dir,
+    };
+    use crate::execctx::ExecContext;
+    use ::core::ffi::{CStr, c_char};
+    use rustc_hash::FxHashMap;
+
+    /// The pre-cleanup `split_for_directory`, verbatim.
+    unsafe fn split_for_directory(
+        ctx: &ExecContext,
+        filename: *const c_char,
+    ) -> Result<(*mut directory, *const c_char), crate::build_result::BuildError> {
+        match split_dir(::core::ffi::CStr::from_ptr(filename)) {
+            None => find_directory(ctx, c".".as_ptr()).map(|d| (d, filename)),
+            Some((dirname, base)) => {
+                find_directory(ctx, dirname.as_ptr().cast()).map(|d| (d, base.as_ptr()))
+            }
+        }
+    }
+
+    /// The pre-cleanup `file_impossible`, verbatim.
+    unsafe fn file_impossible_unsafe_oracle(
+        ctx: &ExecContext,
+        filename: *const c_char,
+    ) -> Result<(), crate::build_result::BuildError> {
+        let (dir, filename) = split_for_directory(ctx, filename)?;
+        let dir = dir.as_mut().expect("find_directory never returns null");
+
+        if dir.contents.is_null() {
+            dir.contents = Box::into_raw(Box::new(DirectoryContents {
+                key: None,
+                dirfiles: None,
+                counter: 0,
+                dirstream: None,
+            }));
+        }
+        let dc = dir.contents.as_mut().expect("just ensured non-null");
+        let key = ::core::ffi::CStr::from_ptr(filename).to_bytes();
+        dc.dirfiles
+            .get_or_insert_with(FxHashMap::default)
+            .entry(Box::from(key))
+            .or_insert(DirFileEntry {
+                kind: None,
+                impossible: true,
+            });
+        Ok(())
+    }
+
+    /// `file_impossible_p` for each probe after marking `marks` with one
+    /// implementation on a fresh context.
+    fn verdicts(marks: &[&CStr], probes: &[&CStr], oracle: bool) -> Vec<i32> {
+        let ctx = ExecContext::default();
+        for name in marks {
+            if oracle {
+                // SAFETY: `name` is NUL-terminated.
+                unsafe { file_impossible_unsafe_oracle(&ctx, name.as_ptr()) }.expect("oracle");
+            } else {
+                file_impossible(&ctx, name).expect("new");
+            }
+        }
+        probes
+            .iter()
+            .map(|p| {
+                // SAFETY: `p` is NUL-terminated.
+                unsafe { file_impossible_p(&ctx, p.as_ptr()) }.expect("probe")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn differential() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let in_src = std::ffi::CString::new(format!("{manifest}/src/ghost.o")).unwrap();
+        let real = std::ffi::CString::new(format!("{manifest}/src/dir.rs")).unwrap();
+        let marks: &[&CStr] = &[
+            c"plain-ghost.o",
+            c"no-such-dir.xyz/ghost.o",
+            c"/ghost-at-root.o",
+            &in_src,
+            &real,
+            c"plain-ghost.o",
+        ];
+        let probes: &[&CStr] = &[
+            c"plain-ghost.o",
+            c"no-such-dir.xyz/ghost.o",
+            c"no-such-dir.xyz/other.o",
+            c"/ghost-at-root.o",
+            &in_src,
+            &real,
+            c"unmarked.o",
+        ];
+        let new = verdicts(marks, probes, false);
+        assert_eq!(new, verdicts(marks, probes, true));
+        assert_eq!(new, [1, 0, 0, 1, 1, 1, 0]);
     }
 }
