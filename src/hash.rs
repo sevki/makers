@@ -1035,7 +1035,7 @@ mod tests {
                 unsafe {
                     hash_init(ht, 8, Some(test_hash_1), Some(test_hash_2), Some(test_cmp));
                     for key in &keys[..insert] {
-                        hash_insert(ht, ::core::ptr::from_ref(key).cast());
+                        hash_insert(ht, ::core::ptr::from_ref(key).cast::<c_void>());
                     }
                     for key in &keys[..delete] {
                         hash_delete(ht, ::core::ptr::from_ref(key).cast());
@@ -1392,7 +1392,7 @@ mod tests {
                 Some(test_cmp),
             );
             for key in &keys[..16] {
-                hash_insert(&raw mut ht, ::core::ptr::from_ref(key).cast());
+                hash_insert(&raw mut ht, ::core::ptr::from_ref(key).cast::<c_void>());
             }
             // Leave deleted slots behind so lookups probe past them.
             for key in &keys[..4] {

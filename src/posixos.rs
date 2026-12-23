@@ -1210,13 +1210,9 @@ mod tests {
             |c: &crate::execctx::ExecContext| osync_release(c),
             |c: &crate::execctx::ExecContext| unsafe { osync_release_unsafe_oracle(c) },
         ] {
-            assert_eq!(unsafe { osync_acquire(&ctx) }, 1);
+            assert!(osync_acquire(&ctx));
             release(&ctx);
-            assert_eq!(
-                unsafe { osync_acquire(&ctx) },
-                1,
-                "lock re-taken after release"
-            );
+            assert!(osync_acquire(&ctx), "lock re-taken after release");
             release(&ctx);
         }
         drop(file);
