@@ -3533,6 +3533,41 @@ pub struct ParsedName {
     pub wait: bool,
 }
 
+/// Safe front end to [`parse_file_seq`] over an owned byte buffer, with no
+/// name prefix.
+///
+/// Parsing starts at `buf[start]` and stops at a character in `stopmap` or at
+/// the end of the buffer. A NUL is appended to `buf` first unless it already
+/// ends in one, so the parser never runs past the buffer; it may rewrite
+/// `buf` in place while unquoting. Returns the parsed names and the index in
+/// `buf` of the character it stopped on (a NUL when the text ran out).
+///
+/// # Panics
+///
+/// If `start` is past the terminating NUL.
+pub fn parse_file_seq_buf(
+    ctx: &crate::execctx::ExecContext,
+    buf: &mut Vec<u8>,
+    start: usize,
+    stopmap: i32,
+    flags: i32,
+) -> Result<(Vec<ParsedName>, usize), crate::build_result::BuildError> {
+    if buf.last() != Some(&0) {
+        buf.push(0);
+    }
+    let base = buf.as_ptr().addr();
+    // A non-empty tail of `buf` always ends in the NUL appended above.
+    let tail = buf
+        .get_mut(start..)
+        .filter(|t| !t.is_empty())
+        .expect("parse_file_seq_buf: start past the terminating NUL");
+    let mut p: *mut ::core::ffi::c_char = tail.as_mut_ptr().cast();
+    // SAFETY: `p` points into `buf`, which is writable, lives across the call
+    // and ends in a NUL; the parser stays within it, stopping at that NUL.
+    let names = unsafe { parse_file_seq(ctx, &raw mut p, 0, stopmap, ::core::ptr::null(), flags) }?;
+    Ok((names, p.addr() - base))
+}
+
 /// Parse a whitespace-separated file sequence into an owned `Vec<ParsedName>`,
 /// the pointer-free keystone replacing the c2rust intrusive-chain
 /// `parse_file_seq`. Globbing, archive-member (`lib(member)`) expansion, tilde

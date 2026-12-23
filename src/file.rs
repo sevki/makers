@@ -337,7 +337,6 @@ use crate::{
     expand::{expand_string_buf, expand_string_for_file, variable_buffer_byte},
     floc::Floc,
     output::{FmtArg, error, fatal_err, perror_with_name},
-    read::parse_file_seq,
     variable::{
         initialize_file_variables, lookup_variable, print_file_variables, print_target_variables,
     },
@@ -1311,8 +1310,8 @@ pub fn split_prereqs(
 ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
     /// Recognise `.WAIT` pseudo-prerequisites.
     const PARSEFS_WAIT: i32 = 0x40;
-    // The parser walks a NUL-terminated, writable C string; give it its own.
-    let mut buf: Vec<u8> = list.iter().copied().chain(::core::iter::once(0)).collect();
+    // The parser rewrites its input in place; give it its own copy.
+    let mut buf: Vec<u8> = list.to_vec();
 
     let mut deps: Vec<DepNode> = Vec::new();
     let mut start = 0;
@@ -1322,27 +1321,14 @@ pub fn split_prereqs(
         (crate::entry::MAP_PIPE, false),
         (crate::entry::MAP_NUL, true),
     ] {
-        let base = buf.as_mut_ptr();
-        let mut p = buf[start..].as_mut_ptr().cast::<::core::ffi::c_char>();
-        // SAFETY: `p` points into `buf`, which is writable and NUL-terminated;
-        // the parser only advances `p` within it, stopping at the NUL.
-        let names = unsafe {
-            parse_file_seq(
-                ctx,
-                &raw mut p,
-                ::core::mem::size_of::<dep>(),
-                stopmap,
-                ::core::ptr::null(),
-                PARSEFS_WAIT,
-            )
-        }?;
+        let (names, stop) =
+            crate::read::parse_file_seq_buf(ctx, &mut buf, start, stopmap, PARSEFS_WAIT)?;
         deps.extend(names.into_iter().map(|n| DepNode {
             ignore_mtime: order_only,
             ..dep_node_from_name(n.name, n.wait, false)
         }));
-        // `p` now rests on the `|` separating the order-only prerequisites, or
-        // on the terminating NUL when there are none.
-        let stop = p.addr() - base.addr();
+        // `stop` is the `|` separating the order-only prerequisites, or the
+        // terminating NUL when there are none.
         if buf[stop] == 0 {
             break;
         }
@@ -2641,7 +2627,10 @@ pub const FILE_TIMESTAMP_HI_RES: i32 = 1;
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::entry::initialize_stopchar_map, std::sync::Mutex};
+    use {
+        super::*, crate::entry::initialize_stopchar_map, crate::read::parse_file_seq,
+        std::sync::Mutex,
+    };
 
     /// `expand_deps` passes plain deps through, replaces second-expansion deps
     /// with their resolved expansion (static-pattern `%` becomes the stem), and
@@ -3263,6 +3252,9 @@ mod tests {
             b"  x\ty  |  ",
             b"a | b | c",
             b"|",
+            br"a\ b | c\ d e",
+            br"x\|y | z",
+            b"a\0",
         ];
         for input in inputs {
             assert_eq!(run(input, false), run(input, true), "input {input:?}");
