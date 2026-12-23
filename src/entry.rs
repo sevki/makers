@@ -3784,44 +3784,128 @@ struct OptionalArgSwitch {
 }
 
 fn optional_arg_switches(switches: &[CommandSwitch]) -> Vec<OptionalArgSwitch> {
-    let mut out = Vec::new();
-    for cs in switches {
-        if cs.c == 0 || cs.noarg_value.is_null() {
-            continue;
-        }
-        let short = if cs.c <= CHAR_MAX {
-            Some(format!("-{}", cs.c as u8 as char))
-        } else {
-            None
-        };
-        let mut longs = Vec::new();
-        if !cs.long_name.is_null() {
-            // SAFETY: `long_name` was just checked non-null; every table
-            // entry's `long_name` is either null or a valid NUL-terminated
-            // `&'static str` literal.
-            if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(cs.long_name) }.to_str() {
-                if !s.is_empty() {
-                    longs.push(format!("--{}", s));
+    // Only ever called below with a non-null `long_name` from the switch
+    // table or a `LONG_OPTION_ALIASES` `name`.
+    let table_str = |p: *const ::core::ffi::c_char| -> Option<&'static str> {
+        // SAFETY: every caller passes a non-null pointer to one of the
+        // switch/alias tables' NUL-terminated `'static` byte-string literals.
+        unsafe { ::core::ffi::CStr::from_ptr(p) }.to_str().ok()
+    };
+    switches
+        .iter()
+        .filter(|cs| cs.c != 0 && !cs.noarg_value.is_null())
+        .map(|cs| {
+            let short = u8::try_from(cs.c)
+                .ok()
+                .filter(|_| cs.c <= CHAR_MAX)
+                .map(|b| format!("-{}", char::from(b)));
+            let long_name = Some(cs.long_name)
+                .filter(|p| !p.is_null())
+                .and_then(table_str)
+                .filter(|s| !s.is_empty());
+            let aliases = LONG_OPTION_ALIASES
+                .iter()
+                .filter(|alias| alias.val == cs.c && alias.has_arg == optional_argument)
+                .filter_map(|alias| table_str(alias.name));
+            let longs = long_name
+                .into_iter()
+                .chain(aliases)
+                .map(|s| format!("--{s}"))
+                .collect();
+            OptionalArgSwitch {
+                c: cs.c,
+                short,
+                longs,
+                numeric_lookahead: cs.c == i32::from(b'j') || cs.c == i32::from(b'l'),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod optional_arg_switches_oracle {
+    use super::*;
+
+    fn optional_arg_switches_unsafe_oracle(switches: &[CommandSwitch]) -> Vec<OptionalArgSwitch> {
+        let mut out = Vec::new();
+        for cs in switches {
+            if cs.c == 0 || cs.noarg_value.is_null() {
+                continue;
+            }
+            let short = if cs.c <= CHAR_MAX {
+                Some(format!("-{}", cs.c as u8 as char))
+            } else {
+                None
+            };
+            let mut longs = Vec::new();
+            if !cs.long_name.is_null() {
+                // SAFETY: `long_name` was just checked non-null; every table
+                // entry's `long_name` is either null or a valid NUL-terminated
+                // `&'static str` literal.
+                if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(cs.long_name) }.to_str() {
+                    if !s.is_empty() {
+                        longs.push(format!("--{}", s));
+                    }
                 }
             }
-        }
-        for alias in LONG_OPTION_ALIASES.iter() {
-            if alias.val == cs.c && alias.has_arg == optional_argument {
-                // SAFETY: every `LONG_OPTION_ALIASES` entry's `name` is a
-                // valid NUL-terminated `&'static str` literal.
-                if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(alias.name) }.to_str() {
-                    longs.push(format!("--{}", s));
+            for alias in LONG_OPTION_ALIASES.iter() {
+                if alias.val == cs.c && alias.has_arg == optional_argument {
+                    // SAFETY: every `LONG_OPTION_ALIASES` entry's `name` is a
+                    // valid NUL-terminated `&'static str` literal.
+                    if let Ok(s) = unsafe { ::core::ffi::CStr::from_ptr(alias.name) }.to_str() {
+                        longs.push(format!("--{}", s));
+                    }
                 }
             }
+            out.push(OptionalArgSwitch {
+                c: cs.c,
+                short,
+                longs,
+                numeric_lookahead: cs.c == 'j' as i32 || cs.c == 'l' as i32,
+            });
         }
-        out.push(OptionalArgSwitch {
-            c: cs.c,
-            short,
-            longs,
-            numeric_lookahead: cs.c == 'j' as i32 || cs.c == 'l' as i32,
-        });
+        out
     }
-    out
+
+    type Flat = (i32, Option<String>, Vec<String>, bool);
+
+    fn flatten(v: Vec<OptionalArgSwitch>) -> Vec<Flat> {
+        v.into_iter()
+            .map(|o| (o.c, o.short, o.longs, o.numeric_lookahead))
+            .collect()
+    }
+
+    #[test]
+    fn matches_oracle_on_real_switch_table() {
+        let table = switches_template();
+        let safe = flatten(optional_arg_switches(&table));
+        assert_eq!(safe, flatten(optional_arg_switches_unsafe_oracle(&table)));
+        // Sanity: the table really has optional-arg switches, including the
+        // `--max-load` alias for `-l` and the lookahead pair.
+        assert!(safe.iter().any(|(c, _, longs, la)| {
+            *c == i32::from(b'l') && *la && longs.iter().any(|l| l == "--max-load")
+        }));
+        assert!(
+            safe.iter()
+                .any(|(c, _, _, la)| *c == i32::from(b'j') && *la)
+        );
+        assert!(
+            safe.iter()
+                .any(|(c, short, _, _)| *c > CHAR_MAX && short.is_none())
+        );
+    }
+
+    #[test]
+    fn matches_oracle_on_empty_and_null_long_names() {
+        let mut table = switches_template().to_vec();
+        for cs in table.iter_mut().filter(|cs| !cs.noarg_value.is_null()) {
+            cs.long_name = ::core::ptr::null();
+        }
+        table[0].long_name = c"".as_ptr();
+        let safe = flatten(optional_arg_switches(&table));
+        assert_eq!(safe, flatten(optional_arg_switches_unsafe_oracle(&table)));
+        assert!(flatten(optional_arg_switches(&[])).is_empty());
+    }
 }
 
 /// Sentinel substituted for a *bare* optional-arg switch occurrence (see
