@@ -754,14 +754,16 @@ fn push_program_prefix(ctx: &ExecContext, out: &mut Vec<u8>, makelevel: u32, fat
     }
 }
 
-unsafe fn push_error_prefix(
+/// Append the `file:line: ` prefix for `floc`, or the program-name prefix
+/// when there is no location (or it names no file).
+fn push_error_prefix(
     ctx: &ExecContext,
     out: &mut Vec<u8>,
-    flocp: *const Floc,
+    floc: Option<&Floc>,
     makelevel: u32,
     fatal_marker: bool,
 ) {
-    if let Some((fl, filenm)) = flocp.as_ref().and_then(|fl| fl.filenm.map(|f| (fl, f))) {
+    if let Some((fl, filenm)) = floc.and_then(|fl| fl.filenm.map(|f| (fl, f))) {
         push_cstr(out, Some(filenm));
         out.push(b':');
         out.extend_from_slice(fl.lineno.wrapping_add(fl.offset).to_string().as_bytes());
@@ -811,11 +813,11 @@ pub unsafe fn error(
 ) {
     let makelevel = ctx.makelevel();
     let mut out: Vec<u8> = Vec::new();
-    push_error_prefix(ctx, &mut out, flocp, makelevel, false);
+    push_error_prefix(ctx, &mut out, flocp.as_ref(), makelevel, false);
     vformat_into(&mut out, fmt, args);
     out.push(b'\n');
     out.push(0);
-    outputs(ctx, 1, out.as_ptr() as *const ::core::ffi::c_char);
+    outputs(ctx, 1, out.as_ptr().cast());
 }
 
 /// Like [`error`] but adds the `*** ` marker and `.  Stop.` suffix, then
@@ -857,7 +859,7 @@ pub unsafe fn fatal_err(
 ) -> crate::build_result::BuildError {
     let makelevel = ctx.makelevel();
     let mut out: Vec<u8> = Vec::new();
-    push_error_prefix(ctx, &mut out, flocp, makelevel, true);
+    push_error_prefix(ctx, &mut out, flocp.as_ref(), makelevel, true);
     vformat_into(&mut out, fmt, args);
     out.extend_from_slice(b".  Stop.\n");
     out.push(0);
@@ -1058,6 +1060,87 @@ macro_rules! fatal {
     ($ctx:expr, $loc:expr, $($arg:tt)*) => {
         $crate::output::msg::fatal($ctx, $loc, &::std::format!($($arg)*))
     };
+}
+
+#[cfg(test)]
+mod error_prefix_oracle_tests {
+    use super::*;
+
+    /// The raw-pointer `push_error_prefix` that `error`/`fatal_err` used
+    /// before it took `Option<&Floc>`, kept verbatim as a test oracle.
+    unsafe fn push_error_prefix_unsafe_oracle(
+        ctx: &ExecContext,
+        out: &mut Vec<u8>,
+        flocp: *const Floc,
+        makelevel: u32,
+        fatal_marker: bool,
+    ) {
+        if let Some((fl, filenm)) = flocp.as_ref().and_then(|fl| fl.filenm.map(|f| (fl, f))) {
+            push_cstr(out, Some(filenm));
+            out.push(b':');
+            out.extend_from_slice(fl.lineno.wrapping_add(fl.offset).to_string().as_bytes());
+            out.extend_from_slice(b": ");
+            if fatal_marker {
+                out.extend_from_slice(b"*** ");
+            }
+        } else {
+            push_program_prefix(ctx, out, makelevel, fatal_marker);
+        }
+    }
+
+    /// The safe prefix builder `error` now uses matches the preserved
+    /// raw-pointer oracle for null, file-less and file-bearing locations,
+    /// at top level and nested, with and without the fatal marker.
+    #[test]
+    fn error_prefix_matches_unsafe_oracle() {
+        let ctx = ExecContext::default();
+        let with_file = Floc {
+            filenm: Some(c"Makefile"),
+            lineno: 7,
+            offset: 3,
+        };
+        let no_file = Floc {
+            filenm: None,
+            lineno: 9,
+            offset: 0,
+        };
+        let locs: [Option<&Floc>; 3] = [None, Some(&no_file), Some(&with_file)];
+        for loc in locs {
+            for makelevel in [0, 2] {
+                for fatal_marker in [false, true] {
+                    let mut safe = Vec::new();
+                    push_error_prefix(&ctx, &mut safe, loc, makelevel, fatal_marker);
+                    let mut oracle = Vec::new();
+                    let p = loc.map_or(null::<Floc>(), ::core::ptr::from_ref);
+                    unsafe {
+                        push_error_prefix_unsafe_oracle(
+                            &ctx,
+                            &mut oracle,
+                            p,
+                            makelevel,
+                            fatal_marker,
+                        );
+                    }
+                    assert_eq!(safe, oracle);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        push_error_prefix(&ctx, &mut out, Some(&with_file), 0, true);
+        assert_eq!(out, b"Makefile:10: *** ");
+    }
+
+    /// `error` itself still runs end to end with a location and arguments.
+    #[test]
+    fn error_runs_with_location() {
+        let ctx = ExecContext::default();
+        let loc = Floc {
+            filenm: Some(c"Makefile"),
+            lineno: 1,
+            offset: 0,
+        };
+        unsafe { error(&ctx, &loc, 0, c"%s".as_ptr(), &[FmtArg::Str(c"".as_ptr())]) };
+    }
 }
 
 #[cfg(test)]
