@@ -2016,35 +2016,17 @@ fn trim_whitespace_span(s: &[u8], is_ws: impl Fn(u8) -> bool) -> (usize, usize) 
     (lead, trail)
 }
 
-/// # Safety
+/// Strip make whitespace (blanks and newlines) from both ends of `s`, the
+/// slice port of C make's two-cursor `strip_whitespace (&beg, &end)`.
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn strip_whitespace(
-    begpp: *mut *const ::core::ffi::c_char,
-    endpp: *mut *const ::core::ffi::c_char,
-) -> *mut ::core::ffi::c_char {
-    let beg = *begpp;
-    let end = *endpp;
-    // `[beg, end]` is an inclusive span; it is empty when `end < beg` (e.g. an
-    // empty argument, where the caller sets `end = beg - 1`). Only touch the
-    // cursors when the span is non-empty, matching the C loops' `<=`/`>=`
-    // guards. The span length is an address difference (the accepted boundary
-    // pattern); `c_char` is one byte so this is the element count.
-    if !beg.is_null() && end >= beg {
-        let len = (end as usize - beg as usize) + 1;
-        let span = ::core::slice::from_raw_parts(beg as *const u8, len);
-        // Classify whitespace via the runtime `stopchar_map` (MAP_BLANK |
-        // MAP_NEWLINE), exactly as the C loops did, preserving any locale
-        // bytes `initialize_stopchar_map` tagged from `__ctype_b_loc()`.
-        let (lead, trail) = trim_whitespace_span(span, |c| stop_set(c, MAP_BLANK | MAP_NEWLINE));
-        // When `lead == len` (all whitespace) `trail == 0`, so `endpp` stays put
-        // while `begpp` advances one past the span — the empty-result state the
-        // C loops leave behind.
-        *begpp = span[lead..].as_ptr() as *const ::core::ffi::c_char;
-        *endpp = span[len - 1 - trail..].as_ptr() as *const ::core::ffi::c_char;
-    }
-    *begpp as *mut ::core::ffi::c_char
+/// Whitespace is classified via the runtime `stopchar_map`
+/// (`MAP_BLANK | MAP_NEWLINE`), exactly as the C loops did, so any locale
+/// bytes `initialize_stopchar_map` tagged from `__ctype_b_loc()` are honoured.
+/// An empty or all-whitespace input yields an empty slice — the C
+/// `beg > end` state.
+pub fn strip_whitespace(s: &[u8]) -> &[u8] {
+    let (lead, trail) = trim_whitespace_span(s, |c| stop_set(c, MAP_BLANK | MAP_NEWLINE));
+    &s[lead..s.len() - trail]
 }
 /// Outcome of classifying a make integer argument; see [`classify_numeric`].
 #[derive(Debug, PartialEq, Eq)]
@@ -4074,7 +4056,33 @@ mod trimmed_span_tests {
     //! pre-conversion path — the real `strip_whitespace` walked over a
     //! NUL-terminated buffer — so agreement proves the arithmetic removal is
     //! byte-for-byte behavior-preserving.
-    use {super::trimmed_span_offsets, crate::entry::initialize_stopchar_map, std::ffi::c_char};
+    use {
+        super::{
+            MAP_BLANK, MAP_NEWLINE, stop_set, strip_whitespace, trim_whitespace_span,
+            trimmed_span_offsets,
+        },
+        crate::entry::initialize_stopchar_map,
+        std::ffi::c_char,
+    };
+
+    /// Verbatim copy of the pre-conversion two-cursor `strip_whitespace`,
+    /// preserved as a behavioral oracle for the safe slice version.
+    unsafe fn strip_whitespace_unsafe_oracle(
+        begpp: *mut *const ::core::ffi::c_char,
+        endpp: *mut *const ::core::ffi::c_char,
+    ) -> *mut ::core::ffi::c_char {
+        let beg = *begpp;
+        let end = *endpp;
+        if !beg.is_null() && end >= beg {
+            let len = (end as usize - beg as usize) + 1;
+            let span = ::core::slice::from_raw_parts(beg as *const u8, len);
+            let (lead, trail) =
+                trim_whitespace_span(span, |c| stop_set(c, MAP_BLANK | MAP_NEWLINE));
+            *begpp = span[lead..].as_ptr() as *const ::core::ffi::c_char;
+            *endpp = span[len - 1 - trail..].as_ptr() as *const ::core::ffi::c_char;
+        }
+        *begpp as *mut ::core::ffi::c_char
+    }
 
     /// Pre-conversion span computation: `begp = arg; endp = arg + strlen - 1;
     /// strip_whitespace(&begp, &endp)`, then read back `[start, end)` offsets
@@ -4091,7 +4099,7 @@ mod trimmed_span_tests {
             let base = cbuf.as_ptr() as *const c_char;
             let mut begp: *const c_char = base;
             let mut endp: *const c_char = base.add(bytes.len()).offset(-1);
-            super::strip_whitespace(&raw mut begp, &raw mut endp);
+            strip_whitespace_unsafe_oracle(&raw mut begp, &raw mut endp);
             if begp > endp {
                 return None;
             }
@@ -4120,7 +4128,17 @@ mod trimmed_span_tests {
         ];
         for &c in cases {
             assert_eq!(trimmed_span_offsets(c), oracle(c), "input {c:?}");
+            // The safe `strip_whitespace` must yield exactly the span the
+            // preserved pointer walk leaves between its cursors.
+            let expected: &[u8] = match oracle(c) {
+                Some((s, e)) => &c[s..e],
+                None => b"",
+            };
+            assert_eq!(strip_whitespace(c), expected, "input {c:?}");
         }
+        assert_eq!(strip_whitespace(b" \t foo.c bar.c \n"), b"foo.c bar.c");
+        assert_eq!(strip_whitespace(b""), b"");
+        assert_eq!(strip_whitespace(b" \n\t"), b"");
         // Exact spans for a couple of documented cases.
         assert_eq!(trimmed_span_offsets(b"  ab cd  "), Some((2, 7)));
         assert_eq!(trimmed_span_offsets(b"   "), None);

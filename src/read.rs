@@ -1575,8 +1575,6 @@ pub unsafe fn eval(
                         let mut lb_next: *mut ::core::ffi::c_char;
                         let mut plen: size_t = 0;
                         let mut colonp: *mut ::core::ffi::c_char;
-                        let mut end: *const ::core::ffi::c_char;
-                        let mut beg: *const ::core::ffi::c_char;
                         if filenames.is_some() {
                             fi.lineno = tgts_started as u64;
                             fi.offset = 0;
@@ -1945,17 +1943,11 @@ pub unsafe fn eval(
                                                 pattern =
                                                     ::core::ptr::null::<::core::ffi::c_char>();
                                             }
-                                            beg = p2;
-                                            end = beg
-                                                .offset(strlen(beg) as isize)
-                                                .offset(-(1_i32 as isize));
-                                            strip_whitespace(&raw mut beg, &raw mut end);
-                                            if beg <= end && *beg as i32 != 0 {
-                                                depstr = xstrndup(
-                                                    beg,
-                                                    (end.offset_from(beg) as ::core::ffi::c_long
-                                                        + 1) as size_t,
-                                                );
+                                            let deps = strip_whitespace(
+                                                ::core::ffi::CStr::from_ptr(p2).to_bytes(),
+                                            );
+                                            if !deps.is_empty() {
+                                                depstr = xstrndup(deps.as_ptr().cast(), deps.len());
                                             } else {
                                                 depstr =
                                                     ::core::ptr::null_mut::<::core::ffi::c_char>();
