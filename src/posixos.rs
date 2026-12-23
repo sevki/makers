@@ -1161,6 +1161,15 @@ fn anon_unlinked_tmp() -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests that open fds or probe fd numbers (`F_GETFD`) share one process,
+    /// so a closed fd number can be reused by a concurrent test and make an
+    /// "is it closed?" probe lie. Serialize them.
+    static FD_TEST_LOCK: ::std::sync::Mutex<()> = ::std::sync::Mutex::new(());
+
+    fn fd_guard() -> ::std::sync::MutexGuard<'static, ()> {
+        FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
     use crate::misc::xmalloc;
     use crate::output::{INTSTR_LENGTH, error};
     use libc::{O_RDONLY, O_RDWR, perror, sprintf, sscanf, strncmp};
@@ -1206,6 +1215,7 @@ mod tests {
     /// closed descriptors alike.
     #[test]
     fn fcntl_retry_wrappers_match_unsafe_oracle() {
+        let _fds = fd_guard();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let fd = fds[0];
@@ -1242,6 +1252,7 @@ mod tests {
     /// "nothing changed" sentinel.
     #[test]
     fn fd_reset_append_restores_flags_and_ignores_sentinel() {
+        let _fds = fd_guard();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let fd = fds[1];
@@ -1282,6 +1293,7 @@ mod tests {
     /// and a bad descriptor is reported without aborting.
     #[test]
     fn osync_release_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
 
         ctx.osync_handle.0.store(-1, Ordering::Relaxed);
@@ -1480,6 +1492,7 @@ mod tests {
     /// same pipe end share an identity while the two ends differ.
     #[test]
     fn probe_std_fd_reports_open_fds_and_identity() {
+        let _fds = fd_guard();
         use std::os::fd::AsFd;
         let (r, w) = std::io::pipe().expect("pipe");
         let w2 = w.try_clone().expect("dup");
@@ -1560,6 +1573,7 @@ mod tests {
     /// lock fails (a write lock on a read-only fd is `EBADF`).
     #[test]
     fn osync_acquire_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         use std::os::fd::AsRawFd;
 
         let path = std::env::temp_dir().join(format!("osync-acquire-{}", std::process::id()));
@@ -1637,6 +1651,7 @@ mod tests {
     /// `Session`, every other tenant) down with it.
     #[test]
     fn jobserver_acquire_all_drains_the_pipe_and_counts_tokens() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
 
         let mut fds: [i32; 2] = [-1, -1];
@@ -1693,6 +1708,7 @@ mod tests {
     /// `is_fatal == false` both report the error and return.
     #[test]
     fn jobserver_release_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds: [i32; 2] = [-1, -1];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe()");
@@ -1723,6 +1739,7 @@ mod tests {
     /// of the debug branch above.
     #[test]
     fn jobserver_acquire_all_reports_zero_for_an_empty_pipe() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
 
         let mut fds: [i32; 2] = [-1, -1];
@@ -1757,6 +1774,7 @@ mod tests {
     /// read dup is installed (`job_rfd < 0`).
     #[test]
     fn jobserver_signal_is_noop_when_unset() {
+        let _fds = fd_guard();
         let _ctx = crate::entry::install_default_exec_context_for_test();
         crate::entry::with_exec_context(|ctx| ctx.job_rfd.0.store(-1, Ordering::Relaxed));
 
@@ -1777,6 +1795,7 @@ mod tests {
     /// `fcntl`, not just inferred from the guard logic.
     #[test]
     fn pre_post_child_toggle_cloexec_only_for_recursive_pipe() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
 
         let mut fds = [-1i32; 2];
@@ -1824,6 +1843,7 @@ mod tests {
     /// once posixos grew a second pipe-driving test).
     #[test]
     fn jobserver_acquire_fatals_on_closed_read_fd() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
@@ -1851,6 +1871,7 @@ mod tests {
     /// on indirect exercise from parallel-build integration tests.
     #[test]
     fn acquire_reads_a_pending_token_byte() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
@@ -1880,6 +1901,7 @@ mod tests {
     /// than treating EOF as a token.
     #[test]
     fn acquire_reports_no_token_on_pipe_eof() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
@@ -1902,6 +1924,7 @@ mod tests {
     /// without actually waiting out the timeout.
     #[test]
     fn acquire_with_nonzero_timeout_still_reads_a_pending_token() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
@@ -1993,6 +2016,7 @@ mod tests {
     /// `jobserver_acquire` and the preserved oracle; the results must agree.
     #[test]
     fn jobserver_acquire_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         // (bytes to seed, close write end, close read end, timeout)
         let cases: [(usize, bool, bool, bool); 6] = [
             (1, false, false, false),
@@ -2082,6 +2106,7 @@ mod tests {
     /// only fcntl-after-open failures reach `pfatal_with_name_err`).
     #[test]
     fn jobserver_parse_auth_reports_unopenable_fifo() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let result =
             unsafe { jobserver_parse_auth(&ctx, c"fifo:/nonexistent-dir-for-jobserver-test/fifo") };
@@ -2095,6 +2120,7 @@ mod tests {
     /// `fd_noinherit`).
     #[test]
     fn jobserver_parse_auth_adopts_a_live_pipe() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
@@ -2236,6 +2262,7 @@ mod tests {
     /// result, jobserver type, recorded fifo name, and adopted pipe fds.
     #[test]
     fn jobserver_parse_auth_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         let mut pipe_fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(pipe_fds.as_mut_ptr()) }, 0);
         let fifo = std::env::temp_dir().join(format!("makers_parse_auth_{}", std::process::id()));
@@ -2532,6 +2559,7 @@ mod tests {
     /// dup'd read fd, and a fifo file, and assert identical end states.
     #[test]
     fn jobserver_clear_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         let ctx = crate::entry::install_default_exec_context_for_test();
         let is_open = |fd: i32| unsafe { fcntl(fd, libc::F_GETFD) } != -1;
         let run = |use_oracle: bool, root: bool, signal: bool| {
