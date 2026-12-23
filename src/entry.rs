@@ -2294,13 +2294,7 @@ pub unsafe fn main_0(
         i = i.wrapping_add(1);
     }
     if !lookup_named(&ctx, b"GNUMAKEFLAGS\0")?.is_null() {
-        decode_env_switches(
-            &ctx,
-            options,
-            b"GNUMAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char,
-            (::core::mem::size_of::<[::core::ffi::c_char; 13]>() as size_t).wrapping_sub(1),
-            o_command,
-        )?;
+        decode_env_switches(&ctx, options, b"GNUMAKEFLAGS", o_command)?;
         crate::variable::define_named(
             &ctx,
             b"GNUMAKEFLAGS\0",
@@ -2309,13 +2303,7 @@ pub unsafe fn main_0(
             0,
         )?;
     }
-    decode_env_switches(
-        &ctx,
-        options,
-        b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char,
-        (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t).wrapping_sub(1),
-        o_command,
-    )?;
+    decode_env_switches(&ctx, options, b"MAKEFLAGS", o_command)?;
     set_make_sync_syncout(
         &ctx,
         (opt_output_sync(&ctx) == OUTPUT_SYNC_LINE || opt_output_sync(&ctx) == OUTPUT_SYNC_TARGET)
@@ -2866,13 +2854,7 @@ pub unsafe fn main_0(
         }
     }
     options.arg_job_slots.set(None);
-    decode_env_switches(
-        &ctx,
-        options,
-        b"GNUMAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char,
-        (::core::mem::size_of::<[::core::ffi::c_char; 13]>() as size_t).wrapping_sub(1),
-        o_env,
-    )?;
+    decode_env_switches(&ctx, options, b"GNUMAKEFLAGS", o_env)?;
     crate::variable::define_named(
         &ctx,
         b"GNUMAKEFLAGS\0",
@@ -2880,13 +2862,7 @@ pub unsafe fn main_0(
         o_override,
         0,
     )?;
-    decode_env_switches(
-        &ctx,
-        options,
-        b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char,
-        (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t).wrapping_sub(1),
-        o_env,
-    )?;
+    decode_env_switches(&ctx, options, b"MAKEFLAGS", o_env)?;
     if options.arg_job_slots.get().is_none() || argv_slots.is_some() {
         options.arg_job_slots.set(old_arg_job_slots);
     } else if options.jobserver_auth.borrow().is_some()
@@ -3776,7 +3752,7 @@ pub unsafe fn reset_makeflags(
     use std::os::wasi::ffi::OsStrExt;
     const NAME: &[u8] = b"MAKEFLAGS";
     options.env_overrides.set(false);
-    decode_env_switches(ctx, options, NAME.as_ptr().cast(), NAME.len(), origin)?;
+    decode_env_switches(ctx, options, NAME, origin)?;
     // The `Ref` on `include_dirs` is a temporary of this statement, so it is
     // released before `construct_include_path` runs.
     let inc_paths: Vec<std::path::PathBuf> = options
@@ -4557,15 +4533,26 @@ fn split_makeflags_value(bytes: &[u8]) -> Vec<Vec<u8>> {
     words
 }
 
-unsafe fn decode_env_switches(
+/// Read the NUL-terminated expansion that [`expand_variable_buf`] leaves at
+/// the head of `ctx.variable_buffer`, through the bounds-checked accessor.
+fn variable_buffer_head(ctx: &crate::execctx::ExecContext) -> Vec<u8> {
+    (0..)
+        .map(|i| ctx.variable_buffer.byte_at(i).to_ne_bytes()[0])
+        .take_while(|&b| b != 0)
+        .collect()
+}
+
+/// Expand the variable named `envar` and decode its value as command-line
+/// switches (`decode_env_switches` in `main.c`).
+fn decode_env_switches(
     ctx: &crate::execctx::ExecContext,
     options: &Options,
-    envar: *const ::core::ffi::c_char,
-    len: size_t,
+    envar: &[u8],
     origin: variable_origin,
 ) -> Result<(), crate::build_result::BuildError> {
-    let value = expand_variable_buf(ctx, ::core::slice::from_raw_parts(envar.cast::<u8>(), len))?;
-    let mut bytes = ::core::ffi::CStr::from_ptr(value).to_bytes();
+    expand_variable_buf(ctx, envar)?;
+    let value = variable_buffer_head(ctx);
+    let mut bytes = value.as_slice();
     while !bytes.is_empty() && stopchar_map()[bytes[0] as usize] & (0x2 | 0x4) != 0 {
         bytes = &bytes[1..];
     }
@@ -8317,6 +8304,95 @@ mod decode_switches_error_paths {
         let r = unsafe { super::reset_makeflags(&ctx, &options, super::o_env) };
         assert!(r.is_ok());
         assert!(options.keep_going.get(), "MAKEFLAGS=k must set keep_going");
+    }
+
+    /// The previous raw-pointer `decode_env_switches`, kept verbatim as a
+    /// differential oracle for the slice-taking safe version.
+    unsafe fn decode_env_switches_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        options: &Options,
+        envar: *const ::core::ffi::c_char,
+        len: super::size_t,
+        origin: super::variable_origin,
+    ) -> Result<(), crate::build_result::BuildError> {
+        use super::{decode_switches, expand_variable_buf, split_makeflags_value, stopchar_map};
+        let value = expand_variable_buf(ctx, unsafe {
+            ::core::slice::from_raw_parts(envar.cast::<u8>(), len)
+        })?;
+        let mut bytes = unsafe { ::core::ffi::CStr::from_ptr(value) }.to_bytes();
+        while !bytes.is_empty() && stopchar_map()[bytes[0] as usize] & (0x2 | 0x4) != 0 {
+            bytes = &bytes[1..];
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(target_os = "wasi")]
+        use std::os::wasi::ffi::OsStrExt;
+        let words = split_makeflags_value(bytes);
+        let mut tokens: Vec<::std::ffi::OsString> = words
+            .iter()
+            .map(|w| ::std::ffi::OsStr::from_bytes(w).to_os_string())
+            .collect();
+        if let Some(first) = tokens.first_mut() {
+            let raw = first.as_bytes();
+            if !raw.starts_with(b"-") && !raw.contains(&b'=') {
+                let mut rewritten = vec![b'-'];
+                rewritten.extend_from_slice(raw);
+                *first = ::std::ffi::OsStr::from_bytes(&rewritten).to_os_string();
+            }
+        }
+        decode_switches(ctx, options, &tokens, origin)
+    }
+
+    /// Drives the same `MAKEFLAGS` values through the safe
+    /// `decode_env_switches` and its preserved raw-pointer oracle and asserts
+    /// identical results and decoded flags.
+    #[test]
+    fn decode_env_switches_matches_unsafe_oracle() {
+        let values: [&::core::ffi::CStr; 7] =
+            [c"", c"   ", c"k", c"-k", c"ik", c"FOO=bar", c" -i  -k\\ x"];
+        let run = |value: &::core::ffi::CStr, oracle: bool| {
+            super::initialize_stopchar_map();
+            let _ctx = install_default_exec_context_for_test();
+            let ctx = ExecContext::default();
+            // SAFETY: as in `reset_makeflags_decodes_the_makeflags_variable`.
+            unsafe {
+                crate::variable::init_hash_global_variable_set(&ctx);
+                crate::function::hash_init_function_table(&ctx);
+            }
+            // SAFETY: `define_named` copies the NUL-terminated value literal.
+            let defined = unsafe {
+                crate::variable::define_named(
+                    &ctx,
+                    b"MAKEFLAGS\0",
+                    value.as_ptr(),
+                    super::o_file,
+                    0,
+                )
+            };
+            assert!(defined.is_ok());
+            let options = Options::new();
+            let r = if oracle {
+                // SAFETY: the literal is valid for its 9 bytes.
+                unsafe {
+                    decode_env_switches_unsafe_oracle(
+                        &ctx,
+                        &options,
+                        c"MAKEFLAGS".as_ptr(),
+                        9,
+                        super::o_env,
+                    )
+                }
+            } else {
+                super::decode_env_switches(&ctx, &options, b"MAKEFLAGS", super::o_env)
+            };
+            (r, options.keep_going.get(), options.ignore_errors.get())
+        };
+        for value in values {
+            assert_eq!(run(value, false), run(value, true), "MAKEFLAGS={value:?}");
+        }
     }
 
     #[test]
