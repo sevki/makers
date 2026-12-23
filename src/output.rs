@@ -460,7 +460,7 @@ pub unsafe fn output_dump(ctx: &ExecContext, out: *mut output) {
     if !out_not_empty && !err_not_empty {
         return;
     }
-    if osync_acquire(ctx) == 0 {
+    if !osync_acquire(ctx) {
         msg::error(
             ctx,
             None,
@@ -2018,7 +2018,7 @@ mod output_dump_unsafe_oracle {
             ((*out).err != OUTPUT_NONE && lseek((*out).err, 0, SEEK_END) > 0) as i32;
         if outfd_not_empty != 0 || errfd_not_empty != 0 {
             let mut traced: i32 = 0;
-            if osync_acquire(ctx) == 0 {
+            if !osync_acquire(ctx) {
                 error(
                     ctx,
                     null::<Floc>(),

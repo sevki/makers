@@ -937,29 +937,30 @@ pub unsafe fn osync_clear() {
     });
 }
 
-/// Take the output-sync lock (a write lock on the first byte). Returns 0
-/// if locking failed and output sync should be disabled.
-///
-/// # Safety
-/// Must run single-threaded.
-pub unsafe fn osync_acquire(ctx: &crate::execctx::ExecContext) -> c_uint {
-    if osync_enabled(ctx) != 0 {
-        let mut fl: flock = ::core::mem::zeroed();
-        fl.l_type = F_WRLCK as ::core::ffi::c_short;
-        fl.l_whence = SEEK_SET as ::core::ffi::c_short;
-        fl.l_start = 0;
-        fl.l_len = 1;
-        if fcntl(
-            ctx.osync_handle.0.load(Ordering::Relaxed),
-            F_SETLKW,
-            &mut fl,
-        ) == -1
-        {
-            perror(c"fcntl()".as_ptr());
-            return 0;
-        }
+/// Take the output-sync lock (a blocking write lock on the first byte).
+/// Returns `false` if locking failed and output sync should be disabled;
+/// with output sync off there is nothing to lock and this returns `true`.
+pub fn osync_acquire(ctx: &crate::execctx::ExecContext) -> bool {
+    if osync_enabled(ctx) == 0 {
+        return true;
     }
-    1
+    let mut fl = flock {
+        l_type: ::core::ffi::c_short::try_from(F_WRLCK).expect("F_WRLCK fits in c_short"),
+        l_whence: ::core::ffi::c_short::try_from(SEEK_SET).expect("SEEK_SET fits in c_short"),
+        l_start: 0,
+        l_len: 1,
+        l_pid: 0,
+    };
+    let fd = ctx.osync_handle.0.load(Ordering::Relaxed);
+    // SAFETY: `fl` is a live, initialized `flock` that `F_SETLKW` only reads
+    // (and may write back) for the duration of the call; any `fd` value is
+    // sound, an invalid one just fails with `EBADF`.
+    if unsafe { fcntl(fd, F_SETLKW, &raw mut fl) } == -1 {
+        let err = ::std::io::Error::last_os_error();
+        crate::output::pump_perror(&mut ::std::io::stderr(), "fcntl()", &err);
+        return false;
+    }
+    true
 }
 
 /// Release the output-sync lock.
@@ -1387,6 +1388,56 @@ mod tests {
 
         ctx.osync_handle.0.store(7, Ordering::Relaxed);
         assert_eq!(osync_enabled(&ctx), 1, "positive fd is enabled");
+    }
+
+    /// Original c2rust `osync_acquire`, preserved verbatim.
+    unsafe fn osync_acquire_unsafe_oracle(ctx: &crate::execctx::ExecContext) -> c_uint {
+        if osync_enabled(ctx) != 0 {
+            let mut fl: flock = ::core::mem::zeroed();
+            fl.l_type = F_WRLCK as ::core::ffi::c_short;
+            fl.l_whence = SEEK_SET as ::core::ffi::c_short;
+            fl.l_start = 0;
+            fl.l_len = 1;
+            if fcntl(
+                ctx.osync_handle.0.load(Ordering::Relaxed),
+                F_SETLKW,
+                &mut fl,
+            ) == -1
+            {
+                perror(c"fcntl()".as_ptr());
+                return 0;
+            }
+        }
+        1
+    }
+
+    /// The safe `osync_acquire` agrees with the c2rust original when output
+    /// sync is off, when the lock is taken on a writable file, and when the
+    /// lock fails (a write lock on a read-only fd is `EBADF`).
+    #[test]
+    fn osync_acquire_matches_unsafe_oracle() {
+        use std::os::fd::AsRawFd;
+
+        let path = std::env::temp_dir().join(format!("osync-acquire-{}", std::process::id()));
+        let rw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create lock file");
+        let ro = std::fs::File::open(&path).expect("reopen lock file read-only");
+
+        for (fd, expected) in [(-1, true), (rw.as_raw_fd(), true), (ro.as_raw_fd(), false)] {
+            let ctx = crate::execctx::ExecContext::default();
+            ctx.osync_handle.0.store(fd, Ordering::Relaxed);
+            let new = osync_acquire(&ctx);
+            // SAFETY: test-only call of the preserved oracle on a valid context.
+            let old = unsafe { osync_acquire_unsafe_oracle(&ctx) };
+            assert_eq!(new, expected, "fd {fd}");
+            assert_eq!(new, old != 0, "fd {fd}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// `jobserver_enabled` is true for any active style and false for
