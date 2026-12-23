@@ -1046,6 +1046,16 @@ pub fn with_exec_context<R>(f: impl FnOnce(&crate::execctx::ExecContext) -> R) -
 /// run outside `main_0`'s dynamic extent: allocation failure before startup
 /// finishes, or bare unit tests.
 pub fn try_with_exec_context<R>(f: impl FnOnce(&crate::execctx::ExecContext) -> R) -> Option<R> {
+    let installed = !CTX_PTR.with(|c| c.get()).is_null();
+    installed.then(|| with_exec_context(f))
+}
+
+/// The original c2rust-shaped `try_with_exec_context`, kept verbatim as a
+/// differential oracle for the safe version above.
+#[cfg(test)]
+fn try_with_exec_context_unsafe_oracle<R>(
+    f: impl FnOnce(&crate::execctx::ExecContext) -> R,
+) -> Option<R> {
     let p = CTX_PTR.with(|c| c.get());
     if p.is_null() {
         None
@@ -1053,6 +1063,36 @@ pub fn try_with_exec_context<R>(f: impl FnOnce(&crate::execctx::ExecContext) -> 
         // SAFETY: a non-null `CTX_PTR` always points at `main_0`'s live
         // context (installed for its dynamic extent).
         Some(f(unsafe { &*p }))
+    }
+}
+
+#[cfg(test)]
+mod try_with_exec_context_tests {
+    use super::*;
+
+    #[test]
+    fn matches_oracle_without_context() {
+        // Fresh thread: no context installed.
+        std::thread::spawn(|| {
+            assert_eq!(try_with_exec_context(|_| 1), None);
+            assert_eq!(try_with_exec_context_unsafe_oracle(|_| 1), None);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_oracle_with_context() {
+        std::thread::spawn(|| {
+            let ctx = install_default_exec_context_for_test();
+            let addr = std::ptr::from_ref(ctx);
+            let safe = try_with_exec_context(std::ptr::from_ref);
+            let oracle = try_with_exec_context_unsafe_oracle(std::ptr::from_ref);
+            assert_eq!(safe, Some(addr));
+            assert_eq!(safe, oracle);
+        })
+        .join()
+        .unwrap();
     }
 }
 
