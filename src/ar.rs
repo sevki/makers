@@ -22,7 +22,6 @@ pub const us_question: update_status_0 = 2;
 pub const us_none: update_status_0 = 1;
 pub const us_success: update_status_0 = 0;
 pub type dep = Dep;
-use crate::floc::Floc;
 
 pub use crate::arscan::ar_member_func_t;
 pub use crate::file::nameseq;
@@ -107,19 +106,25 @@ pub fn ar_name_err(
     ctx: &crate::execctx::ExecContext,
     name: &::core::ffi::CStr,
 ) -> Result<bool, crate::build_result::BuildError> {
-    match classify_ar_name(name.to_bytes()) {
+    let bytes = name.to_bytes();
+    match classify_ar_name(bytes) {
         ArName::Plain => Ok(false),
         ArName::Member => Ok(true),
-        ArName::Unsupported => Err(unsafe {
-            fatal_err(
-                ctx,
-                ::core::ptr::null_mut::<Floc>(),
-                name.to_bytes().len() as size_t,
-                b"attempt to use unsupported feature: '%s'\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-                &[FmtArg::Str((name.as_ptr()) as *const ::core::ffi::c_char)],
-            )
-        }),
+        ArName::Unsupported => {
+            let args = [FmtArg::Str(name.as_ptr())];
+            // SAFETY: the format is a NUL-terminated literal whose single `%s`
+            // is matched by `args`, a pointer into the NUL-terminated `name`
+            // that outlives the call; a null `flocp` means "no location".
+            Err(unsafe {
+                fatal_err(
+                    ctx,
+                    ::core::ptr::null(),
+                    bytes.len(),
+                    c"attempt to use unsupported feature: '%s'".as_ptr(),
+                    &args,
+                )
+            })
+        }
     }
 }
 
