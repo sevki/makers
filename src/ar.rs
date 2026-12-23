@@ -508,13 +508,13 @@ mod ar_glob_oracle_tests {
                 new,
                 strcache_add(
                     ctx,
-                    concat(&[
+                    ::core::ffi::CStr::from_bytes_until_nul(&concat(&[
                         cstr_bytes_or_empty((*state).arname),
                         b"(",
                         member.name.to_bytes(),
                         b")",
-                    ]).as_ptr() as *const ::core::ffi::c_char,
-                ),
+                    ])).unwrap_or_default(),
+                ).as_ptr(),
             );
             T::set_next(new, (*state).chain);
             (*state).chain = new;

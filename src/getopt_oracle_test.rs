@@ -307,7 +307,10 @@ pub unsafe fn decode_switches_oracle(
                                                     );
                                                 }
                                                 options.stdin_offset.set(list.len() as i32);
-                                                let cached = strcache_add(ctx, coptarg);
+                                                let cached = strcache_add(
+                                                    ctx,
+                                                    ::core::ffi::CStr::from_ptr(coptarg),
+                                                ).as_ptr();
                                                 let name =
                                                     ::core::ffi::CStr::from_ptr(cached).to_owned();
                                                 *ctx.temp_stdin_name.borrow_mut() =

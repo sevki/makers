@@ -12,7 +12,7 @@ use ::core::{
     ptr::{null, null_mut},
 };
 #[cfg(unix)]
-use libc::{getpid, mkstemp, umask};
+use libc::{mkstemp, umask};
 
 use libc::{
     __errno_location, EINTR, calloc, free, malloc, realloc, sprintf, strdup, strerror, strlen,
@@ -285,18 +285,30 @@ pub unsafe fn cstr_bytes_or_empty<'a>(p: *const c_char) -> &'a [u8] {
     }
 }
 
-/// # Safety
-/// Always safe; unsafe only for C-API signature compatibility.
-pub unsafe fn make_pid() -> pid_t {
-    getpid() as pid_t
+/// The PID of this make process.
+#[cfg(unix)]
+pub fn make_pid() -> pid_t {
+    // Kernel PIDs are bounded by `pid_max` (<= 2^22), so they always fit.
+    pid_t::try_from(std::process::id()).unwrap_or(pid_t::MAX)
+}
+
+/// The PID of this make process (a fixed stand-in on wasm).
+#[cfg(target_family = "wasm")]
+pub fn make_pid() -> pid_t {
+    getpid()
 }
 
 /// Like `malloc` but abort via `out_of_memory` instead of returning null.
-/// # Safety
-/// The caller owns the returned allocation and must free it with `free`.
-pub unsafe fn xmalloc(size: size_t) -> *mut c_void {
+///
+/// The caller owns the returned (uninitialized) allocation and must release
+/// it with `free`; producing the pointer is safe, using it is not.
+pub fn xmalloc(size: size_t) -> *mut c_void {
     // malloc(0) is unpredictable; avoid it.
-    let result = malloc(if size != 0 { size } else { 1 });
+    let size = if size != 0 { size } else { 1 };
+    // SAFETY: `malloc` has no preconditions; a null result is handled below.
+    // This is the FFI allocation itself, so the block cannot be removed while
+    // callers still hand the memory to `free`.
+    let result = unsafe { malloc(size) };
     if result.is_null() {
         out_of_memory();
     }
@@ -304,10 +316,14 @@ pub unsafe fn xmalloc(size: size_t) -> *mut c_void {
 }
 
 /// Like `calloc` but abort via `out_of_memory` instead of returning null.
-/// # Safety
-/// The caller owns the returned allocation and must free it with `free`.
-pub unsafe fn xcalloc(size: size_t) -> *mut c_void {
-    let result = calloc(if size != 0 { size } else { 1 }, 1);
+///
+/// The returned pointer is a fresh, zeroed, non-null `malloc`-family
+/// allocation of at least `size` bytes; the caller owns it and must release
+/// it with `free`.
+pub fn xcalloc(size: size_t) -> *mut c_void {
+    // SAFETY: `calloc` has no preconditions; a null result is handled below.
+    // It must stay a libc allocation because callers release it with `free`.
+    let result = unsafe { calloc(if size != 0 { size } else { 1 }, 1) };
     if result.is_null() {
         out_of_memory();
     }
@@ -376,15 +392,16 @@ pub fn end_of_token(s: &[u8]) -> usize {
         .unwrap_or(s.len())
 }
 
-/// Return the address of the first nonwhitespace character in `s`.
-/// # Safety
-/// `s` must be a valid NUL-terminated string.
-pub unsafe fn next_token(mut s: *const c_char) -> *mut c_char {
-    assert!(!s.is_null(), "next_token: s must not be null");
-    while stop_set(*s, MAP_SPACE) {
-        s = s.add(1);
-    }
-    s as *mut c_char
+/// Return the offset within `s` of the first non-whitespace byte (make's
+/// `MAP_SPACE` class). As with [`end_of_token`], `s` is a NUL-terminated
+/// string's bytes *without* the NUL (or any bounded suffix of one); the end
+/// of the slice plays the NUL's role, so an all-blank `s` yields `s.len()`.
+/// This is the offset form of make's `next_token`, which returns the address
+/// of the first non-blank byte.
+pub fn next_token(s: &[u8]) -> usize {
+    s.iter()
+        .position(|&b| i32::from(stopchar_map()[usize::from(b)]) & MAP_SPACE == 0)
+        .unwrap_or(s.len())
 }
 
 /// `bytes` starts at the character after a `$` that introduces a variable
@@ -439,7 +456,13 @@ pub fn skip_reference(bytes: &[u8]) -> usize {
 /// valid for writes.
 pub unsafe fn find_next_token(ptr: *mut *const c_char, lengthptr: *mut size_t) -> *mut c_char {
     let cursor = &mut *ptr;
-    let p = next_token(*cursor);
+    // Skip leading blanks (make's `next_token`) without measuring the suffix.
+    let start = *cursor;
+    let p = start.wrapping_add(
+        (0..)
+            .take_while(|&i| stop_set(*start.wrapping_add(i), MAP_SPACE))
+            .count(),
+    );
     // `find_next_token` is called once per token over a whitespace-separated
     // list, so it must NOT measure the whole remaining suffix (e.g. via
     // `strlen` + `end_of_token`) per call — that would regress tokenization
@@ -456,7 +479,7 @@ pub unsafe fn find_next_token(ptr: *mut *const c_char, lengthptr: *mut size_t) -
     if let Some(lengthptr) = lengthptr.as_mut() {
         *lengthptr = len;
     }
-    p
+    p.cast_mut()
 }
 
 /// unlink(2) via `std::fs::remove_file`, with the C call sites' EINTR retry
@@ -542,6 +565,24 @@ pub fn spin(kind: &str) {
 }
 
 #[cfg(test)]
+mod xcalloc_tests {
+    use super::{free, xcalloc};
+
+    #[test]
+    fn xcalloc_returns_zeroed_non_null_memory() {
+        for size in [0usize, 1, 7, 64, 4096] {
+            let p = xcalloc(size).cast::<u8>();
+            assert!(!p.is_null());
+            // SAFETY: `xcalloc` returned at least `max(size, 1)` zeroed bytes.
+            let bytes = unsafe { ::core::slice::from_raw_parts(p, size.max(1)) };
+            assert!(bytes.iter().all(|&b| b == 0));
+            // SAFETY: `p` is a live `calloc` allocation owned by this test.
+            unsafe { free(p.cast()) };
+        }
+    }
+}
+
+#[cfg(test)]
 mod spin_tests {
     use super::{spin, spin_file_name};
     use ::core::ffi::{CStr, c_char};
@@ -559,7 +600,7 @@ mod spin_tests {
         let mut filenm: [c_char; 256] = [0; 256];
 
         sprintf(filenm.as_mut_ptr(), c".make-spin-%s".as_ptr(), type_0);
-        let spinfile = crate::fs::path_from_c(filenm.as_ptr());
+        let spinfile = crate::fs::path_from_c(CStr::from_ptr(filenm.as_ptr()));
         if crate::fs::exists(spinfile) {
             fprintf(stderr, c"SPIN on %s\n".as_ptr(), filenm.as_ptr());
             while crate::fs::exists(spinfile) {
@@ -1409,7 +1450,10 @@ mod make_toui_tests {
 #[cfg(test)]
 mod find_next_token_tests {
     use {
-        super::{MAP_NUL, MAP_SPACE, find_next_token, next_token, size_t, stop_set},
+        super::{
+            MAP_NUL, MAP_SPACE, find_next_token,
+            next_token_tests::next_token_unsafe_oracle as next_token, size_t, stop_set,
+        },
         ::core::{
             ffi::c_char,
             ptr::{from_mut, null_mut},
@@ -1751,34 +1795,62 @@ mod collapse_continuations_tests {
 }
 
 #[cfg(test)]
-mod next_token_tests {
+pub(crate) mod next_token_tests {
     use {
-        super::next_token,
+        super::{MAP_SPACE, next_token, stop_set},
         crate::entry::initialize_stopchar_map,
         std::ffi::{CStr, CString, c_char},
     };
 
-    /// `next_token` advances past leading blanks/newlines and returns the first
-    /// non-whitespace character (or the terminating NUL for all-blank input).
+    /// Verbatim pre-refactor pointer-walking `next_token`, preserved as the
+    /// behavior oracle for the safe offset rewrite (and for the other test
+    /// oracles that were written against the pointer form).
+    /// # Safety
+    /// `s` must be a valid NUL-terminated string.
+    pub(crate) unsafe fn next_token_unsafe_oracle(mut s: *const c_char) -> *mut c_char {
+        assert!(!s.is_null(), "next_token: s must not be null");
+        while stop_set(*s, MAP_SPACE) {
+            s = s.add(1);
+        }
+        s as *mut c_char
+    }
+
+    /// `next_token` advances past leading blanks/newlines and returns the offset
+    /// of the first non-whitespace byte (or the slice end for all-blank input).
     #[test]
     fn skips_leading_whitespace() {
-        unsafe {
-            initialize_stopchar_map();
+        initialize_stopchar_map();
+        assert_eq!(next_token(b"  \t foo"), 4);
+        assert_eq!(next_token(b"bar"), 0);
+        assert_eq!(next_token(b"   "), 3);
+        assert_eq!(next_token(b""), 0);
+        assert_eq!(next_token(b"\n\n x y"), 3);
+    }
 
-            // Leading spaces and a tab are skipped to the first real char.
-            let s = CString::new("  \t foo").unwrap();
-            let p = next_token(s.as_ptr());
-            assert_eq!(CStr::from_ptr(p).to_bytes(), b"foo");
-
-            // No leading whitespace: returns the start unchanged.
-            let s2 = CString::new("bar").unwrap();
-            let p2 = next_token(s2.as_ptr());
-            assert_eq!(p2 as *const c_char, s2.as_ptr());
-
-            // All whitespace: lands on the terminating NUL (empty token).
-            let s3 = CString::new("   ").unwrap();
-            let p3 = next_token(s3.as_ptr());
-            assert_eq!(*p3, 0);
+    /// The safe offset form agrees with the preserved pointer oracle.
+    #[test]
+    fn matches_unsafe_oracle() {
+        initialize_stopchar_map();
+        for s in [
+            "",
+            " ",
+            "  \t foo",
+            "bar",
+            "   ",
+            "\n\nx",
+            "\t \n a b ",
+            "\x0bv",
+            "\rr",
+        ] {
+            let c = CString::new(s).unwrap();
+            let off = next_token(c.as_bytes());
+            let p = unsafe { next_token_unsafe_oracle(c.as_ptr()) };
+            let oracle_off = p as usize - c.as_ptr() as usize;
+            assert_eq!(off, oracle_off, "input {s:?}");
+            assert_eq!(
+                unsafe { CStr::from_ptr(p) }.to_bytes(),
+                &c.as_bytes()[off..]
+            );
         }
     }
 }
@@ -2263,5 +2335,21 @@ mod free_ns_tests {
             (*c).name = ::core::ptr::null();
             free_ns(c as *mut crate::file::nameseq);
         }
+    }
+}
+
+#[cfg(test)]
+mod make_pid_unsafe_oracle {
+    use super::{make_pid, pid_t};
+
+    /// The original c2rust body, preserved as the behavioural oracle.
+    unsafe fn make_pid_unsafe_oracle() -> pid_t {
+        libc::getpid() as pid_t
+    }
+
+    #[test]
+    fn make_pid_matches_getpid() {
+        assert_eq!(make_pid(), unsafe { make_pid_unsafe_oracle() });
+        assert!(make_pid() > 0);
     }
 }

@@ -81,18 +81,9 @@ pub fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
 }
 
-/// Borrow a NUL-terminated C string as a filesystem path.
-///
-/// The `*const c_char` call sites that remain are FFI-adjacent leftovers; this
-/// is the one place that converts, so the raw pointer expires here instead of
-/// spreading further into the filesystem layer.
-///
-/// # Safety
-///
-/// `p` must be non-null and point at a valid NUL-terminated C string that
-/// stays alive for the returned borrow.
-pub unsafe fn path_from_c<'a>(p: *const ::core::ffi::c_char) -> &'a Path {
-    path(CStr::from_ptr(p).to_bytes())
+/// Borrow a C string as a filesystem path (the bytes before its NUL).
+pub fn path_from_c(p: &CStr) -> &Path {
+    path(p.to_bytes())
 }
 
 /// A filesystem timestamp, as whole seconds since the Unix epoch plus a
@@ -365,7 +356,7 @@ mod tests {
     #[test]
     fn path_from_c_stops_at_the_nul() {
         let c = c"dir/file.o";
-        let p = unsafe { path_from_c(c.as_ptr()) };
+        let p = path_from_c(c);
         assert_eq!(p.as_os_str().as_bytes(), b"dir/file.o");
     }
 

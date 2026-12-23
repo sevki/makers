@@ -41,11 +41,6 @@ fn stop_set(c: u8, mask: i32) -> bool {
     stopchar_map()[c as usize] as i32 & mask != 0
 }
 
-/// Borrow a NUL-terminated C string as a byte slice (without the NUL).
-unsafe fn cstr_bytes<'a>(s: *const c_char) -> &'a [u8] {
-    ::core::slice::from_raw_parts(s as *const u8, strlen(s))
-}
-
 /// `file->last_mtime` value meaning the modtime has not been checked yet
 /// (`UNKNOWN_MTIME` in `filedef.h`).
 const UNKNOWN_MTIME: uintmax_t = 0;
@@ -306,7 +301,7 @@ pub unsafe fn construct_vpath_list(
     }
 
     // Tokenize the search path into its directory entries.
-    let bytes = cstr_bytes(dirpath);
+    let bytes = CStr::from_ptr(dirpath).to_bytes();
     let mut entries: Vec<*const c_char> = Vec::new();
     let mut maxvpath: size_t = 0;
     let mut i = 0;
@@ -363,7 +358,7 @@ pub unsafe fn construct_vpath_list(
     (*path).maxlen = maxvpath;
     (*path).next = ctx.vpaths.0.get();
     ctx.vpaths.0.set(path);
-    (*path).pattern = strcache_add(ctx, pattern);
+    (*path).pattern = strcache_add(ctx, ::core::ffi::CStr::from_ptr(pattern)).as_ptr();
     (*path).patlen = strlen(pattern);
     // `find_percent` already unquoted `pattern` in place, and the cached copy
     // is byte-identical, so the `%` sits at the same offset. Reuse that
@@ -373,7 +368,9 @@ pub unsafe fn construct_vpath_list(
         null()
     } else {
         let off = percent as usize - pattern as usize;
-        cstr_bytes((*path).pattern)[off..].as_ptr() as *const c_char
+        CStr::from_ptr((*path).pattern).to_bytes()[off..]
+            .as_ptr()
+            .cast::<c_char>()
     };
     Ok(())
 }
@@ -382,14 +379,14 @@ pub unsafe fn construct_vpath_list(
 /// not null-terminated). Returns `true` if it is there, `false` if not.
 pub fn gpath_search(ctx: &crate::execctx::ExecContext, file: &[u8]) -> bool {
     // SAFETY: `gpaths` is only read here; the slices it hands out
-    // (`searchpath_entries`, `cstr_bytes`) borrow that still-C-shaped data
+    // (`searchpath_entries`, `CStr::from_ptr`) borrow that still-C-shaped data
     // for the duration of the comparison.
     unsafe {
         let gpaths = ctx.gpaths.0.get();
         if !gpaths.is_null() && file.len() <= (*gpaths).maxlen {
             for &entry in searchpath_entries(gpaths) {
                 // The GPATH entry must equal exactly the first `len` bytes.
-                if cstr_bytes(entry) == file {
+                if CStr::from_ptr(entry).to_bytes() == file {
                     return true;
                 }
             }
@@ -455,6 +452,26 @@ mod percent_off_unsafe_oracle {
 #[cfg(test)]
 mod gpath_search_unsafe_oracle {
     use super::*;
+
+    /// The removed `cstr_bytes` helper, kept verbatim as an oracle for the
+    /// `CStr::from_ptr(..).to_bytes()` calls that replaced it.
+    unsafe fn cstr_bytes<'a>(s: *const c_char) -> &'a [u8] {
+        ::core::slice::from_raw_parts(s as *const u8, strlen(s))
+    }
+
+    #[test]
+    fn cstr_from_ptr_matches_cstr_bytes_oracle() {
+        for s in [c"", c"a", c"src/%.o", c"/usr/include", c"with space"] {
+            // SAFETY: `s` is a live NUL-terminated C string literal.
+            let (safe, oracle) = unsafe {
+                (
+                    CStr::from_ptr(s.as_ptr()).to_bytes(),
+                    cstr_bytes(s.as_ptr()),
+                )
+            };
+            assert_eq!(safe, oracle);
+        }
+    }
 
     /// Verbatim pre-conversion implementation, preserved as a differential
     /// oracle. Operates on a raw pointer + length and returns `i32`.
@@ -548,7 +565,8 @@ unsafe fn selective_vpath_search(
 
     // If and only if *FILE is NOT a target, accept prospective files that
     // don't exist but are mentioned in a makefile.
-    let not_target = match lookup_file(ctx, cstr_bytes(file)) {
+    let file_bytes = CStr::from_ptr(file).to_bytes();
+    let not_target = match lookup_file(ctx, file_bytes) {
         Some(id) => {
             let node = ctx.filenodes.get(id).expect("looked-up file is interned");
             let g = node.lock().expect("file node lock poisoned");
@@ -560,7 +578,6 @@ unsafe fn selective_vpath_search(
     // Split *FILE into a directory prefix and a name-within-directory:
     // NAME_DPLEN is the length of the prefix, FNAME_START indexes the
     // name-within-directory, and FLEN is its length.
-    let file_bytes = cstr_bytes(file);
     let (name_dplen, fname_start) = match file_bytes.iter().rposition(|&b| b == b'/') {
         Some(slash) => (slash, slash + 1),
         None => (0, 0),
@@ -576,7 +593,7 @@ unsafe fn selective_vpath_search(
 
     // Try each VPATH entry.
     for (i, &entry) in searchpath_entries(path).iter().enumerate() {
-        let entry_b = cstr_bytes(entry);
+        let entry_b = CStr::from_ptr(entry).to_bytes();
 
         // Lay down "<entry>[/<dirprefix>]/<filename>\0" into the scratch buffer;
         // P is the index of the separator before the filename.
@@ -588,14 +605,19 @@ unsafe fn selective_vpath_search(
             fname_bytes,
             flen,
         );
-        let name = name_buf.as_mut_ptr() as *mut c_char;
+        // The composed name runs up to the NUL `lay_down_vpath_name` wrote.
+        let name_len = name_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_buf.len());
+        let name = name_buf.as_mut_ptr().cast::<c_char>();
 
         // Check whether the file is mentioned in a makefile. If *FILE is
         // not a target, that is enough for us to decide this file exists.
         // If *FILE is a target, the file must also be mentioned as a target
         // to be chosen.
         let mut exists = false;
-        if let Some(id) = lookup_file(ctx, cstr_bytes(name)) {
+        if let Some(id) = lookup_file(ctx, &name_buf[..name_len]) {
             let node = ctx.filenodes.get(id).expect("looked-up file is interned");
             let g = node.lock().expect("file node lock poisoned");
             exists = not_target || g.is_target;
@@ -627,7 +649,8 @@ unsafe fn selective_vpath_search(
                 // The directory cache may be out of date; check that the
                 // file really exists in the filesystem, because higher
                 // levels get confused otherwise.
-                match crate::fs::metadata(crate::fs::path_from_c(name)) {
+                let on_disk = name_buf.split(|&b| b == 0).next().unwrap_or_default();
+                match crate::fs::metadata(crate::fs::path(on_disk)) {
                     // Stale cache entry: keep searching the remaining vpath
                     // entries instead of returning it.
                     Err(_) => exists = false,
@@ -715,7 +738,9 @@ pub unsafe fn vpath_search(
     let vpaths = ctx.vpaths.0.get();
     let general_vpath = ctx.general_vpath.0.get();
     // Absolute names need no vpath search.
-    if cstr_bytes(file).first() == Some(&b'/') || (vpaths.is_null() && general_vpath.is_null()) {
+    if CStr::from_ptr(file).to_bytes().first() == Some(&b'/')
+        || (vpaths.is_null() && general_vpath.is_null())
+    {
         return Ok(None);
     }
 

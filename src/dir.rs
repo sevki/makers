@@ -1459,7 +1459,7 @@ pub(super) mod find_directory_tests {
         dir_ref.contents = null_mut();
         dir_ref.counter = crate::entry::opt_command_count(ctx);
 
-        let dirpath = crate::fs::path_from_c(name);
+        let dirpath = crate::fs::path_from_c(::core::ffi::CStr::from_ptr(name));
         let Ok(meta) = crate::fs::metadata(dirpath) else {
             return Ok(dir);
         };

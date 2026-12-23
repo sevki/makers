@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use libc::{
     __errno_location, EAGAIN, EBADF, EINTR, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, FD_SET,
     O_APPEND, O_EXCL, O_NONBLOCK, O_WRONLY, SEEK_SET, close, fcntl, free, open, read, sigset_t,
-    sprintf, strcmp, strerror, timespec, write,
+    strcmp, strerror, timespec, write,
 };
 // `flock`/`mkfifo`/`pipe`/`pselect`/`sigemptyset` and the `F_SETLKW`/
 // `F_UNLCK`/`F_WRLCK`/`O_TMPFILE` constants are part of the jobserver/
@@ -34,7 +34,7 @@ use crate::{
     commands::handling_fatal_signal,
     entry::db_level,
     floc::Floc,
-    misc::{get_tmpdir, make_pid, open_named_tmpfd, xmalloc},
+    misc::{get_tmpdir, make_pid, open_named_tmpfd},
     output::{FmtArg, fatal_err, perror_with_name, pfatal_with_name, pfatal_with_name_err},
 };
 
@@ -166,20 +166,32 @@ fn make_job_rfd() -> i32 {
 }
 
 /// Retry-on-EINTR wrapper around `fcntl(fd, cmd)`.
-unsafe fn fcntl_retry(fd: i32, cmd: i32) -> i32 {
+///
+/// Only used with the integer-only commands `F_GETFD`/`F_GETFL`, which
+/// read no memory, so any `fd` (even a closed one) is memory-safe: a bad
+/// descriptor just yields `-1`/`EBADF`.
+fn fcntl_retry(fd: i32, cmd: i32) -> i32 {
     loop {
-        let r = fcntl(fd, cmd);
-        if !(r == -1 && *__errno_location() == EINTR) {
+        // SAFETY: `cmd` is an integer-only fcntl command (`F_GETFD`/`F_GETFL`)
+        // that takes no pointer argument and touches no caller memory.
+        let r = unsafe { fcntl(fd, cmd) };
+        if !(r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(EINTR)) {
             return r;
         }
     }
 }
 
 /// Retry-on-EINTR wrapper around `fcntl(fd, cmd, arg)`.
-unsafe fn fcntl_set_retry(fd: i32, cmd: i32, arg: i32) -> i32 {
+///
+/// Only used with the integer-argument commands `F_SETFD`/`F_SETFL`, which
+/// read no memory, so any `fd` is memory-safe: a bad descriptor just
+/// yields `-1`/`EBADF`.
+fn fcntl_set_retry(fd: i32, cmd: i32, arg: i32) -> i32 {
     loop {
-        let r = fcntl(fd, cmd, arg);
-        if !(r == -1 && *__errno_location() == EINTR) {
+        // SAFETY: `cmd` is an integer-argument fcntl command
+        // (`F_SETFD`/`F_SETFL`); `arg` is a plain flag word, not a pointer.
+        let r = unsafe { fcntl(fd, cmd, arg) };
+        if !(r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(EINTR)) {
             return r;
         }
     }
@@ -227,7 +239,7 @@ pub unsafe fn jobserver_setup(
     ctx.job_root.0.store(true, Ordering::Relaxed);
 
     if style.is_null() || strcmp(style, c"fifo".as_ptr()) == 0 {
-        let fifo_path = fifo_path_in(get_tmpdir(ctx), make_pid() as c_longlong);
+        let fifo_path = fifo_path_in(get_tmpdir(ctx), c_longlong::from(make_pid()));
         // The raw pointer the libc calls below take; `fifo_path` owns it.
         let fifo_name = fifo_path.as_ptr();
         // Recorded before `mkfifo`, so a fatal signal between the two still
@@ -656,11 +668,8 @@ pub unsafe fn jobserver_acquire_all(ctx: &crate::execctx::ExecContext) -> u32 {
 }
 
 /// Re-share the pipe fds with a recursive child (fifo jobservers pass the
-/// path instead).
-///
-/// # Safety
-/// Must run single-threaded around fork/exec.
-pub unsafe fn jobserver_pre_child(ctx: &crate::execctx::ExecContext, recursive: i32) {
+/// path instead). Meant to run single-threaded around fork/exec.
+pub fn jobserver_pre_child(ctx: &crate::execctx::ExecContext, recursive: i32) {
     if recursive != 0 && js_type_get(ctx) == JsType::Pipe {
         let fds = ctx.job_fds.0.get();
         fd_inherit(fds[0]);
@@ -669,10 +678,7 @@ pub unsafe fn jobserver_pre_child(ctx: &crate::execctx::ExecContext, recursive: 
 }
 
 /// Undo [`jobserver_pre_child`].
-///
-/// # Safety
-/// Must run single-threaded around fork/exec.
-pub unsafe fn jobserver_post_child(ctx: &crate::execctx::ExecContext, recursive: i32) {
+pub fn jobserver_post_child(ctx: &crate::execctx::ExecContext, recursive: i32) {
     if recursive != 0 && js_type_get(ctx) == JsType::Pipe {
         let fds = ctx.job_fds.0.get();
         fd_noinherit(fds[0]);
@@ -820,23 +826,19 @@ pub unsafe fn osync_setup(ctx: &crate::execctx::ExecContext) {
     ctx.sync_root.0.store(true, Ordering::Relaxed);
 }
 
-/// Return an `xmalloc`'d `--sync-mutex` value (`fnm:<path>`) or null when
-/// output sync is off.
-///
-/// # Safety
-/// Must run single-threaded.
-pub unsafe fn osync_get_mutex(ctx: &crate::execctx::ExecContext) -> *mut c_char {
+/// Return the `--sync-mutex` value (`fnm:<path>`, lossily decoded as the
+/// option string stores it) or `None` when output sync is off.
+pub fn osync_get_mutex(ctx: &crate::execctx::ExecContext) -> Option<String> {
     if osync_enabled(ctx) == 0 {
-        return null_mut();
+        return None;
     }
     let osync_tmpfile = ctx
         .osync_tmpfile
         .get()
         .expect("an enabled output sync mutex always has a recorded path");
-    let mutex =
-        xmalloc(osync_tmpfile.count_bytes() + MUTEX_PREFIX.to_bytes().len() + 1) as *mut c_char;
-    sprintf(mutex, c"fnm:%s".as_ptr(), osync_tmpfile.as_ptr());
-    mutex
+    let mut mutex = MUTEX_PREFIX.to_bytes().to_vec();
+    mutex.extend_from_slice(osync_tmpfile.to_bytes());
+    Some(String::from_utf8_lossy(&mutex).into_owned())
 }
 
 /// Adopt the output-sync mutex described by an inherited `--sync-mutex`
@@ -1022,22 +1024,16 @@ pub unsafe fn get_bad_stdin(ctx: &crate::execctx::ExecContext) -> i32 {
     }
 }
 
-/// Clear `FD_CLOEXEC` on `fd`.
-///
-/// # Safety
-/// `fd` must be an open descriptor.
-pub unsafe fn fd_inherit(fd: i32) {
+/// Clear `FD_CLOEXEC` on `fd` (a no-op if `fd` is not open).
+pub fn fd_inherit(fd: i32) {
     let flags = fcntl_retry(fd, F_GETFD);
     if flags >= 0 {
         fcntl_set_retry(fd, F_SETFD, flags & !FD_CLOEXEC);
     }
 }
 
-/// Set `FD_CLOEXEC` on `fd`.
-///
-/// # Safety
-/// `fd` must be an open descriptor.
-pub unsafe fn fd_noinherit(fd: i32) {
+/// Set `FD_CLOEXEC` on `fd` (a no-op if `fd` is not open).
+pub fn fd_noinherit(fd: i32) {
     let flags = fcntl_retry(fd, F_GETFD);
     if flags >= 0 {
         fcntl_set_retry(fd, F_SETFD, flags | FD_CLOEXEC);
@@ -1055,7 +1051,7 @@ pub unsafe fn fd_set_append(fd: i32) -> i32 {
     // Only a regular file can meaningfully be put in append mode; a pipe or
     // terminal is left as it is.
     if crate::fs::metadata_of_fd(fd).is_ok_and(|m| m.is_file()) {
-        flags = fcntl(fd, F_GETFL, 0);
+        flags = fcntl_retry(fd, F_GETFL);
         if flags >= 0 {
             fcntl_set_retry(fd, F_SETFL, flags | O_APPEND);
         }
@@ -1063,12 +1059,9 @@ pub unsafe fn fd_set_append(fd: i32) -> i32 {
     flags
 }
 
-/// Restore the flags saved by [`fd_set_append`].
-///
-/// # Safety
-/// `fd` must be an open descriptor; `flags` must come from
-/// [`fd_set_append`].
-pub unsafe fn fd_reset_append(fd: i32, flags: i32) {
+/// Restore the flags saved by [`fd_set_append`] (`flags` should come from
+/// it; a negative value means nothing was changed and is ignored).
+pub fn fd_reset_append(fd: i32, flags: i32) {
     if flags >= 0 {
         fcntl_set_retry(fd, F_SETFL, flags);
     }
@@ -1168,8 +1161,113 @@ fn anon_unlinked_tmp() -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests that open fds or probe fd numbers (`F_GETFD`) share one process,
+    /// so a closed fd number can be reused by a concurrent test and make an
+    /// "is it closed?" probe lie. Serialize them.
+    static FD_TEST_LOCK: ::std::sync::Mutex<()> = ::std::sync::Mutex::new(());
+
+    fn fd_guard() -> ::std::sync::MutexGuard<'static, ()> {
+        FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    use crate::misc::xmalloc;
     use crate::output::{INTSTR_LENGTH, error};
-    use libc::{O_RDONLY, O_RDWR, perror, sscanf, strncmp};
+    use libc::{O_RDONLY, O_RDWR, perror, sprintf, sscanf, strncmp};
+
+    /// The preserved c2rust `osync_get_mutex`: an `xmalloc`'d, `sprintf`-built
+    /// `fnm:<path>` or null when output sync is off.
+    unsafe fn osync_get_mutex_unsafe_oracle(ctx: &crate::execctx::ExecContext) -> *mut c_char {
+        if osync_enabled(ctx) == 0 {
+            return null_mut();
+        }
+        let osync_tmpfile = ctx
+            .osync_tmpfile
+            .get()
+            .expect("an enabled output sync mutex always has a recorded path");
+        let mutex =
+            xmalloc(osync_tmpfile.count_bytes() + MUTEX_PREFIX.to_bytes().len() + 1) as *mut c_char;
+        sprintf(mutex, c"fnm:%s".as_ptr(), osync_tmpfile.as_ptr());
+        mutex
+    }
+
+    /// The c2rust `fcntl_retry`, kept verbatim as a differential oracle.
+    unsafe fn fcntl_retry_unsafe_oracle(fd: i32, cmd: i32) -> i32 {
+        loop {
+            let r = fcntl(fd, cmd);
+            if !(r == -1 && *__errno_location() == EINTR) {
+                return r;
+            }
+        }
+    }
+
+    /// The c2rust `fcntl_set_retry`, kept verbatim as a differential oracle.
+    unsafe fn fcntl_set_retry_unsafe_oracle(fd: i32, cmd: i32, arg: i32) -> i32 {
+        loop {
+            let r = fcntl(fd, cmd, arg);
+            if !(r == -1 && *__errno_location() == EINTR) {
+                return r;
+            }
+        }
+    }
+
+    /// The safe `fcntl_retry`/`fcntl_set_retry` agree with the c2rust
+    /// originals on return value and resulting fd state, for open and
+    /// closed descriptors alike.
+    #[test]
+    fn fcntl_retry_wrappers_match_unsafe_oracle() {
+        let _fds = fd_guard();
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let fd = fds[0];
+
+        for &(cmd, arg) in &[
+            (F_SETFD, FD_CLOEXEC),
+            (F_SETFD, 0),
+            (F_SETFL, O_NONBLOCK),
+            (F_SETFL, 0),
+        ] {
+            let get = if cmd == F_SETFD { F_GETFD } else { F_GETFL };
+            let new = fcntl_set_retry(fd, cmd, arg);
+            let after_new = fcntl_retry(fd, get);
+            let old = unsafe { fcntl_set_retry_unsafe_oracle(fd, cmd, arg) };
+            let after_old = unsafe { fcntl_retry_unsafe_oracle(fd, get) };
+            assert_eq!(new, old);
+            assert_eq!(after_new, after_old);
+        }
+
+        // An invalid descriptor fails identically (-1, no retry loop).
+        assert_eq!(fcntl_retry(-1, F_GETFD), unsafe {
+            fcntl_retry_unsafe_oracle(-1, F_GETFD)
+        });
+        assert_eq!(fcntl_set_retry(-1, F_SETFD, FD_CLOEXEC), unsafe {
+            fcntl_set_retry_unsafe_oracle(-1, F_SETFD, FD_CLOEXEC)
+        });
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+        }
+    }
+
+    /// `fd_reset_append` restores saved flags and ignores the `-1`
+    /// "nothing changed" sentinel.
+    #[test]
+    fn fd_reset_append_restores_flags_and_ignores_sentinel() {
+        let _fds = fd_guard();
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let fd = fds[1];
+        let orig = fcntl_retry(fd, F_GETFL);
+        assert!(orig >= 0);
+        assert!(fcntl_set_retry(fd, F_SETFL, orig | O_NONBLOCK) >= 0);
+        fd_reset_append(fd, -1);
+        assert_ne!(fcntl_retry(fd, F_GETFL) & O_NONBLOCK, 0, "-1 is a no-op");
+        fd_reset_append(fd, orig);
+        assert_eq!(fcntl_retry(fd, F_GETFL), orig);
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+        }
+    }
 
     /// The c2rust `osync_release`, kept verbatim as a differential oracle.
     unsafe fn osync_release_unsafe_oracle(ctx: &crate::execctx::ExecContext) {
@@ -1195,6 +1293,7 @@ mod tests {
     /// and a bad descriptor is reported without aborting.
     #[test]
     fn osync_release_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
 
         ctx.osync_handle.0.store(-1, Ordering::Relaxed);
@@ -1393,6 +1492,7 @@ mod tests {
     /// same pipe end share an identity while the two ends differ.
     #[test]
     fn probe_std_fd_reports_open_fds_and_identity() {
+        let _fds = fd_guard();
         use std::os::fd::AsFd;
         let (r, w) = std::io::pipe().expect("pipe");
         let w2 = w.try_clone().expect("dup");
@@ -1473,6 +1573,7 @@ mod tests {
     /// lock fails (a write lock on a read-only fd is `EBADF`).
     #[test]
     fn osync_acquire_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         use std::os::fd::AsRawFd;
 
         let path = std::env::temp_dir().join(format!("osync-acquire-{}", std::process::id()));
@@ -1550,6 +1651,7 @@ mod tests {
     /// `Session`, every other tenant) down with it.
     #[test]
     fn jobserver_acquire_all_drains_the_pipe_and_counts_tokens() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
 
         let mut fds: [i32; 2] = [-1, -1];
@@ -1606,6 +1708,7 @@ mod tests {
     /// `is_fatal == false` both report the error and return.
     #[test]
     fn jobserver_release_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds: [i32; 2] = [-1, -1];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe()");
@@ -1636,6 +1739,7 @@ mod tests {
     /// of the debug branch above.
     #[test]
     fn jobserver_acquire_all_reports_zero_for_an_empty_pipe() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
 
         let mut fds: [i32; 2] = [-1, -1];
@@ -1670,6 +1774,7 @@ mod tests {
     /// read dup is installed (`job_rfd < 0`).
     #[test]
     fn jobserver_signal_is_noop_when_unset() {
+        let _fds = fd_guard();
         let _ctx = crate::entry::install_default_exec_context_for_test();
         crate::entry::with_exec_context(|ctx| ctx.job_rfd.0.store(-1, Ordering::Relaxed));
 
@@ -1690,35 +1795,34 @@ mod tests {
     /// `fcntl`, not just inferred from the guard logic.
     #[test]
     fn pre_post_child_toggle_cloexec_only_for_recursive_pipe() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
 
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         ctx.job_fds.0.set(fds);
-        unsafe {
-            fd_noinherit(fds[0]);
-            fd_noinherit(fds[1]);
-        }
-        let cloexec = |fd: i32| unsafe { fcntl_retry(fd, F_GETFD) } & FD_CLOEXEC;
+        fd_noinherit(fds[0]);
+        fd_noinherit(fds[1]);
+        let cloexec = |fd: i32| fcntl_retry(fd, F_GETFD) & FD_CLOEXEC;
 
         // recursive == 0: no-op regardless of style.
         js_type_set(&ctx, JsType::Pipe);
-        unsafe { jobserver_pre_child(&ctx, 0) };
+        jobserver_pre_child(&ctx, 0);
         assert_eq!(cloexec(fds[0]), FD_CLOEXEC, "non-recursive is a no-op");
 
         // recursive != 0 but fifo-style: no-op.
         js_type_set(&ctx, JsType::Fifo);
-        unsafe { jobserver_pre_child(&ctx, 1) };
+        jobserver_pre_child(&ctx, 1);
         assert_eq!(cloexec(fds[0]), FD_CLOEXEC, "fifo style is a no-op");
 
         // recursive != 0 and pipe-style: actually clears FD_CLOEXEC.
         js_type_set(&ctx, JsType::Pipe);
-        unsafe { jobserver_pre_child(&ctx, 1) };
+        jobserver_pre_child(&ctx, 1);
         assert_eq!(cloexec(fds[0]), 0, "pre_child inherits both fds");
         assert_eq!(cloexec(fds[1]), 0, "pre_child inherits both fds");
 
         // jobserver_post_child undoes it under the same conditions.
-        unsafe { jobserver_post_child(&ctx, 1) };
+        jobserver_post_child(&ctx, 1);
         assert_eq!(cloexec(fds[0]), FD_CLOEXEC, "post_child restores cloexec");
         assert_eq!(cloexec(fds[1]), FD_CLOEXEC, "post_child restores cloexec");
 
@@ -1739,6 +1843,7 @@ mod tests {
     /// once posixos grew a second pipe-driving test).
     #[test]
     fn jobserver_acquire_fatals_on_closed_read_fd() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
@@ -1766,6 +1871,7 @@ mod tests {
     /// on indirect exercise from parallel-build integration tests.
     #[test]
     fn acquire_reads_a_pending_token_byte() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
@@ -1795,6 +1901,7 @@ mod tests {
     /// than treating EOF as a token.
     #[test]
     fn acquire_reports_no_token_on_pipe_eof() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
@@ -1817,6 +1924,7 @@ mod tests {
     /// without actually waiting out the timeout.
     #[test]
     fn acquire_with_nonzero_timeout_still_reads_a_pending_token() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
@@ -1908,6 +2016,7 @@ mod tests {
     /// `jobserver_acquire` and the preserved oracle; the results must agree.
     #[test]
     fn jobserver_acquire_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         // (bytes to seed, close write end, close read end, timeout)
         let cases: [(usize, bool, bool, bool); 6] = [
             (1, false, false, false),
@@ -1997,6 +2106,7 @@ mod tests {
     /// only fcntl-after-open failures reach `pfatal_with_name_err`).
     #[test]
     fn jobserver_parse_auth_reports_unopenable_fifo() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let result =
             unsafe { jobserver_parse_auth(&ctx, c"fifo:/nonexistent-dir-for-jobserver-test/fifo") };
@@ -2010,6 +2120,7 @@ mod tests {
     /// `fd_noinherit`).
     #[test]
     fn jobserver_parse_auth_adopts_a_live_pipe() {
+        let _fds = fd_guard();
         let ctx = crate::execctx::ExecContext::default();
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
@@ -2151,6 +2262,7 @@ mod tests {
     /// result, jobserver type, recorded fifo name, and adopted pipe fds.
     #[test]
     fn jobserver_parse_auth_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         let mut pipe_fds = [-1i32; 2];
         assert_eq!(unsafe { pipe(pipe_fds.as_mut_ptr()) }, 0);
         let fifo = std::env::temp_dir().join(format!("makers_parse_auth_{}", std::process::id()));
@@ -2447,6 +2559,7 @@ mod tests {
     /// dup'd read fd, and a fifo file, and assert identical end states.
     #[test]
     fn jobserver_clear_matches_unsafe_oracle() {
+        let _fds = fd_guard();
         let ctx = crate::entry::install_default_exec_context_for_test();
         let is_open = |fd: i32| unsafe { fcntl(fd, libc::F_GETFD) } != -1;
         let run = |use_oracle: bool, root: bool, signal: bool| {
@@ -2567,15 +2680,20 @@ mod tests {
         assert!(path.exists(), "setup creates the lock file");
         assert_ne!(osync_enabled(ctx), 0);
 
-        // SAFETY: `osync_get_mutex` returns an `xmalloc`'d NUL-terminated
-        // string, read once and freed.
-        let reported = unsafe {
-            let mutex = osync_get_mutex(ctx);
-            let bytes = CStr::from_ptr(mutex).to_bytes().to_vec();
+        // The oracle returns an `xmalloc`'d NUL-terminated string, read once
+        // and freed.
+        let oracle = unsafe {
+            let mutex = osync_get_mutex_unsafe_oracle(ctx);
+            let bytes = CStr::from_ptr(mutex).to_string_lossy().into_owned();
             free(mutex.cast());
             bytes
         };
-        assert_eq!(reported, [b"fnm:".as_slice(), name.to_bytes()].concat());
+        let reported = osync_get_mutex(ctx).expect("output sync is enabled");
+        assert_eq!(reported, oracle);
+        assert_eq!(
+            reported.as_bytes(),
+            [b"fnm:".as_slice(), name.to_bytes()].concat()
+        );
 
         unsafe { osync_clear() };
         assert!(!path.exists(), "clear removes the lock file");

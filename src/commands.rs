@@ -720,7 +720,7 @@ fn delete_target(
         // written by the recipe we are cleaning up after, so it is a
         // half-built target worth deleting. A file we cannot stat, or one
         // whose filesystem reports no mtime, is left alone.
-        let half_built = match crate::fs::metadata(crate::fs::path_from_c(name_ptr)) {
+        let half_built = match crate::fs::metadata(crate::fs::path(&name)) {
             Ok(m) if m.is_file() => m.modified().is_some_and(|t| {
                 file_timestamp_cons(ctx, name_ptr, system_time_from_unix(t.secs, t.nanos))
                     != last_mtime
@@ -948,8 +948,8 @@ mod delete_child_targets_unsafe_oracle {
 
     fn child(file: FileId, pid: libc::pid_t, deleted: u32) -> Child {
         Child {
-            cmd_name: ::core::ptr::null_mut(),
-            environment: ::core::ptr::null_mut(),
+            cmd_name: None,
+            environment: None,
             output: output {
                 out: 0,
                 err: 0,

@@ -245,7 +245,7 @@ mod find_in_given_path_unsafe_oracle {
         if eaccess(path, libc::X_OK) != 0 {
             return false;
         }
-        crate::fs::metadata(crate::fs::path_from_c(path)).is_ok_and(|m| !m.is_dir())
+        crate::fs::metadata(crate::fs::path_from_c(CStr::from_ptr(path))).is_ok_and(|m| !m.is_dir())
     }
 
     unsafe fn dup_cstr(s: *const c_char) -> *mut c_char {

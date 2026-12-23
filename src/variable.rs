@@ -599,33 +599,25 @@ fn emit_var_name_warning(
     Ok(())
 }
 
-unsafe fn check_valid_name(
+/// Warn about (or reject, per the `invalid-var` policy) a variable name that
+/// contains an unquoted blank or newline.
+fn check_valid_name(
     ctx: &crate::execctx::ExecContext,
-    flocp: *const Floc,
-    name: *const ::core::ffi::c_char,
-    length: size_t,
+    floc: Option<&Floc>,
+    name: &[u8],
 ) -> Result<(), crate::build_result::BuildError> {
-    if !(warning::is_active(ctx, Type::InvalidVar)) {
-        return Ok(());
-    }
-    // The name is valid unless it contains an unquoted blank or newline.
-    let name_bytes = ::core::slice::from_raw_parts(name as *const u8, length);
-    if !name_bytes
-        .iter()
-        .any(|&c| stop_set(c, MAP_BLANK | MAP_NEWLINE))
+    if !warning::is_active(ctx, Type::InvalidVar)
+        || !name.iter().any(|&c| stop_set(c, MAP_BLANK | MAP_NEWLINE))
     {
         return Ok(());
     }
-    if warning::is_active(ctx, Type::InvalidVar) {
-        return emit_var_name_warning(
-            ctx,
-            flocp.as_ref(),
-            warning::action(ctx, Type::InvalidVar) == Action::Error,
-            "invalid variable name",
-            name_bytes,
-        );
-    }
-    Ok(())
+    emit_var_name_warning(
+        ctx,
+        floc,
+        warning::action(ctx, Type::InvalidVar) == Action::Error,
+        "invalid variable name",
+        name,
+    )
 }
 /// # Safety
 ///
@@ -736,7 +728,12 @@ pub unsafe fn define_variable_in_set(
         origin: 0,
         export: 0,
     };
-    check_valid_name(ctx, flocp, name, length)?;
+    let floc = flocp.as_ref();
+    check_valid_name(
+        ctx,
+        floc,
+        ::core::slice::from_raw_parts(name.cast(), length),
+    )?;
     // Route SET through a checked reference; null means the global set.
     let set = if set.is_null() {
         ctx.variable_globals.global_variable_set.as_ptr()
@@ -771,7 +768,7 @@ pub unsafe fn define_variable_in_set(
         redefine_existing(ctx, vr, value, origin, recursive, flocp);
         return Ok(v);
     }
-    v = xcalloc(::core::mem::size_of::<variable>() as size_t) as *mut variable;
+    v = xcalloc(::core::mem::size_of::<variable>()).cast::<variable>();
     // SAFETY: `xcalloc` aborts on allocation failure, so `v` is non-null and
     // points to a zeroed `variable`. Bind a checked reference for the rest of
     // this block so all field accesses go through a provably-valid reference.
@@ -794,7 +791,7 @@ pub unsafe fn define_variable_in_set(
             .fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
     }
     vr.value = xstrdup(value);
-    if let Some(floc) = flocp.as_ref() {
+    if let Some(floc) = floc {
         vr.fileinfo = *floc;
     }
     vr.set_origin(origin as variable_origin);
@@ -862,7 +859,11 @@ pub unsafe fn undefine_variable_in_set(
     origin: variable_origin,
     set: *mut variable_set,
 ) -> Result<(), crate::build_result::BuildError> {
-    check_valid_name(ctx, flocp, name, length)?;
+    check_valid_name(
+        ctx,
+        flocp.as_ref(),
+        ::core::slice::from_raw_parts(name.cast(), length),
+    )?;
     let env_overrides = crate::entry::env_overrides(ctx);
     // `-e` promotes an environment-origin undefine to env-override strength.
     let origin = if env_overrides && origin == o_env {
@@ -967,32 +968,33 @@ pub unsafe fn lookup_special_var(ctx: &ExecContext, var: *mut variable) -> *mut 
     ctx.last_changenum.0.store(changenum, Relaxed);
     var
 }
-unsafe fn check_variable_reference(
+/// Warn (or error, per the `invalid-ref` warning action) when the variable
+/// reference `name_bytes` contains an unquoted blank or newline.
+///
+/// `loc` is the location reported with the diagnostic (the expanding
+/// variable's, else the makefile being read).
+fn check_variable_reference(
     ctx: &crate::execctx::ExecContext,
-    name: *const ::core::ffi::c_char,
-    length: size_t,
+    loc: Option<&Floc>,
+    name_bytes: &[u8],
 ) -> Result<(), crate::build_result::BuildError> {
     if !(warning::is_active(ctx, Type::InvalidRef)) {
         return Ok(());
     }
     // The reference is valid unless it contains an unquoted blank or newline.
-    let name_bytes = ::core::slice::from_raw_parts(name as *const u8, length);
     if !name_bytes
         .iter()
         .any(|&c| stop_set(c, MAP_BLANK | MAP_NEWLINE))
     {
         return Ok(());
     }
-    if warning::is_active(ctx, Type::InvalidRef) {
-        return emit_var_name_warning(
-            ctx,
-            ctx.expanding_var_floc().as_ref(),
-            warning::action(ctx, Type::InvalidRef) == Action::Error,
-            "invalid variable reference",
-            name_bytes,
-        );
-    }
-    Ok(())
+    emit_var_name_warning(
+        ctx,
+        loc,
+        warning::action(ctx, Type::InvalidRef) == Action::Error,
+        "invalid variable reference",
+        name_bytes,
+    )
 }
 /// # Safety
 ///
@@ -1003,7 +1005,11 @@ pub unsafe fn lookup_variable(
     name: *const ::core::ffi::c_char,
     length: size_t,
 ) -> Result<*mut variable, crate::build_result::BuildError> {
-    check_variable_reference(ctx, name, length)?;
+    check_variable_reference(
+        ctx,
+        ctx.expanding_var_floc().as_ref(),
+        ::core::slice::from_raw_parts(name.cast::<u8>(), length),
+    )?;
     Ok(search_variable_set_list(ctx, name, length))
 }
 /// Walk the current variable set list outward looking for `name`, honouring
@@ -1093,7 +1099,11 @@ pub unsafe fn lookup_variable_in_set(
         origin: 0,
         export: 0,
     };
-    check_variable_reference(ctx, name, length)?;
+    check_variable_reference(
+        ctx,
+        ctx.expanding_var_floc().as_ref(),
+        ::core::slice::from_raw_parts(name.cast::<u8>(), length),
+    )?;
     var_key.name = name as *mut ::core::ffi::c_char;
     var_key.length = length as ::core::ffi::c_uint;
     let Some(setr) = set.as_ref() else {
@@ -1446,11 +1456,10 @@ unsafe fn file_recipe_floc(file: *mut file) -> *const Floc {
         ::core::ptr::null::<Floc>()
     }
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn restore_file_context(
+/// Undo [`install_file_context`]: reinstate the saved variable set list and,
+/// when `oldfloc` is non-null, the saved `reading_file` location. Neither
+/// pointer is dereferenced; both are only stored back on `ctx`.
+pub fn restore_file_context(
     ctx: &crate::execctx::ExecContext,
     oldlist: *mut variable_set_list,
     oldfloc: *const Floc,
@@ -1753,10 +1762,7 @@ pub unsafe fn restore_file_context_id(
     oldfloc: *const Floc,
 ) {
     free_file_setlist(ctx, cur);
-    ctx.variable_globals.current_variable_set_list.set(oldlist);
-    if !oldfloc.is_null() {
-        ctx.reading_file.0.set(oldfloc);
-    }
+    restore_file_context(ctx, oldlist, oldfloc);
 }
 /// Move every variable of `from_set` into `to_set`. A variable `to_set`
 /// already defines wins: the `from_set` duplicate is freed instead.
@@ -1976,6 +1982,15 @@ pub fn should_export(ctx: &crate::execctx::ExecContext, v: &variable) -> bool {
     let export_all = crate::entry::opt_export_all_variables(ctx);
     should_export_decision(v.export(), v.origin(), v.exportable() != 0, export_all)
 }
+/// Turn one [`concat`]-built `NAME=value` buffer into an environment entry.
+/// `concat` NUL-terminates and its parts are C-string bytes, so the buffer
+/// holds exactly one NUL, at the end.
+fn env_entry(bytes: Vec<u8>) -> ::std::ffi::CString {
+    ::std::ffi::CString::from_vec_with_nul(bytes).expect("concat yields one trailing NUL")
+}
+/// Build the environment for a child process (for `file`'s recipe, or for
+/// `$(shell)` when `file` is `None`).
+///
 /// # Safety
 ///
 /// C-style API operating on raw pointers inherited from the c2rust
@@ -1984,7 +1999,7 @@ pub unsafe fn target_environment(
     ctx: &crate::execctx::ExecContext,
     file: Option<FileId>,
     recursive: i32,
-) -> Result<*mut *mut ::core::ffi::c_char, crate::build_result::BuildError> {
+) -> Result<crate::job::ChildEnv, crate::build_result::BuildError> {
     let set_list: *mut variable_set_list;
     // For a target context, build the transient per-file variable chain and
     // install it as current so the nested `recursively_expand_for_file` calls
@@ -2018,8 +2033,6 @@ pub unsafe fn target_environment(
     };
     let mut v_slot: *mut *mut variable;
     let mut v_end: *mut *mut variable;
-    let result_0: *mut *mut ::core::ffi::c_char;
-    let mut result: *mut *mut ::core::ffi::c_char;
     let mut invalid: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
     let mut added_shell: i32 = ctx.shell_var.0.get().value.is_null() as i32;
     let mut found_makelevel: i32 = 0;
@@ -2103,12 +2116,7 @@ pub unsafe fn target_environment(
         }
         s = sr.next;
     }
-    result_0 = xmalloc(
-        (table.ht_fill as size_t)
-            .wrapping_add(3)
-            .wrapping_mul(::core::mem::size_of::<*mut ::core::ffi::c_char>() as size_t),
-    ) as *mut *mut ::core::ffi::c_char;
-    result = result_0;
+    let mut result: Vec<::std::ffi::CString> = Vec::new();
     v_slot = table.ht_vec as *mut *mut variable;
     v_end = v_slot.offset(table.ht_size as isize);
     // Held rather than `?`-ed inside the walk: the teardown at the tail — the
@@ -2266,13 +2274,11 @@ pub unsafe fn target_environment(
                         }
                     }
                 }
-                let fresh10 = result;
-                result = result.offset(1_i32 as isize);
-                *fresh10 = xstrdup(concat(&[
+                result.push(env_entry(concat(&[
                     cstr_bytes_or_empty((*v_0).name),
                     b"=",
                     cstr_bytes_or_empty(value),
-                ]).as_ptr() as *const ::core::ffi::c_char);
+                ])));
                 free(cp as *mut ::core::ffi::c_void);
             }
         }
@@ -2280,27 +2286,17 @@ pub unsafe fn target_environment(
     }
     if added_shell == 0 {
         let shell_var = ctx.shell_var.0.get();
-        let fresh11 = result;
-        result = result.offset(1_i32 as isize);
-        *fresh11 = xstrdup(concat(&[
+        result.push(env_entry(concat(&[
             cstr_bytes_or_empty(shell_var.name),
             b"=",
             cstr_bytes_or_empty(shell_var.value),
-        ]).as_ptr() as *const ::core::ffi::c_char);
+        ])));
     }
     if found_makelevel == 0 {
-        let mut val_0: [::core::ffi::c_char; 33] = [0; 33];
-        sprintf(
-            &raw mut val_0 as *mut ::core::ffi::c_char,
-            b"%s=%u\0" as *const u8 as *const ::core::ffi::c_char,
-            MAKELEVEL_NAME.as_ptr(),
-            ctx.makelevel().wrapping_add(1),
-        );
-        let fresh12 = result;
-        result = result.offset(1_i32 as isize);
-        *fresh12 = xstrdup(&raw mut val_0 as *mut ::core::ffi::c_char);
+        // `MAKELEVEL=<n>`, the former `sprintf("%s=%u", ...)`.
+        let level = format!("{}", ctx.makelevel().wrapping_add(1));
+        result.push(env_entry(concat(&[b"MAKELEVEL", b"=", level.as_bytes()])));
     }
-    *result = ::core::ptr::null_mut::<::core::ffi::c_char>();
     hash_free(&mut table, false);
     if file.is_none() {
         ctx.env_recursion
@@ -2316,11 +2312,8 @@ pub unsafe fn target_environment(
     match rejected {
         // The environment block is incomplete, so it is released rather than
         // handed to a caller that would treat it as a finished `envp`.
-        Some(e) => {
-            free(result_0 as *mut ::core::ffi::c_void);
-            Err(e)
-        }
-        None => Ok(result_0),
+        Some(e) => Err(e),
+        None => Ok(crate::job::ChildEnv::new(result)),
     }
 }
 /// Apply the side effect of assigning one of the special variables
@@ -2871,6 +2864,58 @@ pub fn warn_undefined(
 }
 
 #[cfg(test)]
+mod check_variable_reference_unsafe_oracle {
+    use super::*;
+
+    /// Verbatim pre-conversion implementation, preserved as a differential
+    /// test oracle.
+    unsafe fn check_variable_reference_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: *const ::core::ffi::c_char,
+        length: size_t,
+    ) -> Result<(), crate::build_result::BuildError> {
+        if !(warning::is_active(ctx, Type::InvalidRef)) {
+            return Ok(());
+        }
+        // The reference is valid unless it contains an unquoted blank or newline.
+        let name_bytes = ::core::slice::from_raw_parts(name as *const u8, length);
+        if !name_bytes
+            .iter()
+            .any(|&c| stop_set(c, MAP_BLANK | MAP_NEWLINE))
+        {
+            return Ok(());
+        }
+        if warning::is_active(ctx, Type::InvalidRef) {
+            return emit_var_name_warning(
+                ctx,
+                ctx.expanding_var_floc().as_ref(),
+                warning::action(ctx, Type::InvalidRef) == Action::Error,
+                "invalid variable reference",
+                name_bytes,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn safe_matches_oracle() {
+        crate::entry::initialize_stopchar_map();
+        let names: [&[u8]; 6] = [b"foo", b"foo bar", b"a\nb", b"", b"x\ty", b"$(x)"];
+        for action in [Action::Ignore, Action::Warn, Action::Error] {
+            let ctx = crate::execctx::ExecContext::default();
+            warning::set_action(&ctx, Type::InvalidRef, action);
+            for name in names {
+                let safe = check_variable_reference(&ctx, None, name);
+                // SAFETY: `name` is a live slice of exactly `name.len()` bytes.
+                let oracle = unsafe {
+                    check_variable_reference_unsafe_oracle(&ctx, name.as_ptr().cast(), name.len())
+                };
+                assert_eq!(format!("{safe:?}"), format!("{oracle:?}"), "{name:?}");
+            }
+        }
+    }
+}
+#[cfg(test)]
 mod warn_undefined_unsafe_oracle {
     use super::*;
 
@@ -3057,7 +3102,6 @@ unsafe fn print_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi
             b"\nendef\n",
         ]);
     } else {
-        let mut p: *mut ::core::ffi::c_char;
         let assign: &[u8] = if (*v).recursive() as i32 != 0 {
             if (*v).append() as i32 != 0 { b"+" } else { b"" }
         } else {
@@ -3069,24 +3113,20 @@ unsafe fn print_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi
             assign,
             b"= ",
         ]);
-        p = next_token((*v).value);
-        if p != (*v).value && *p as i32 == 0 {
-            crate::output::trace_parts(&[
-                b"$(subst ,,",
-                ::core::ffi::CStr::from_ptr((*v).value).to_bytes(),
-                b")",
-            ]);
+        // All-blank (but non-empty) values need `$(subst ,,...)` to survive.
+        let value_bytes = ::core::ffi::CStr::from_ptr((*v).value).to_bytes();
+        let tok = next_token(value_bytes);
+        if tok != 0 && tok == value_bytes.len() {
+            crate::output::trace_parts(&[b"$(subst ,,", value_bytes, b")"]);
         } else if (*v).recursive() != 0 {
-            crate::output::trace_out(::core::ffi::CStr::from_ptr((*v).value).to_bytes());
+            crate::output::trace_out(value_bytes);
         } else {
             let mut escaped: Vec<u8> = Vec::new();
-            p = (*v).value;
-            while *p as i32 != 0 {
-                if *p as i32 == '$' as i32 {
+            for &b in value_bytes {
+                if b == b'$' {
                     escaped.push(b'$');
                 }
-                escaped.push(*p as u8);
-                p = p.offset(1_i32 as isize);
+                escaped.push(b);
             }
             crate::output::trace_out(&escaped);
         }
@@ -4394,6 +4434,84 @@ mod var_name_rejection_tests {
         // SAFETY: as above.
         let v = unsafe { lookup_variable(&ctx, name.as_ptr(), 5) }.expect("well-formed name");
         assert!(v.is_null());
+    }
+
+    /// The pre-conversion raw-pointer `check_valid_name`, kept verbatim as a
+    /// differential oracle for the safe slice-based version.
+    unsafe fn check_valid_name_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        flocp: *const crate::floc::Floc,
+        name: *const ::core::ffi::c_char,
+        length: super::size_t,
+    ) -> Result<(), BuildError> {
+        use super::{MAP_BLANK, MAP_NEWLINE, emit_var_name_warning, stop_set};
+        if !(crate::warning::is_active(ctx, Type::InvalidVar)) {
+            return Ok(());
+        }
+        // The name is valid unless it contains an unquoted blank or newline.
+        let name_bytes = ::core::slice::from_raw_parts(name as *const u8, length);
+        if !name_bytes
+            .iter()
+            .any(|&c| stop_set(c, MAP_BLANK | MAP_NEWLINE))
+        {
+            return Ok(());
+        }
+        if crate::warning::is_active(ctx, Type::InvalidVar) {
+            return emit_var_name_warning(
+                ctx,
+                flocp.as_ref(),
+                crate::warning::action(ctx, Type::InvalidVar) == Action::Error,
+                "invalid variable name",
+                name_bytes,
+            );
+        }
+        Ok(())
+    }
+
+    /// The safe `check_valid_name` agrees with the preserved raw-pointer
+    /// version for every policy and a spread of good and bad names.
+    #[test]
+    fn check_valid_name_matches_unsafe_oracle() {
+        let names: [&[u8]; 7] = [
+            b"",
+            b"PLAIN",
+            b"foo bar",
+            b"foo\tbar",
+            b"foo\nbar",
+            b"trailing ",
+            b"a$(b)c",
+        ];
+        let floc = crate::floc::Floc {
+            filenm: None,
+            lineno: 3,
+            offset: 0,
+        };
+        for action in [Action::Ignore, Action::Warn, Action::Error] {
+            let ctx = fresh_ctx();
+            crate::warning::set_action(&ctx, Type::InvalidVar, action);
+            for name in names {
+                for loc in [None, Some(&floc)] {
+                    let safe = super::check_valid_name(&ctx, loc, name);
+                    let flocp = loc.map_or(::core::ptr::null(), ::core::ptr::from_ref);
+                    // SAFETY: `name` is a live slice of exactly `name.len()`
+                    // bytes and `flocp` is null or points at `floc`.
+                    let oracle = unsafe {
+                        check_valid_name_unsafe_oracle(
+                            &ctx,
+                            flocp,
+                            name.as_ptr().cast(),
+                            name.len(),
+                        )
+                    };
+                    assert_eq!(
+                        format!("{safe:?}"),
+                        format!("{oracle:?}"),
+                        "action {action:?}, name {:?}",
+                        String::from_utf8_lossy(name)
+                    );
+                }
+            }
+        }
     }
 }
 

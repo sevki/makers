@@ -13,7 +13,7 @@ use {
             set_default_suffixes, undefine_default_variables,
         },
         dir::print_dir_data_base,
-        file::{NameSeq, UpdateStatus, VariableSet, VariableSetList, file, us_success},
+        file::{NameSeq, UpdateStatus, VariableSet, VariableSetList, us_success},
         floc::Floc,
         load::unload_all,
         misc::{get_tmpdir, get_tmpfile, make_toui, spin, xstrdup},
@@ -316,7 +316,7 @@ pub const flag: OptionArgKind = 0;
 use crate::{
     commands::{fatal_error_signal, handling_fatal_signal},
     expand::{
-        expand_string_buf, expand_variable_buf, initialize_variable_output, install_variable_buffer,
+        expand_string_buf, expand_variable_buf, initialize_variable_output, park_variable_buffer,
         restore_variable_buffer, variable_buffer_output,
     },
     file::{
@@ -2294,13 +2294,7 @@ pub unsafe fn main_0(
         i = i.wrapping_add(1);
     }
     if !lookup_named(&ctx, b"GNUMAKEFLAGS\0")?.is_null() {
-        decode_env_switches(
-            &ctx,
-            options,
-            b"GNUMAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char,
-            (::core::mem::size_of::<[::core::ffi::c_char; 13]>() as size_t).wrapping_sub(1),
-            o_command,
-        )?;
+        decode_env_switches(&ctx, options, b"GNUMAKEFLAGS", o_command)?;
         crate::variable::define_named(
             &ctx,
             b"GNUMAKEFLAGS\0",
@@ -2309,13 +2303,7 @@ pub unsafe fn main_0(
             0,
         )?;
     }
-    decode_env_switches(
-        &ctx,
-        options,
-        b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char,
-        (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t).wrapping_sub(1),
-        o_command,
-    )?;
+    decode_env_switches(&ctx, options, b"MAKEFLAGS", o_command)?;
     set_make_sync_syncout(
         &ctx,
         (opt_output_sync(&ctx) == OUTPUT_SYNC_LINE || opt_output_sync(&ctx) == OUTPUT_SYNC_TARGET)
@@ -2730,12 +2718,10 @@ pub unsafe fn main_0(
                     }
                 }
                 drop(outfile);
-                let cached = strcache_add(&ctx, newnm.as_ptr());
-                options.makefiles.borrow_mut()[i_1] =
-                    ::core::ffi::CStr::from_ptr(cached).to_owned();
+                let cached = strcache_add(&ctx, &newnm);
+                options.makefiles.borrow_mut()[i_1] = cached.to_owned();
                 options.stdin_offset.set(i_1 as i32);
-                *ctx.temp_stdin_name.borrow_mut() =
-                    Some(::core::ffi::CStr::from_ptr(cached).to_owned());
+                *ctx.temp_stdin_name.borrow_mut() = Some(cached.to_owned());
             }
             i_1 = i_1.wrapping_add(1);
         }
@@ -2843,7 +2829,7 @@ pub unsafe fn main_0(
         .makefiles
         .borrow()
         .iter()
-        .map(|s| strcache_add(&ctx, s.as_ptr()))
+        .map(|s| strcache_add(&ctx, s).as_ptr())
         .collect();
     let makefiles_empty = options.makefiles.borrow().is_empty();
     read_files = read_all_makefiles(
@@ -2868,13 +2854,7 @@ pub unsafe fn main_0(
         }
     }
     options.arg_job_slots.set(None);
-    decode_env_switches(
-        &ctx,
-        options,
-        b"GNUMAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char,
-        (::core::mem::size_of::<[::core::ffi::c_char; 13]>() as size_t).wrapping_sub(1),
-        o_env,
-    )?;
+    decode_env_switches(&ctx, options, b"GNUMAKEFLAGS", o_env)?;
     crate::variable::define_named(
         &ctx,
         b"GNUMAKEFLAGS\0",
@@ -2882,13 +2862,7 @@ pub unsafe fn main_0(
         o_override,
         0,
     )?;
-    decode_env_switches(
-        &ctx,
-        options,
-        b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char,
-        (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t).wrapping_sub(1),
-        o_env,
-    )?;
+    decode_env_switches(&ctx, options, b"MAKEFLAGS", o_env)?;
     if options.arg_job_slots.get().is_none() || argv_slots.is_some() {
         options.arg_job_slots.set(old_arg_job_slots);
     } else if options.jobserver_auth.borrow().is_some()
@@ -2960,14 +2934,8 @@ pub unsafe fn main_0(
         let has_mutex = options.sync_mutex.borrow().is_some();
         if !has_mutex {
             osync_setup(&ctx);
-            let m = osync_get_mutex(&ctx);
-            if !m.is_null() {
-                *options.sync_mutex.borrow_mut() = Some(
-                    ::core::ffi::CStr::from_ptr(m)
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-                free(m as *mut ::core::ffi::c_void);
+            if let Some(m) = osync_get_mutex(&ctx) {
+                *options.sync_mutex.borrow_mut() = Some(m);
             }
         } else {
             let mtx = options.sync_mutex.borrow().clone().unwrap();
@@ -3148,14 +3116,7 @@ pub unsafe fn main_0(
                         .unwrap_or(false);
                     if unloaded {
                         let floc = goal_floc(&ctx, d_2);
-                        if load_file(
-                            &ctx,
-                            floc.as_ref()
-                                .map_or(::core::ptr::null(), |f| f as *const Floc),
-                            ::core::ptr::null_mut::<file>(),
-                            0,
-                        ) == 0
-                        {
+                        if load_file(&ctx, floc.as_ref(), 0) == 0 {
                             let mut nm = goal_name_bytes(&ctx, d_2);
                             nm.push(0);
                             return Err(fatal_err(
@@ -3784,7 +3745,7 @@ pub unsafe fn reset_makeflags(
     use std::os::wasi::ffi::OsStrExt;
     const NAME: &[u8] = b"MAKEFLAGS";
     options.env_overrides.set(false);
-    decode_env_switches(ctx, options, NAME.as_ptr().cast(), NAME.len(), origin)?;
+    decode_env_switches(ctx, options, NAME, origin)?;
     // The `Ref` on `include_dirs` is a temporary of this statement, so it is
     // released before `construct_include_path` runs.
     let inc_paths: Vec<std::path::PathBuf> = options
@@ -4161,7 +4122,6 @@ fn apply_value_switch(
     } else {
         ::std::ffi::CString::new(raw_value.as_bytes()).unwrap_or_default()
     };
-    let coptarg = resolved.as_ptr();
     if cs.type_0 == string {
         let s = resolved.to_string_lossy().into_owned();
         opt_set_str(options, cs.c, s);
@@ -4221,12 +4181,7 @@ fn apply_value_switch(
                     });
                 }
                 options.stdin_offset.set(list.len() as i32);
-                // SAFETY: `strcache_add` requires a valid NUL-terminated C
-                // string; `coptarg` is `resolved.as_ptr()`, a live `CString`.
-                // Its return value is a strcache-owned, valid NUL-terminated
-                // string for the process lifetime.
-                let cached = unsafe { strcache_add(ctx, coptarg) };
-                let name = unsafe { ::core::ffi::CStr::from_ptr(cached) }.to_owned();
+                let name = strcache_add(ctx, &resolved).to_owned();
                 *ctx.temp_stdin_name.borrow_mut() = Some(name.clone());
                 name
             } else {
@@ -4571,15 +4526,26 @@ fn split_makeflags_value(bytes: &[u8]) -> Vec<Vec<u8>> {
     words
 }
 
-unsafe fn decode_env_switches(
+/// Read the NUL-terminated expansion that [`expand_variable_buf`] leaves at
+/// the head of `ctx.variable_buffer`, through the bounds-checked accessor.
+fn variable_buffer_head(ctx: &crate::execctx::ExecContext) -> Vec<u8> {
+    (0..)
+        .map(|i| ctx.variable_buffer.byte_at(i).to_ne_bytes()[0])
+        .take_while(|&b| b != 0)
+        .collect()
+}
+
+/// Expand the variable named `envar` and decode its value as command-line
+/// switches (`decode_env_switches` in `main.c`).
+fn decode_env_switches(
     ctx: &crate::execctx::ExecContext,
     options: &Options,
-    envar: *const ::core::ffi::c_char,
-    len: size_t,
+    envar: &[u8],
     origin: variable_origin,
 ) -> Result<(), crate::build_result::BuildError> {
-    let value = expand_variable_buf(ctx, ::core::slice::from_raw_parts(envar.cast::<u8>(), len))?;
-    let mut bytes = ::core::ffi::CStr::from_ptr(value).to_bytes();
+    expand_variable_buf(ctx, envar)?;
+    let value = variable_buffer_head(ctx);
+    let mut bytes = value.as_slice();
     while !bytes.is_empty() && stopchar_map()[bytes[0] as usize] & (0x2 | 0x4) != 0 {
         bytes = &bytes[1..];
     }
@@ -5011,11 +4977,9 @@ pub unsafe fn define_makeflags(
     let switches = options.switches.borrow();
     let mut cs: *const CommandSwitch;
     let mut v: *mut variable;
-    let mut bufsave: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut lensave: size_t = 0;
     let mut fp: *mut ::core::ffi::c_char;
     let mut c: [::core::ffi::c_char; 3] = [0; 3];
-    install_variable_buffer(ctx, &raw mut bufsave, &raw mut lensave);
+    let mut saved = park_variable_buffer(ctx);
     fp = variable_buffer_output(
         ctx,
         ctx.variable_buffer.ptr(),
@@ -5352,7 +5316,8 @@ pub unsafe fn define_makeflags(
     // `inspect_err` rather than a bare `?`: the tail restores the variable
     // buffer this frame swapped out, and that has to run on the rejection path
     // too or the caller's expansion buffer is left displaced (#561).
-    v = lookup_variable(ctx, r, l).inspect_err(|_| restore_variable_buffer(ctx, bufsave, lensave))?;
+    v = lookup_variable(ctx, r, l)
+        .inspect_err(|_| restore_variable_buffer(ctx, ::core::mem::take(&mut saved)))?;
     if v.as_ref()
         .is_some_and(|vr| !vr.value.is_null() && *vr.value.offset(0) as i32 != 0)
     {
@@ -5390,9 +5355,9 @@ pub unsafe fn define_makeflags(
         1,
         (*ctx.variable_globals.current_variable_set_list.get()).set,
         NILF,
-    ).inspect_err(|_| restore_variable_buffer(ctx, bufsave, lensave))?;
+    ).inspect_err(|_| restore_variable_buffer(ctx, ::core::mem::take(&mut saved)))?;
     (*v).set_special(1 as ::core::ffi::c_uint as ::core::ffi::c_uint);
-    restore_variable_buffer(ctx, bufsave, lensave);
+    restore_variable_buffer(ctx, saved);
     Ok(v)
 }
 /// Decide whether `make` should announce directory changes.
@@ -8332,6 +8297,95 @@ mod decode_switches_error_paths {
         let r = unsafe { super::reset_makeflags(&ctx, &options, super::o_env) };
         assert!(r.is_ok());
         assert!(options.keep_going.get(), "MAKEFLAGS=k must set keep_going");
+    }
+
+    /// The previous raw-pointer `decode_env_switches`, kept verbatim as a
+    /// differential oracle for the slice-taking safe version.
+    unsafe fn decode_env_switches_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        options: &Options,
+        envar: *const ::core::ffi::c_char,
+        len: super::size_t,
+        origin: super::variable_origin,
+    ) -> Result<(), crate::build_result::BuildError> {
+        use super::{decode_switches, expand_variable_buf, split_makeflags_value, stopchar_map};
+        let value = expand_variable_buf(ctx, unsafe {
+            ::core::slice::from_raw_parts(envar.cast::<u8>(), len)
+        })?;
+        let mut bytes = unsafe { ::core::ffi::CStr::from_ptr(value) }.to_bytes();
+        while !bytes.is_empty() && stopchar_map()[bytes[0] as usize] & (0x2 | 0x4) != 0 {
+            bytes = &bytes[1..];
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(target_os = "wasi")]
+        use std::os::wasi::ffi::OsStrExt;
+        let words = split_makeflags_value(bytes);
+        let mut tokens: Vec<::std::ffi::OsString> = words
+            .iter()
+            .map(|w| ::std::ffi::OsStr::from_bytes(w).to_os_string())
+            .collect();
+        if let Some(first) = tokens.first_mut() {
+            let raw = first.as_bytes();
+            if !raw.starts_with(b"-") && !raw.contains(&b'=') {
+                let mut rewritten = vec![b'-'];
+                rewritten.extend_from_slice(raw);
+                *first = ::std::ffi::OsStr::from_bytes(&rewritten).to_os_string();
+            }
+        }
+        decode_switches(ctx, options, &tokens, origin)
+    }
+
+    /// Drives the same `MAKEFLAGS` values through the safe
+    /// `decode_env_switches` and its preserved raw-pointer oracle and asserts
+    /// identical results and decoded flags.
+    #[test]
+    fn decode_env_switches_matches_unsafe_oracle() {
+        let values: [&::core::ffi::CStr; 7] =
+            [c"", c"   ", c"k", c"-k", c"ik", c"FOO=bar", c" -i  -k\\ x"];
+        let run = |value: &::core::ffi::CStr, oracle: bool| {
+            super::initialize_stopchar_map();
+            let _ctx = install_default_exec_context_for_test();
+            let ctx = ExecContext::default();
+            // SAFETY: as in `reset_makeflags_decodes_the_makeflags_variable`.
+            unsafe {
+                crate::variable::init_hash_global_variable_set(&ctx);
+                crate::function::hash_init_function_table(&ctx);
+            }
+            // SAFETY: `define_named` copies the NUL-terminated value literal.
+            let defined = unsafe {
+                crate::variable::define_named(
+                    &ctx,
+                    b"MAKEFLAGS\0",
+                    value.as_ptr(),
+                    super::o_file,
+                    0,
+                )
+            };
+            assert!(defined.is_ok());
+            let options = Options::new();
+            let r = if oracle {
+                // SAFETY: the literal is valid for its 9 bytes.
+                unsafe {
+                    decode_env_switches_unsafe_oracle(
+                        &ctx,
+                        &options,
+                        c"MAKEFLAGS".as_ptr(),
+                        9,
+                        super::o_env,
+                    )
+                }
+            } else {
+                super::decode_env_switches(&ctx, &options, b"MAKEFLAGS", super::o_env)
+            };
+            (r, options.keep_going.get(), options.ignore_errors.get())
+        };
+        for value in values {
+            assert_eq!(run(value, false), run(value, true), "MAKEFLAGS={value:?}");
+        }
     }
 
     #[test]

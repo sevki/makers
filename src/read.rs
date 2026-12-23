@@ -334,7 +334,7 @@ pub unsafe fn read_all_makefiles(
         }
         eval_makefile(
             ctx,
-            strcache_add(ctx, name),
+            strcache_add(ctx, CStr::from_ptr(name)).as_ptr(),
             (RM_NO_DEFAULT_GOAL | RM_INCLUDED | RM_DONTCARE) as ::core::ffi::c_ushort,
         )?;
     }
@@ -599,8 +599,7 @@ unsafe fn eval_makefile(
             }
         }
     }
-    filename = strcache_add(ctx, filename);
-    let filename_bytes = CStr::from_ptr(filename).to_bytes();
+    let filename_bytes = strcache_add(ctx, CStr::from_ptr(filename)).to_bytes();
     let file_id =
         lookup_file(ctx, filename_bytes).unwrap_or_else(|| enter_file(ctx, filename_bytes));
     {
@@ -1518,7 +1517,7 @@ pub unsafe fn eval(
                                     init
                                 };
                                 file.name = name;
-                                r = load_file(ctx, &raw mut (*ebuf).floc, &raw mut file, noerror_0);
+                                r = load_file(ctx, Some(&(*ebuf).floc), noerror_0);
                                 if r == 0 && noerror_0 == 0 {
                                     return Err(fatal_err(
                                         ctx,
@@ -1601,15 +1600,24 @@ pub unsafe fn eval(
                         pattern = ::core::ptr::null::<::core::ffi::c_char>();
                         also_make_targets = 0;
                         tgts_started = (*fstart).lineno as ::core::ffi::c_uint;
-                        cmdleft = find_map_unquote(line, MAP_SEMI | MAP_COMMENT | MAP_VARIABLE);
-                        if !cmdleft.is_null() && cbyte(cmdleft) as i32 == '#' as i32 {
-                            ::core::slice::from_raw_parts_mut(cmdleft as *mut u8, 1)[0] = 0;
-                            cmdleft = ::core::ptr::null_mut::<::core::ffi::c_char>();
-                        } else if !cmdleft.is_null() {
-                            let fresh12 = cmdleft;
-                            cmdleft = cmdleft.offset(1_i32 as isize);
-                            semip = fresh12;
-                            ::core::slice::from_raw_parts_mut(semip as *mut u8, 1)[0] = 0;
+                        // Scan the line (plus its NUL) as one byte slice; the
+                        // stop byte is inspected and cleared through it, and the
+                        // recipe/semicolon cursors are sub-pointers of it.
+                        let line_len = ::std::ffi::CStr::from_ptr(line).count_bytes();
+                        let line_buf =
+                            ::core::slice::from_raw_parts_mut(line.cast::<u8>(), line_len + 1);
+                        cmdleft = ::core::ptr::null_mut::<::core::ffi::c_char>();
+                        match crate::parser::find_map_unquote_idx(
+                            line_buf,
+                            MAP_SEMI | MAP_COMMENT | MAP_VARIABLE,
+                        ) {
+                            Some(i) if line_buf[i] == b'#' => line_buf[i] = 0,
+                            Some(i) => {
+                                line_buf[i] = 0;
+                                semip = line_buf[i..].as_mut_ptr().cast();
+                                cmdleft = line_buf[i + 1..].as_mut_ptr().cast();
+                            }
+                            None => {}
                         }
                         collapse_continuations(ctx, line);
                         (wtype, lb_next, wlen) = get_next_mword(line);
@@ -1693,7 +1701,10 @@ pub unsafe fn eval(
                                         p2 = expand_string_buf(ctx, p2, lb_next, wlen)?;
                                     }
                                 }
-                                p2 = next_token(ctx.variable_buffer.ptr());
+                                let vbuf = ctx.variable_buffer.ptr();
+                                p2 = vbuf.wrapping_add(next_token(
+                                    ::std::ffi::CStr::from_ptr(vbuf).to_bytes(),
+                                ));
                                 if wtype as ::core::ffi::c_uint
                                     == w_eol as i32 as ::core::ffi::c_uint
                                 {
@@ -1714,7 +1725,9 @@ pub unsafe fn eval(
                                             &[],
                                         ));
                                     }
-                                    p2 = next_token(line);
+                                    p2 = line.wrapping_add(next_token(
+                                        ::std::ffi::CStr::from_ptr(line).to_bytes(),
+                                    ));
                                     // The more specific "ifeq/ifneq must be
                                     // followed by whitespace" diagnostic is a
                                     // pure byte classification on the token —
@@ -2028,10 +2041,10 @@ pub unsafe fn eval(
 /// C-style API operating on raw pointers inherited from the c2rust
 /// translation; all pointer arguments must be valid for the call.
 pub unsafe fn remove_comments(line: *mut ::core::ffi::c_char) {
-    let comment: *mut ::core::ffi::c_char;
-    comment = find_map_unquote(line, MAP_COMMENT | MAP_VARIABLE);
-    if !comment.is_null() {
-        *comment = 0;
+    let len = ::std::ffi::CStr::from_ptr(line).count_bytes();
+    let buf = ::core::slice::from_raw_parts_mut(line.cast::<u8>(), len + 1);
+    if let Some(i) = crate::parser::find_map_unquote_idx(buf, MAP_COMMENT | MAP_VARIABLE) {
+        buf[i] = 0;
     }
 }
 /// Execute an `undefine` directive: expand `name`, isolate the variable name
@@ -2164,12 +2177,13 @@ unsafe fn do_define(
         line = (*ebuf).buffer;
         collapse_continuations(ctx, line);
         if *line.offset(0_i32 as isize) as i32 != crate::entry::opt_cmd_prefix(ctx) as i32 {
-            p = next_token(line);
+            let line_bytes = ::std::ffi::CStr::from_ptr(line).to_bytes();
+            let tok = next_token(line_bytes);
+            p = line.wrapping_add(tok);
             // Classify the leading `define`/`endef` keyword through the typed
             // AST layer (token delimited by a blank or NUL, matching make's
             // define-body scan), replacing the manual pointer walk.
-            let (keyword, word_end) =
-                crate::parser::define_keyword(::std::ffi::CStr::from_ptr(p).to_bytes());
+            let (keyword, word_end) = crate::parser::define_keyword(&line_bytes[tok..]);
             match keyword {
                 Some(crate::parser::DefineKeyword::Define) => {
                     nlevels += 1;
@@ -2514,7 +2528,7 @@ unsafe fn record_target_var(
             // recompute the `%` offset into the cached copy so the stored
             // pattern survives until the build-phase lookup.
             let percent_off = percent.offset_from(name);
-            let cached_name = strcache_add(ctx, name);
+            let cached_name = strcache_add(ctx, CStr::from_ptr(name)).as_ptr();
             let cached_percent = cached_name.offset(percent_off);
             p = create_pattern_var(ctx, cached_name, cached_percent);
             (*p).variable.fileinfo = *flocp;
@@ -3050,7 +3064,7 @@ unsafe fn record_files(
             let mut nb = entry.name.clone();
             nb.push(0);
             let mut np: *const ::core::ffi::c_char =
-                strcache_add(ctx, nb.as_ptr() as *const ::core::ffi::c_char);
+                strcache_add(ctx, CStr::from_bytes_until_nul(&nb).unwrap_or_default()).as_ptr();
             let ip = find_percent_cached(ctx, &mut np);
             if ip.is_null() {
                 return Err(crate::output::fatal_err(
@@ -3393,27 +3407,6 @@ fn is_default_file(name: &[u8]) -> bool {
 unsafe fn cbyte(p: *const ::core::ffi::c_char) -> u8 {
     ::core::slice::from_raw_parts(p as *const u8, 1)[0]
 }
-/// Find the first unquoted byte of the NUL-terminated string at `string` whose
-/// stopchar-map flags intersect `stopmap`, skipping `$(...)` references and
-/// collapsing escaping backslashes in place (see
-/// [`crate::parser::find_map_unquote_idx`]). Returns a pointer to it, or null.
-///
-/// # Safety
-///
-/// `string` must point to a valid, writable, NUL-terminated C string that is
-/// not aliased by any live reference for the duration of the call.
-unsafe fn find_map_unquote(
-    string: *mut ::core::ffi::c_char,
-    stopmap: i32,
-) -> *mut ::core::ffi::c_char {
-    // Bridge to the pure parser routine over a byte slice covering the C string
-    // plus its NUL terminator; the result sub-pointer comes from
-    // `slice[i..].as_mut_ptr()`, so there is no raw pointer arithmetic.
-    let len = ::std::ffi::CStr::from_ptr(string).count_bytes();
-    let buf = ::core::slice::from_raw_parts_mut(string.cast::<u8>(), len + 1);
-    crate::parser::find_map_unquote_idx(buf, stopmap)
-        .map_or(::core::ptr::null_mut(), |i| buf[i..].as_mut_ptr().cast())
-}
 /// Find the first unquoted `stop` byte in the NUL-terminated string at
 /// `string`, collapsing escaping backslashes in place (see
 /// [`crate::parser::find_char_unquote_idx`]). Returns a pointer to it, or null.
@@ -3681,10 +3674,12 @@ pub unsafe fn parse_file_seq(
             break;
         }
         s = p;
-        p = find_map_unquote(p, findmap);
-        if p.is_null() {
-            p = s.offset(strlen(s) as isize);
-        }
+        // The word ends at the first unquoted stop byte, or at the NUL.
+        let rest_len = ::std::ffi::CStr::from_ptr(s).count_bytes();
+        let rest = ::core::slice::from_raw_parts_mut(s.cast::<u8>(), rest_len + 1);
+        let end = crate::parser::find_map_unquote_idx(rest, findmap)
+            .unwrap_or_else(|| rest.iter().position(|&b| b == 0).unwrap_or(rest_len));
+        p = rest[end..].as_mut_ptr().cast();
         if flags & 0x40_i32 != 0
             && crate::parser::is_wait_token(
                 ::core::slice::from_raw_parts(s as *const u8, p.offset_from(s) as usize),
@@ -3933,7 +3928,48 @@ mod find_char_unquote_tests {
 
 #[cfg(test)]
 mod find_map_unquote_tests {
-    use super::{MAP_COMMENT, MAP_SEMI, MAP_VARIABLE, find_map_unquote};
+    use super::{MAP_COMMENT, MAP_SEMI, MAP_VARIABLE};
+
+    /// The pointer-returning bridge the callers used before they switched to
+    /// `find_map_unquote_idx` over a slice, preserved as a differential oracle.
+    unsafe fn find_map_unquote(
+        string: *mut ::core::ffi::c_char,
+        stopmap: i32,
+    ) -> *mut ::core::ffi::c_char {
+        let len = ::std::ffi::CStr::from_ptr(string).count_bytes();
+        let buf = ::core::slice::from_raw_parts_mut(string.cast::<u8>(), len + 1);
+        crate::parser::find_map_unquote_idx(buf, stopmap)
+            .map_or(::core::ptr::null_mut(), |i| buf[i..].as_mut_ptr().cast())
+    }
+
+    /// `remove_comments` before it called `find_map_unquote_idx` directly.
+    unsafe fn remove_comments_unsafe_oracle(line: *mut ::core::ffi::c_char) {
+        let comment = find_map_unquote(line, MAP_COMMENT | MAP_VARIABLE);
+        if !comment.is_null() {
+            *comment = 0;
+        }
+    }
+
+    #[test]
+    fn remove_comments_matches_oracle() {
+        crate::entry::initialize_stopchar_map();
+        let cases: &[&[u8]] = &[
+            b"a = b # c",
+            b"no comment",
+            b"",
+            b"x \\# y # z",
+            b"$(foo #bar) # baz",
+            b"#all",
+        ];
+        for &input in cases {
+            let mut new = input.to_vec();
+            new.push(0);
+            let mut old = new.clone();
+            unsafe { super::remove_comments(new.as_mut_ptr().cast()) };
+            unsafe { remove_comments_unsafe_oracle(old.as_mut_ptr().cast()) };
+            assert_eq!(new, old, "{input:?}");
+        }
+    }
 
     /// The previous `extern "C"` bridge, preserved verbatim as a differential
     /// oracle for the cleaned-up `find_map_unquote`.
@@ -4897,7 +4933,8 @@ mod find_percent_cached_unsafe_oracle {
                     as *const ::core::ffi::c_char
             }
             crate::parser::FindPercentCached::Collapsed { buf, idx } => {
-                let cached = strcache_add(ctx, buf.as_ptr() as *const ::core::ffi::c_char);
+                let cached = strcache_add(ctx, CStr::from_bytes_until_nul(&buf).unwrap_or_default())
+                    .as_ptr();
                 *string = cached;
                 match idx {
                     Some(i) => ::core::slice::from_raw_parts(

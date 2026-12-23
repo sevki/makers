@@ -1170,22 +1170,15 @@ pub(crate) fn recipe_environment(
     ctx: &ExecContext,
     file: crate::file::FileId,
 ) -> Result<Vec<(String, String)>, String> {
-    // SAFETY: `target_environment` returns a NULL-terminated array of
-    // `malloc`ed `NAME=value` strings that this function owns; each string and
-    // the array are freed below exactly as `job::free_childbase` does.
-    let entries = unsafe {
-        let env = crate::variable::target_environment(ctx, Some(file), 1)
-            .map_err(|_| "could not build the recipe environment".to_string())?;
-        let mut out = Vec::new();
-        let mut p = env;
-        while !p.is_null() && !(*p).is_null() {
-            out.push(std::ffi::CStr::from_ptr(*p).to_bytes().to_vec());
-            libc::free(*p as *mut libc::c_void);
-            p = p.add(1);
-        }
-        libc::free(env as *mut libc::c_void);
-        out
-    };
+    // SAFETY: `target_environment` only walks make's own variable tables,
+    // which `ctx` keeps alive for the call; the block it returns is owned.
+    let env = unsafe { crate::variable::target_environment(ctx, Some(file), 1) }
+        .map_err(|_| "could not build the recipe environment".to_string())?;
+    let entries: Vec<Vec<u8>> = env
+        .into_entries()
+        .into_iter()
+        .map(std::ffi::CString::into_bytes)
+        .collect();
     let inherited: std::collections::HashMap<Vec<u8>, Vec<u8>> = std::env::vars_os()
         .map(|(k, v)| {
             use std::os::unix::ffi::OsStrExt;

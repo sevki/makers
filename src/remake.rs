@@ -2276,7 +2276,7 @@ pub unsafe fn name_mtime(
     name: *const ::core::ffi::c_char,
 ) -> uintmax_t {
     let nonexistent = uintmax_t::from(NONEXISTENT_MTIME.unsigned_abs());
-    let path = crate::fs::path_from_c(name);
+    let path = crate::fs::path_from_c(::core::ffi::CStr::from_ptr(name));
     let mtime = match crate::fs::metadata(path) {
         Ok(m) => match m.modified() {
             Some(t) => file_timestamp_cons(ctx, name, system_time_from_unix(t.secs, t.nanos)),
@@ -2451,7 +2451,7 @@ unsafe fn library_search(
                 if !mtime_ptr.is_null() {
                     *mtime_ptr = mtime;
                 }
-                file = strcache_add(ctx, libbuf);
+                file = strcache_add(ctx, ::core::ffi::CStr::from_ptr(libbuf)).as_ptr();
                 break;
             } else {
                 let mut vpath_index: ::core::ffi::c_uint = 0;
@@ -2520,7 +2520,7 @@ unsafe fn library_search(
                     if mtime != NONEXISTENT_MTIME as uintmax_t
                         && (file.is_null() || vpath_index_0 < best_vpath)
                     {
-                        file = strcache_add(ctx, buf);
+                        file = strcache_add(ctx, ::core::ffi::CStr::from_ptr(buf)).as_ptr();
                         best_vpath = vpath_index_0;
                         if !mtime_ptr.is_null() {
                             *mtime_ptr = mtime;
@@ -3238,7 +3238,7 @@ mod check_also_make_unsafe_oracle {
         let pcn = cname(peer.as_bytes());
         let mut old = Vec::new();
         unsafe {
-            crate::output::vformat_into(
+            crate::output::vformat_into_oracle::vformat_into_unsafe_oracle(
                 &mut old,
                 b"warning: pattern recipe did not update peer target '%s'\0"
                     as *const u8 as *const ::core::ffi::c_char,
@@ -3394,7 +3394,10 @@ mod complain_unsafe_oracle {
 
     use {
         super::{FmtArg, cname, complain, no_rule_message},
-        crate::{build_result::BuildError, file::enter_file, output::vformat_into},
+        crate::{
+            build_result::BuildError, file::enter_file,
+            output::vformat_into_oracle::vformat_into_unsafe_oracle as vformat_into,
+        },
     };
 
     /// Old body for (`fatal`, `parent`): `(fatal_err body, error body)` as

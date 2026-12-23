@@ -595,8 +595,17 @@ pub enum FmtArg {
 /// Render printf-style `fmt` with `args` into `out`, byte-for-byte like the
 /// C printf subset this codebase uses: %s %d %i %u %x %c %p %% with flags,
 /// width and precision (including `*`), and h/l/ll/z length modifiers.
-pub unsafe fn vformat_into(out: &mut Vec<u8>, fmt: *const ::core::ffi::c_char, args: &[FmtArg]) {
-    let bytes = ::core::ffi::CStr::from_ptr(fmt).to_bytes();
+///
+/// `FmtArg::Str` carries a raw C string pointer: a null one renders as
+/// `(null)`, and a non-null one is turned into its string by `cstr`. The
+/// caller owns that conversion (and so the pointer's validity), which keeps
+/// the formatter itself free of raw-pointer dereferences.
+pub fn format_into<'s>(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    args: &[FmtArg],
+    cstr: impl Fn(*const ::core::ffi::c_char) -> &'s ::core::ffi::CStr,
+) {
     let mut args = args.iter();
     let mut i = 0;
     while i < bytes.len() {
@@ -663,7 +672,7 @@ pub unsafe fn vformat_into(out: &mut Vec<u8>, fmt: *const ::core::ffi::c_char, a
                 let mut v = if p.is_null() {
                     b"(null)".to_vec()
                 } else {
-                    ::core::ffi::CStr::from_ptr(p).to_bytes().to_vec()
+                    cstr(p).to_bytes().to_vec()
                 };
                 if let Some(prec) = precision {
                     v.truncate(prec);
@@ -792,7 +801,8 @@ pub unsafe fn message(
     if prefix != 0 {
         push_program_prefix(ctx, &mut out, makelevel, false);
     }
-    vformat_into(&mut out, fmt, args);
+    let cstr = |p: *const ::core::ffi::c_char| ::core::ffi::CStr::from_ptr(p);
+    format_into(&mut out, cstr(fmt).to_bytes(), args, cstr);
     out.push(b'\n');
     out.push(0);
     outputs(ctx, 0, out.as_ptr().cast());
@@ -813,7 +823,8 @@ pub unsafe fn error(
     let makelevel = ctx.makelevel();
     let mut out: Vec<u8> = Vec::new();
     push_error_prefix(ctx, &mut out, flocp.as_ref(), makelevel, false);
-    vformat_into(&mut out, fmt, args);
+    let cstr = |p: *const ::core::ffi::c_char| ::core::ffi::CStr::from_ptr(p);
+    format_into(&mut out, cstr(fmt).to_bytes(), args, cstr);
     out.push(b'\n');
     out.push(0);
     outputs(ctx, 1, out.as_ptr().cast());
@@ -859,7 +870,8 @@ pub unsafe fn fatal_err(
     let makelevel = ctx.makelevel();
     let mut out: Vec<u8> = Vec::new();
     push_error_prefix(ctx, &mut out, flocp.as_ref(), makelevel, true);
-    vformat_into(&mut out, fmt, args);
+    let cstr = |p: *const ::core::ffi::c_char| ::core::ffi::CStr::from_ptr(p);
+    format_into(&mut out, cstr(fmt).to_bytes(), args, cstr);
     out.extend_from_slice(b".  Stop.\n");
     out.push(0);
     outputs(ctx, 1, out.as_ptr().cast());
@@ -1283,7 +1295,7 @@ mod log_working_directory_tests {
         ctx: &crate::execctx::ExecContext,
         entering: i32,
     ) -> Vec<u8> {
-        use super::{FmtArg, vformat_into};
+        use super::{FmtArg, vformat_into_oracle::vformat_into_unsafe_oracle as vformat_into};
         let makelevel = ctx.makelevel();
         let program_name = ctx.program_cstring();
         let program = program_name.as_deref().unwrap_or(c"make").as_ptr();
@@ -2350,6 +2362,246 @@ mod perror_with_name_unsafe_oracle {
             super::perror_with_name(&ctx, c"unlink: ".as_ptr(), c"nofile".as_ptr());
             *__errno_location() = libc::ENOENT;
             perror_with_name_unsafe_oracle(&ctx, c"unlink: ".as_ptr(), c"nofile".as_ptr());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod vformat_into_oracle {
+    //! The pre-cleanup `vformat_into`, kept verbatim as a differential oracle
+    //! for the safe `format_into`, which takes the format as bytes and leaves
+    //! `%s` pointer conversion to the caller.
+
+    use super::{FmtArg, format_into};
+
+    /// Original raw-pointer formatter.
+    ///
+    /// # Safety
+    /// `fmt` and every non-null `FmtArg::Str` must be valid NUL-terminated
+    /// strings.
+    pub(crate) unsafe fn vformat_into_unsafe_oracle(
+        out: &mut Vec<u8>,
+        fmt: *const ::core::ffi::c_char,
+        args: &[FmtArg],
+    ) {
+        let bytes = ::core::ffi::CStr::from_ptr(fmt).to_bytes();
+        let mut args = args.iter();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'%' {
+                out.push(bytes[i]);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            let mut zero_pad = false;
+            let mut left = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'0' => zero_pad = true,
+                    b'-' => left = true,
+                    _ => break,
+                }
+                i += 1;
+            }
+            let mut width = 0usize;
+            if i < bytes.len() && bytes[i] == b'*' {
+                if let Some(FmtArg::Int(n)) = args.next() {
+                    width = (*n).max(0) as usize;
+                }
+                i += 1;
+            } else {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    width = width * 10 + (bytes[i] - b'0') as usize;
+                    i += 1;
+                }
+            }
+            let mut precision: Option<usize> = None;
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'*' {
+                    if let Some(FmtArg::Int(n)) = args.next() {
+                        precision = Some((*n).max(0) as usize);
+                    }
+                    i += 1;
+                } else {
+                    let mut p = 0usize;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        p = p * 10 + (bytes[i] - b'0') as usize;
+                        i += 1;
+                    }
+                    precision = Some(p);
+                }
+            }
+            while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z') {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let conv = bytes[i];
+            i += 1;
+            let piece: Vec<u8> = match conv {
+                b'%' => vec![b'%'],
+                b's' => {
+                    let p = match args.next() {
+                        Some(FmtArg::Str(p)) => *p,
+                        _ => ::core::ptr::null(),
+                    };
+                    let mut v = if p.is_null() {
+                        b"(null)".to_vec()
+                    } else {
+                        ::core::ffi::CStr::from_ptr(p).to_bytes().to_vec()
+                    };
+                    if let Some(prec) = precision {
+                        v.truncate(prec);
+                    }
+                    v
+                }
+                b'd' | b'i' => {
+                    let n = match args.next() {
+                        Some(FmtArg::Int(n)) => *n,
+                        Some(FmtArg::Uint(n)) => *n as i64,
+                        _ => 0,
+                    };
+                    n.to_string().into_bytes()
+                }
+                b'u' => {
+                    let n = match args.next() {
+                        Some(FmtArg::Uint(n)) => *n,
+                        Some(FmtArg::Int(n)) => *n as u64,
+                        _ => 0,
+                    };
+                    n.to_string().into_bytes()
+                }
+                b'x' => {
+                    let n = match args.next() {
+                        Some(FmtArg::Uint(n)) => *n,
+                        Some(FmtArg::Int(n)) => *n as u64,
+                        _ => 0,
+                    };
+                    format!("{:x}", n).into_bytes()
+                }
+                b'c' => {
+                    let n = match args.next() {
+                        Some(FmtArg::Int(n)) => *n,
+                        Some(FmtArg::Uint(n)) => *n as i64,
+                        _ => 0,
+                    };
+                    vec![n as u8]
+                }
+                b'p' => {
+                    let p = match args.next() {
+                        Some(FmtArg::Ptr(p)) => *p as usize,
+                        Some(FmtArg::Str(p)) => *p as usize,
+                        _ => 0,
+                    };
+                    format!("0x{:x}", p).into_bytes()
+                }
+                other => {
+                    out.push(b'%');
+                    vec![other]
+                }
+            };
+            if piece.len() < width {
+                let pad = width - piece.len();
+                if left {
+                    out.extend_from_slice(&piece);
+                    out.extend(::core::iter::repeat(b' ').take(pad));
+                } else {
+                    let fill = if zero_pad { b'0' } else { b' ' };
+                    out.extend(::core::iter::repeat(fill).take(pad));
+                    out.extend_from_slice(&piece);
+                }
+            } else {
+                out.extend_from_slice(&piece);
+            }
+        }
+    }
+
+    /// The safe formatter renders every conversion, flag, width, precision
+    /// and length modifier byte-for-byte like the preserved original.
+    #[test]
+    fn format_into_matches_unsafe_oracle() {
+        let word = c"hello";
+        let empty = c"";
+        let null: *const ::core::ffi::c_char = ::core::ptr::null();
+        let cases: &[(&::core::ffi::CStr, &[FmtArg])] = &[
+            (c"plain text, no conversions", &[]),
+            (
+                c"%s|%s|%s",
+                &[
+                    FmtArg::Str(word.as_ptr()),
+                    FmtArg::Str(empty.as_ptr()),
+                    FmtArg::Str(null),
+                ],
+            ),
+            (
+                c"[%8s][%-8s][%.3s][%*s][%.*s]",
+                &[
+                    FmtArg::Str(word.as_ptr()),
+                    FmtArg::Str(word.as_ptr()),
+                    FmtArg::Str(word.as_ptr()),
+                    FmtArg::Int(7),
+                    FmtArg::Str(word.as_ptr()),
+                    FmtArg::Int(2),
+                    FmtArg::Str(word.as_ptr()),
+                ],
+            ),
+            (
+                c"%d %i %ld %lld %zu %hu",
+                &[
+                    FmtArg::Int(-42),
+                    FmtArg::Uint(7),
+                    FmtArg::Int(i64::MIN),
+                    FmtArg::Int(i64::MAX),
+                    FmtArg::Uint(u64::MAX),
+                    FmtArg::Int(-1),
+                ],
+            ),
+            (
+                c"%05d|%-5d|%x|%08x|%c%c",
+                &[
+                    FmtArg::Int(42),
+                    FmtArg::Int(42),
+                    FmtArg::Uint(0xbeef),
+                    FmtArg::Int(255),
+                    FmtArg::Int(i64::from(b'A')),
+                    FmtArg::Uint(u64::from(b'z')),
+                ],
+            ),
+            (
+                c"%p %p %%",
+                &[
+                    FmtArg::Ptr(word.as_ptr().cast()),
+                    FmtArg::Str(word.as_ptr()),
+                ],
+            ),
+            (c"%q unknown, missing %s %d, trailing %", &[]),
+            (
+                c"%*d|%.*s",
+                &[
+                    FmtArg::Int(-3),
+                    FmtArg::Int(5),
+                    FmtArg::Int(-1),
+                    FmtArg::Str(word.as_ptr()),
+                ],
+            ),
+        ];
+        for (fmt, args) in cases {
+            let mut safe = b"pre:".to_vec();
+            format_into(&mut safe, fmt.to_bytes(), args, |p| {
+                // SAFETY: every non-null `Str` above points at a `c"..."` literal.
+                unsafe { ::core::ffi::CStr::from_ptr(p) }
+            });
+            let mut oracle = b"pre:".to_vec();
+            // SAFETY: as above; `fmt` is a `c"..."` literal.
+            unsafe { vformat_into_unsafe_oracle(&mut oracle, fmt.as_ptr(), args) };
+            assert_eq!(
+                String::from_utf8_lossy(&safe),
+                String::from_utf8_lossy(&oracle),
+                "{fmt:?}"
+            );
         }
     }
 }

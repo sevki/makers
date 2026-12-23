@@ -13,7 +13,7 @@ use {
             CommandState, FileId, FileNode, UpdateStatus, VariableSet, VariableSetList, cs_running,
             us_failed, us_question, us_success,
         },
-        misc::{xmalloc, xstrdup},
+        misc::xmalloc,
         recipe::RecipeLineFlags,
         stdio::FILE,
     },
@@ -188,20 +188,58 @@ pub const f_recursive: variable_flavor = 2;
 pub const f_simple: variable_flavor = 1;
 pub const f_bogus: variable_flavor = 0;
 pub use crate::output::output;
-#[derive(Copy, Clone)]
+/// An owned `envp` block for a child process: the `NAME=value` strings plus
+/// the NULL-terminated pointer array `execve` wants.
+///
+/// The pointers in `ptrs` point into the heap buffers of `strings`, which do
+/// not move when the `ChildEnv` itself moves, so the array stays valid for as
+/// long as the `ChildEnv` lives.
+pub struct ChildEnv {
+    strings: Vec<::std::ffi::CString>,
+    ptrs: Vec<*mut ::core::ffi::c_char>,
+}
+
+impl ChildEnv {
+    /// Build the block from its entries, in order.
+    pub fn new(strings: Vec<::std::ffi::CString>) -> Self {
+        let ptrs = strings
+            .iter()
+            .map(|s| s.as_ptr().cast_mut())
+            .chain(::core::iter::once(::core::ptr::null_mut()))
+            .collect();
+        Self { strings, ptrs }
+    }
+
+    /// The `NAME=value` entries, in order.
+    pub fn entries(&self) -> &[::std::ffi::CString] {
+        &self.strings
+    }
+
+    /// Consume the block, yielding its entries.
+    pub fn into_entries(self) -> Vec<::std::ffi::CString> {
+        self.strings
+    }
+
+    /// The NULL-terminated `envp` array, for handing to `execve` or the remote
+    /// backend. Valid while `self` is alive and unmodified.
+    pub fn envp(&mut self) -> *mut *mut ::core::ffi::c_char {
+        self.ptrs.as_mut_ptr()
+    }
+}
+
 #[repr(C)]
 pub struct ChildBase {
-    pub cmd_name: *mut ::core::ffi::c_char,
-    pub environment: *mut *mut ::core::ffi::c_char,
+    pub cmd_name: Option<::std::ffi::CString>,
+    pub environment: Option<ChildEnv>,
     pub output: output,
 }
 #[repr(C)]
 pub struct Child {
-    // The first three fields mirror `ChildBase` (same order, `#[repr(C)]`) so
-    // that `child as *mut ChildBase` stays a valid prefix cast for
-    // `child_execute_job`/`free_childbase`.
-    pub cmd_name: *mut ::core::ffi::c_char,
-    pub environment: *mut *mut ::core::ffi::c_char,
+    // The first three fields mirror `ChildBase` (same order and types,
+    // `#[repr(C)]`) so that `child as *mut ChildBase` stays a valid prefix
+    // cast for `child_execute_job`.
+    pub cmd_name: Option<::std::ffi::CString>,
+    pub environment: Option<ChildEnv>,
     pub output: output,
     pub next: *mut Child,
     /// The target this child builds, by arena handle (the former `*mut File`).
@@ -963,7 +1001,12 @@ pub unsafe fn reap_children(
                 }
             }
         }
-        if exit_sig == 0 && exit_code == 127 && !(*c).cmd_name.is_null() {
+        let cmd_name = if exit_sig == 0 && exit_code == 127 {
+            (*c).cmd_name.clone()
+        } else {
+            None
+        };
+        if let Some(cmd_name) = cmd_name {
             let mut e: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
             let mut st: stat = stat {
                 st_dev: 0,
@@ -993,7 +1036,7 @@ pub unsafe fn reap_children(
             };
             let mut r: i32;
             loop {
-                r = stat((*c).cmd_name, &raw mut st);
+                r = stat(cmd_name.as_ptr(), &raw mut st);
                 if !(r == -1_i32 && *__errno_location() == EINTR) {
                     break;
                 }
@@ -1011,10 +1054,10 @@ pub unsafe fn reap_children(
                 error(
                     ctx,
                     ::core::ptr::null_mut::<Floc>(),
-                    (strlen((*c).cmd_name) as size_t).wrapping_add(strlen(e) as size_t),
+                    cmd_name.as_bytes().len().wrapping_add(strlen(e) as size_t),
                     b"%s: %s\0" as *const u8 as *const ::core::ffi::c_char,
                     &[
-                        FmtArg::Str(((*c).cmd_name) as *const ::core::ffi::c_char),
+                        FmtArg::Str(cmd_name.as_ptr()),
                         FmtArg::Str((e) as *const ::core::ffi::c_char),
                     ],
                 );
@@ -1179,29 +1222,12 @@ pub unsafe fn reap_children(
     }
     Ok(())
 }
-/// Release the `malloc`-owned members of a child: every string in the
-/// NULL-terminated `environment` array, the array itself, and `cmd_name`.
-///
-/// # Safety
-///
-/// `child.cmd_name` must be null or a live `malloc` allocation, and
-/// `child.environment` must be null or a live `malloc`-allocated,
-/// NULL-terminated array of null-or-`malloc`-allocated strings. Both are
-/// freed, so neither may be used (or freed again) afterwards.
-pub unsafe fn free_childbase(child: &mut ChildBase) {
-    let environment = child.environment;
-    if !environment.is_null() {
-        // The array is NULL-terminated, so walking until the terminator stays
-        // in bounds. A `while` keeps this frame at two decision points; the
-        // CRAP gate scores it against main's baseline.
-        let mut entry = environment;
-        while !(*entry).is_null() {
-            free((*entry).cast());
-            entry = entry.add(1);
-        }
-        free(environment.cast());
-    }
-    free(child.cmd_name.cast());
+/// Release the owned members of a child: its environment block and
+/// `cmd_name`. Both are left empty, so the child can be torn down again
+/// without a double free.
+pub fn free_childbase(child: &mut ChildBase) {
+    child.environment = None;
+    child.cmd_name = None;
 }
 /// Tear down a finished child: close its output, give back its jobserver
 /// token, and — unless a fatal signal is being handled — free it.
@@ -1214,8 +1240,7 @@ pub unsafe fn free_childbase(child: &mut ChildBase) {
 ///
 /// `child` must come from `Box::into_raw` (as `new_job` allocates every
 /// child), must already be unlinked from every chain, and must not be used
-/// again after this call. Its `cmd_name`/`environment` must satisfy
-/// [`free_childbase`]'s contract, and its `file` must be live.
+/// again after this call. Its `file` must be live.
 pub unsafe fn free_child(
     ctx: &crate::execctx::ExecContext,
     child: *mut Child,
@@ -1228,15 +1253,9 @@ pub unsafe fn free_child(
     if handling_fatal_signal(ctx) {
         return Ok(());
     }
-    // `free_childbase` only reads `cmd_name`/`environment`, so hand it a
-    // `ChildBase` view built from those fields rather than prefix-casting the
-    // whole child. The owned `command_lines`/`line_flags`/`command_buf` Vecs
-    // are released when the box is dropped below.
-    free_childbase(&mut ChildBase {
-        cmd_name: child.cmd_name,
-        environment: child.environment,
-        output: child.output,
-    });
+    // Every owned member — `cmd_name`, `environment` and the
+    // `command_lines`/`line_flags`/`command_buf` Vecs — is released when the
+    // box is dropped here.
     drop(::core::mem::ManuallyDrop::into_inner(child));
     Ok(())
 }
@@ -1466,7 +1485,7 @@ pub unsafe fn start_job_command(
                     ctx.good_stdin_used.set(true);
                 }
                 (*child).set_deleted(0 as ::core::ffi::c_uint as ::core::ffi::c_uint);
-                if (*child).environment.is_null() {
+                if (*child).environment.is_none() {
                     let any_recurse = match ctx.filenodes.get((*child).file) {
                         Some(node) => node
                             .lock()
@@ -1479,7 +1498,7 @@ pub unsafe fn start_job_command(
                     };
                     (*child).environment =
                         match target_environment(ctx, Some((*child).file), any_recurse as i32) {
-                            Ok(env) => env,
+                            Ok(env) => Some(env),
                             Err(e) => {
                                 // The recipe never launched, so the argv block is
                                 // released and the sync-output context installed
@@ -1500,7 +1519,10 @@ pub unsafe fn start_job_command(
                     let mut id: pid_t = 0;
                     if ctx.remote_backend.0.start_job(
                         argv,
-                        (*child).environment,
+                        (*child)
+                            .environment
+                            .as_mut()
+                            .map_or(::core::ptr::null_mut(), ChildEnv::envp),
                         if (*child).good_stdin() as i32 != 0 {
                             0
                         } else {
@@ -1822,8 +1844,8 @@ pub unsafe fn new_job(
     // Allocate the child on the heap via Box (the former xcalloc); it owns its
     // expanded recipe lines.
     let mut boxed = Box::new(Child {
-        cmd_name: ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        environment: ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+        cmd_name: None,
+        environment: None,
         output: output {
             out: 0,
             err: 0,
@@ -2428,20 +2450,15 @@ unsafe fn spawn_child(
 ) -> i32 {
     // Find PATH in the child's environment (falling back to confstr), then
     // resolve and spawn argv[0].
-    let mut p: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
-    let mut pp: *mut *mut ::core::ffi::c_char = (*child).environment;
-    while !(*pp).is_null() {
-        if *(*pp).offset(0) as i32 == 'P' as i32
-            && *(*pp).offset(1) as i32 == 'A' as i32
-            && *(*pp).offset(2) as i32 == 'T' as i32
-            && *(*pp).offset(3) as i32 == 'H' as i32
-            && *(*pp).offset(4) as i32 == '=' as i32
-        {
-            p = (*pp).offset(5);
-            break;
-        }
-        pp = pp.offset(1);
-    }
+    let mut p: *const ::core::ffi::c_char = (*child)
+        .environment
+        .as_ref()
+        .and_then(|env| {
+            env.entries()
+                .iter()
+                .find_map(|e| e.as_bytes_with_nul().strip_prefix(b"PATH="))
+        })
+        .map_or(::core::ptr::null(), |path| path.as_ptr().cast());
     if p.is_null() {
         let l: size_t = confstr(
             _CS_PATH as i32,
@@ -2465,7 +2482,11 @@ unsafe fn spawn_child(
     if cmd.is_null() {
         return *__errno_location();
     }
-    let mut r = spawn_via_std(cmd, argv, (*child).environment, fdin, fdout, fderr, pid);
+    let envp = (*child)
+        .environment
+        .as_mut()
+        .map_or(::core::ptr::null_mut(), ChildEnv::envp);
+    let mut r = spawn_via_std(cmd, argv, envp, fdin, fdout, fderr, pid);
     if r == ENOEXEC {
         // Not a directly executable file: retry it as an argument to the shell.
         let mut l_0: size_t = 0;
@@ -2486,24 +2507,17 @@ unsafe fn spawn_child(
             (::core::mem::size_of::<*mut ::core::ffi::c_char>() as size_t)
                 .wrapping_mul(l_0 as size_t),
         );
-        r = spawn_via_std(
-            *nargv.offset(0),
-            nargv,
-            (*child).environment,
-            fdin,
-            fdout,
-            fderr,
-            pid,
-        );
+        r = spawn_via_std(*nargv.offset(0), nargv, envp, fdin, fdout, fderr, pid);
         free(nargv as *mut ::core::ffi::c_void);
     }
     if r == 0 {
-        free((*child).cmd_name as *mut ::core::ffi::c_void);
-        (*child).cmd_name = if cmd != *argv.offset(0) {
-            cmd
-        } else {
-            xstrdup(cmd)
-        };
+        // `cmd` is either `argv[0]` itself or a `malloc`ed path from
+        // `find_in_given_path`; keep an owned copy and release the latter.
+        let found = ::core::ffi::CStr::from_ptr(cmd);
+        (*child).cmd_name = Some(found.to_owned());
+        if cmd != *argv.offset(0) {
+            free(cmd.cast());
+        }
     }
     r
 }
@@ -3974,7 +3988,7 @@ mod child_error_helper_tests {
             Floc, child_error_label, child_error_label_unsafe_oracle, child_error_parts,
             smode_or_empty,
         },
-        crate::output::{FmtArg, vformat_into},
+        crate::output::{FmtArg, vformat_into_oracle::vformat_into_unsafe_oracle as vformat_into},
         std::ffi::{CStr, CString},
     };
 
@@ -4400,8 +4414,8 @@ mod start_waiting_jobs_tests {
     /// ownership `new_job` gives every child.
     fn boxed_child(file: FileId) -> *mut Child {
         Box::into_raw(Box::new(Child {
-            cmd_name: ::core::ptr::null_mut(),
-            environment: ::core::ptr::null_mut(),
+            cmd_name: None,
+            environment: None,
             output: output {
                 out: 0,
                 err: 0,
@@ -4643,20 +4657,26 @@ mod shell_settings_tests {
 
 #[cfg(test)]
 mod free_childbase_tests {
-    //! `free_childbase` takes `&mut ChildBase` instead of a raw pointer and
-    //! walks the environment by index instead of an `offset` cursor. The
-    //! original c2rust body is kept below as an oracle (AGENTS.md) and both
-    //! are driven over the same shapes of child; under Miri this also checks
-    //! that each frees exactly what it owns.
+    //! `ChildBase` now owns its `cmd_name` (`Option<CString>`) and environment
+    //! (`Option<ChildEnv>`), so `free_childbase` is a safe pair of drops. The
+    //! original c2rust body is kept below as an oracle (AGENTS.md), over the
+    //! former raw-pointer layout, and both are driven over the same shapes of
+    //! child; under Miri this also checks that each frees exactly what it owns.
 
     use {
-        super::{ChildBase, free, free_childbase, output},
+        super::{ChildBase, ChildEnv, free, free_childbase, output},
         crate::misc::{xmalloc, xstrdup},
-        std::ffi::CStr,
+        std::ffi::{CStr, CString},
     };
 
+    /// The former raw-pointer `ChildBase` layout the oracle operates on.
+    struct RawChildBase {
+        cmd_name: *mut ::core::ffi::c_char,
+        environment: *mut *mut ::core::ffi::c_char,
+    }
+
     /// The pre-cleanup c2rust body of `free_childbase`, verbatim.
-    unsafe fn free_childbase_unsafe_oracle(child: *mut ChildBase) {
+    unsafe fn free_childbase_unsafe_oracle(child: *mut RawChildBase) {
         if !(*child).environment.is_null() {
             let mut ep: *mut *mut ::core::ffi::c_char = (*child).environment;
             while !(*ep).is_null() {
@@ -4669,9 +4689,23 @@ mod free_childbase_tests {
         free((*child).cmd_name as *mut ::core::ffi::c_void);
     }
 
-    /// Build a child owning a `malloc`ed `cmd_name` (if `name`) and a
-    /// NULL-terminated `malloc`ed environment holding `env` (if `Some`).
+    /// Build an owned child with a `cmd_name` (if `name`) and an environment
+    /// holding `env` (if `Some`).
     fn make_child(name: bool, env: Option<&[&CStr]>) -> ChildBase {
+        ChildBase {
+            cmd_name: name.then(|| CString::from(c"sh")),
+            environment: env.map(|vars| ChildEnv::new(vars.iter().map(|&v| v.into()).collect())),
+            output: output {
+                out: 0,
+                err: 0,
+                syncout: 0,
+            },
+        }
+    }
+
+    /// Build a raw child owning a `malloc`ed `cmd_name` (if `name`) and a
+    /// NULL-terminated `malloc`ed environment holding `env` (if `Some`).
+    fn make_raw_child(name: bool, env: Option<&[&CStr]>) -> RawChildBase {
         // SAFETY: every pointer handed to `xstrdup` is a NUL-terminated
         // `CStr`; the environment buffer is sized for `len + 1` pointers and
         // every slot, including the terminator, is written before use.
@@ -4693,16 +4727,25 @@ mod free_childbase_tests {
                     arr
                 }
             };
-            ChildBase {
+            RawChildBase {
                 cmd_name,
                 environment,
-                output: output {
-                    out: 0,
-                    err: 0,
-                    syncout: 0,
-                },
             }
         }
+    }
+
+    /// Read a NULL-terminated `envp` array back into owned strings.
+    ///
+    /// # Safety
+    /// `envp` must be a live NULL-terminated array of C strings.
+    unsafe fn read_envp(envp: *mut *mut ::core::ffi::c_char) -> Vec<CString> {
+        let mut out = Vec::new();
+        let mut p = envp;
+        while !(*p).is_null() {
+            out.push(CStr::from_ptr(*p).to_owned());
+            p = p.add(1);
+        }
+        out
     }
 
     #[test]
@@ -4715,28 +4758,51 @@ mod free_childbase_tests {
         for env in envs {
             for name in [false, true] {
                 let mut new = make_child(name, env);
-                let mut old = make_child(name, env);
-                // SAFETY: both children own exactly the allocations
-                // `make_child` made and are not used again after the free.
-                unsafe {
-                    free_childbase(&mut new);
-                    free_childbase_unsafe_oracle(&raw mut old);
+                let mut old = make_raw_child(name, env);
+                // Both shapes carry the same environment before the free.
+                if let Some(block) = new.environment.as_mut() {
+                    // SAFETY: both arrays are live and NULL-terminated.
+                    let (a, b) = unsafe { (read_envp(block.envp()), read_envp(old.environment)) };
+                    assert_eq!(a, b);
+                    assert_eq!(a.as_slice(), block.entries());
                 }
-                // Neither version rewrites the struct's own fields.
-                assert_eq!(new.environment.is_null(), env.is_none());
-                assert_eq!(new.cmd_name.is_null(), !name);
-                assert_eq!(old.environment.is_null(), new.environment.is_null());
-                assert_eq!(old.cmd_name.is_null(), new.cmd_name.is_null());
+                free_childbase(&mut new);
+                // SAFETY: `old` owns exactly the allocations `make_raw_child`
+                // made and is not used again after the free.
+                unsafe { free_childbase_unsafe_oracle(&raw mut old) };
+                // The safe version empties the child, so a second teardown is
+                // harmless; the oracle left dangling pointers behind.
+                assert!(new.environment.is_none());
+                assert!(new.cmd_name.is_none());
+                free_childbase(&mut new);
+                assert_eq!(old.environment.is_null(), env.is_none());
+                assert_eq!(old.cmd_name.is_null(), !name);
             }
         }
+    }
+
+    #[test]
+    fn child_env_envp_is_null_terminated_in_order() {
+        let mut env = ChildEnv::new(vec![c"A=1".into(), c"PATH=/bin".into()]);
+        let envp = env.envp();
+        // SAFETY: `envp` is `env`'s live NULL-terminated array.
+        let read = unsafe { read_envp(envp) };
+        assert_eq!(
+            read,
+            vec![CString::from(c"A=1"), CString::from(c"PATH=/bin")]
+        );
+        let mut empty = ChildEnv::new(Vec::new());
+        // SAFETY: as above, for the empty block.
+        assert!(unsafe { read_envp(empty.envp()) }.is_empty());
+        assert_eq!(env.into_entries().len(), 2);
     }
 }
 
 #[cfg(test)]
 mod free_child_tests {
     //! `free_child` now takes ownership of the boxed child once (via
-    //! `ManuallyDrop`) and hands `free_childbase` a `ChildBase` built from the
-    //! child's fields instead of prefix-casting the child pointer. The
+    //! `ManuallyDrop`) and lets the box's drop release the owned
+    //! `cmd_name`/`environment` instead of prefix-casting the child pointer. The
     //! pre-cleanup body is kept below as an oracle (AGENTS.md); both are driven
     //! over the same children and must leave the context in the same state.
 
@@ -4746,7 +4812,6 @@ mod free_child_tests {
             build_result::BuildError,
             execctx::{Config, ExecContext},
             file::{FileId, FileNode},
-            misc::xstrdup,
             output::output,
         },
         std::sync::atomic::Ordering,
@@ -4774,14 +4839,12 @@ mod free_child_tests {
         })
     }
 
-    /// A boxed child owning a `malloc`ed `cmd_name` and some recipe lines,
+    /// A boxed child owning a `cmd_name`, an environment and some recipe lines,
     /// with no output fds (so `output_close` closes nothing real).
     fn boxed_child(file: FileId) -> *mut Child {
-        // SAFETY: `xstrdup` is handed a NUL-terminated literal.
-        let cmd_name = unsafe { xstrdup(c"sh".as_ptr()) };
         Box::into_raw(Box::new(Child {
-            cmd_name,
-            environment: ::core::ptr::null_mut(),
+            cmd_name: Some(c"sh".into()),
+            environment: Some(super::ChildEnv::new(vec![c"A=1".into()])),
             output: output {
                 out: -1,
                 err: -1,
@@ -4893,15 +4956,7 @@ mod free_child_tests {
             release_jobserver_token(&ctx, unsafe { &*c })
         };
         // SAFETY: `c` came from `Box::into_raw` and is not used afterwards.
-        let child = unsafe { Box::from_raw(c) };
-        // SAFETY: `cmd_name` was `xstrdup`ed and `environment` is null.
-        unsafe {
-            free_childbase(&mut ChildBase {
-                cmd_name: child.cmd_name,
-                environment: child.environment,
-                output: child.output,
-            });
-        }
+        drop(unsafe { Box::from_raw(c) });
         (res.is_ok(), ctx.jobserver_tokens.0.load(Ordering::Relaxed))
     }
 
