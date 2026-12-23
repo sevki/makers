@@ -79,10 +79,13 @@ pub(crate) unsafe fn table_slots<'a>(ht: *const HashTable) -> &'a [*mut c_void] 
     ::core::slice::from_raw_parts(ht.ht_vec, ht.ht_size as usize)
 }
 
-unsafe fn table_slots_mut<'a>(ht: *mut HashTable) -> &'a mut [*mut c_void] {
-    let ht = ht.as_mut().expect("hash table pointer is null");
+/// The slot vector's base pointer and length, checked: panics on a table
+/// without a slot vector (the precondition every slot walk relies on).
+/// Callers build the mutable slice themselves with `from_raw_parts_mut`.
+fn slot_vec(ht: &HashTable) -> (*mut *mut c_void, usize) {
     assert!(!ht.ht_vec.is_null(), "hash table without a slot vector");
-    ::core::slice::from_raw_parts_mut(ht.ht_vec, ht.ht_size as usize)
+    let len = usize::try_from(ht.ht_size).expect("hash table size exceeds the address space");
+    (ht.ht_vec, len)
 }
 
 /// Initialize `ht` with at least `size` slots (rounded up to a power of
@@ -138,8 +141,11 @@ pub unsafe fn hash_load<T>(ht: *mut HashTable, items: &'static [T]) {
 /// # Safety
 /// `ht` must be initialized and `key` valid for its callbacks.
 pub unsafe fn hash_find_slot(ht: *mut HashTable, key: *const c_void) -> *mut *mut c_void {
-    let slots = table_slots_mut(ht);
     let ht = ht.as_mut().expect("hash table pointer is null");
+    let (vec, len) = slot_vec(ht);
+    // The slot vector is a separate allocation from the `HashTable` header,
+    // so the slice does not alias `ht`.
+    let slots = ::core::slice::from_raw_parts_mut(vec, len);
     let hash_1 = ht.ht_hash_1.expect("hash table without ht_hash_1");
     let hash_2 = ht.ht_hash_2.expect("hash table without ht_hash_2");
     let compare = ht.ht_compare.expect("hash table without ht_compare");
@@ -296,7 +302,8 @@ pub unsafe fn hash_free_items(ht: &mut HashTable) {
     assert!(ht.ht_in_map() == 0, "hash table modified during mapping");
     // The slot vector is a separate allocation from the `HashTable` header,
     // so the slice does not alias `ht`.
-    for slot in table_slots_mut(ht) {
+    let (vec, len) = slot_vec(ht);
+    for slot in ::core::slice::from_raw_parts_mut(vec, len) {
         let item = ::core::mem::replace(slot, null_mut());
         if is_real_item(item) {
             free(item);
@@ -314,7 +321,8 @@ pub unsafe fn hash_delete_items(ht: &mut HashTable) {
     assert!(ht.ht_in_map() == 0, "hash table modified during mapping");
     // The slot vector is a separate allocation from the `HashTable` header,
     // so the slice does not alias `ht`.
-    table_slots_mut(ht).fill(null_mut());
+    let (vec, len) = slot_vec(ht);
+    ::core::slice::from_raw_parts_mut(vec, len).fill(null_mut());
     ht.ht_fill = 0;
     ht.ht_collisions = 0;
     ht.ht_lookups = 0;
@@ -601,6 +609,39 @@ mod tests {
 
     use super::*;
     use crate::ffi_types::size_t;
+
+    /// The pre-cleanup slot-slice helper, kept verbatim for the oracles below.
+    unsafe fn table_slots_mut<'a>(ht: *mut HashTable) -> &'a mut [*mut c_void] {
+        let ht = ht.as_mut().expect("hash table pointer is null");
+        assert!(!ht.ht_vec.is_null(), "hash table without a slot vector");
+        ::core::slice::from_raw_parts_mut(ht.ht_vec, ht.ht_size as usize)
+    }
+
+    #[test]
+    fn slot_vec_matches_table_slots_mut() {
+        let mut ht: HashTable = unsafe { ::core::mem::zeroed() };
+        unsafe {
+            hash_init(
+                &raw mut ht,
+                8,
+                Some(test_hash_1),
+                Some(test_hash_2),
+                Some(test_cmp),
+            )
+        };
+        let (vec, len) = slot_vec(&ht);
+        let old = unsafe { table_slots_mut(&raw mut ht) };
+        assert_eq!(vec, old.as_mut_ptr());
+        assert_eq!(len, old.len());
+        unsafe { hash_free(&mut ht, false) };
+    }
+
+    #[test]
+    #[should_panic(expected = "hash table without a slot vector")]
+    fn slot_vec_panics_without_vector() {
+        let ht: HashTable = unsafe { ::core::mem::zeroed() };
+        let _ = slot_vec(&ht);
+    }
 
     #[test]
     fn is_real_item_classifies_null_sentinel_and_real() {
