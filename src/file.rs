@@ -502,8 +502,9 @@ pub type commands = Commands;
 
 /// A file's recipe state — the former `cs_*` integer constants. Discriminants
 /// match the original `cmd_state` values (0..=3) so the 2-bit `command_state`
-/// bitfield round-trips bit-for-bit.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, ContentHash)]
+/// bitfield round-trips bit-for-bit. Variants are declared in progress order,
+/// so the derived ordering matches comparing the C integer values.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, ContentHash)]
 #[repr(u32)]
 pub enum CommandState {
     NotStarted = 0,
@@ -2062,23 +2063,28 @@ mod fatal_special_conflict_tests {
         assert!(ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
     }
 }
+/// Set `file`'s recipe state to `state`, and raise every `also_make` sibling
+/// whose state is behind `state` up to it (siblings already further along are
+/// left alone).
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn set_command_state(file: *mut file, state: cmd_state) {
-    let mut d: *mut dep;
-    (*file).set_command_state(state);
-    d = (*file).also_make;
+/// `file.also_make` must be null or the head of a valid, null-terminated
+/// `Dep` list; each node's `file` must point at a live `File` that is not
+/// `file` itself and is not otherwise borrowed for the duration of the call.
+pub unsafe fn set_command_state(file: &mut File, state: CommandState) {
+    file.set_command_state(state);
+    let mut d = file.also_make;
     while !d.is_null() {
-        let dfile = (*d)
+        let dep = &*d;
+        let dfile = dep
             .file
             .as_mut()
             .expect("an also_make dep always has a file");
-        if state as ::core::ffi::c_uint > dfile.command_state() as ::core::ffi::c_uint {
+        if state > dfile.command_state() {
             dfile.set_command_state(state);
         }
-        d = (*d).next;
+        d = dep.next;
     }
 }
 /// Build a [`SystemTime`] from a Unix `(seconds, nanoseconds)` pair as reported
@@ -3784,15 +3790,91 @@ mod arena_helper_coverage_tests {
         assert_eq!(f.update_status(), us_none);
     }
 
-    /// The raw-pointer `set_command_state` sets the file's state; with no
-    /// `also_make` peers the sibling loop is a no-op.
+    /// `set_command_state` sets the file's state; with no `also_make` peers
+    /// the sibling loop is a no-op.
     #[test]
     fn set_command_state_sets_state() {
         let mut f = File::default();
         unsafe {
-            set_command_state(&raw mut f, CommandState::Running);
+            set_command_state(&mut f, CommandState::Running);
         }
         assert_eq!(f.command_state, CommandState::Running);
+    }
+
+    /// The c2rust `set_command_state`, preserved verbatim as a test oracle.
+    unsafe fn set_command_state_unsafe_oracle(file: *mut file, state: cmd_state) {
+        let mut d: *mut dep;
+        (*file).set_command_state(state);
+        d = (*file).also_make;
+        while !d.is_null() {
+            let dfile = (*d)
+                .file
+                .as_mut()
+                .expect("an also_make dep always has a file");
+            if state as ::core::ffi::c_uint > dfile.command_state() as ::core::ffi::c_uint {
+                dfile.set_command_state(state);
+            }
+            d = (*d).next;
+        }
+    }
+
+    /// Drive every (head state, sibling states) combination through the safe
+    /// port and the oracle: the head always takes `state`, and each sibling is
+    /// raised only when it is behind `state`.
+    #[test]
+    fn set_command_state_matches_oracle_with_siblings() {
+        const ALL: [CommandState; 4] = [
+            CommandState::NotStarted,
+            CommandState::DepsRunning,
+            CommandState::Running,
+            CommandState::Finished,
+        ];
+        for state in ALL {
+            for head_start in ALL {
+                // Run the same scenario twice, once through each implementation.
+                let run = |oracle: bool| -> Vec<CommandState> {
+                    let mut siblings: Vec<File> = ALL
+                        .iter()
+                        .map(|&s| {
+                            let mut f = File::default();
+                            f.command_state = s;
+                            f
+                        })
+                        .collect();
+                    let mut deps: Vec<Dep> = siblings
+                        .iter_mut()
+                        .map(|f| Dep {
+                            file: f,
+                            ..Dep::default()
+                        })
+                        .collect();
+                    let base = deps.as_mut_ptr();
+                    let mut head = File::default();
+                    head.command_state = head_start;
+                    head.also_make = base;
+                    unsafe {
+                        for i in 1..ALL.len() {
+                            (*base.add(i - 1)).next = base.add(i);
+                        }
+                        if oracle {
+                            set_command_state_unsafe_oracle(&raw mut head, state);
+                        } else {
+                            set_command_state(&mut head, state);
+                        }
+                    }
+                    drop(deps);
+                    std::iter::once(head.command_state)
+                        .chain(siblings.iter().map(|f| f.command_state))
+                        .collect()
+                };
+                let got = run(false);
+                assert_eq!(got, run(true), "state={state:?} head={head_start:?}");
+                assert_eq!(got[0], state);
+                for (sib, &start) in got[1..].iter().zip(ALL.iter()) {
+                    assert_eq!(*sib, start.max(state));
+                }
+            }
+        }
     }
 
     /// `verify_file_data_base` walks every arena node (a structural no-op now);
