@@ -4658,24 +4658,12 @@ unsafe fn define_tty_var(
     name: &'static [u8],
     fd: i32,
 ) -> Result<(), crate::build_result::BuildError> {
-    let tty: *const ::core::ffi::c_char = ttyname(fd);
-    define_variable_in_set(
-        ctx,
-        name.as_ptr() as *const ::core::ffi::c_char,
-        (name.len() - 1) as size_t,
-        if tty.is_null() {
-            b"true\0" as *const u8 as *const ::core::ffi::c_char
-        } else {
-            tty
-        },
-        o_default,
-        0,
-        (*ctx.variable_globals.current_variable_set_list.get()).set,
-        NILF,
-    )?
-    .as_mut()
-    .expect("define_variable_in_set always returns a variable")
-    .set_export(v_export as variable_export);
+    let tty = ttyname(fd).cast_const();
+    let value = if tty.is_null() { c"true".as_ptr() } else { tty };
+    crate::variable::define_named(ctx, name, value, o_default, 0)?
+        .as_mut()
+        .expect("define_variable_in_set always returns a variable")
+        .set_export(v_export);
     Ok(())
 }
 /// Define `name` as an empty, default-origin variable in the current scope and
@@ -6169,6 +6157,33 @@ fn switches_template() -> [CommandSwitch; 42] {
             init
         },
     ]
+}
+
+#[cfg(test)]
+mod define_tty_var_tests {
+    use super::{define_tty_var, lookup_named};
+    use crate::variable::v_export;
+    use std::ffi::CStr;
+
+    /// An fd with no terminal name (here `-1`) seeds the literal `true`, and
+    /// the variable is always marked exported.
+    #[test]
+    fn non_tty_fd_defines_exported_true() {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context whose global set is initialized before use;
+        // the name literal is NUL-terminated and `-1` is never a tty, so
+        // `ttyname` returns null and the `true` fallback is taken. The
+        // returned variable is live for the life of `ctx`.
+        let (value, export) = unsafe {
+            crate::variable::init_hash_global_variable_set(&ctx);
+            define_tty_var(&ctx, b"MAKE_TEST_TTY\0", -1).expect("define failed");
+            let v = &*lookup_named(&ctx, b"MAKE_TEST_TTY\0").expect("lookup failed");
+            (CStr::from_ptr(v.value).to_bytes().to_vec(), v.export())
+        };
+        assert_eq!(value, b"true");
+        assert_eq!(export, v_export);
+    }
 }
 
 #[cfg(test)]
