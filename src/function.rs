@@ -2148,38 +2148,37 @@ unsafe fn parse_numeric(
 /// [`BuildError::Failure`](crate::build_result::BuildError::Failure) on
 /// empty / out-of-range / otherwise-invalid input instead of exiting the
 /// process (#432 Phase B).
-unsafe fn parse_numeric_err(
+fn parse_numeric_err(
     ctx: &crate::execctx::ExecContext,
     s: &::core::ffi::CStr,
     msg: &::core::ffi::CStr,
 ) -> Result<i64, crate::build_result::BuildError> {
     match classify_numeric(s.to_bytes()) {
         NumParse::Ok(n) => Ok(n),
-        NumParse::Empty => Err(fatal_err(
-            ctx,
-            ctx.expanding_var_floc(),
-            msg.to_bytes().len() as size_t,
-            c"%s: empty value".as_ptr(),
-            &[FmtArg::Str((msg.as_ptr()) as *const ::core::ffi::c_char)],
-        )),
-        other => {
-            let fmt = if other == NumParse::OutOfRange {
-                c"%s: '%s' out of range"
-            } else {
-                c"%s: '%s'"
-            };
-            Err(fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                (msg.to_bytes().len() + s.to_bytes().len()) as size_t,
-                fmt.as_ptr(),
-                &[
-                    FmtArg::Str((msg.as_ptr()) as *const ::core::ffi::c_char),
-                    FmtArg::Str((s.as_ptr()) as *const ::core::ffi::c_char),
-                ],
-            ))
-        }
+        NumParse::Empty => Err(fatal_with_strs(ctx, c"%s: empty value", &[msg])),
+        NumParse::OutOfRange => Err(fatal_with_strs(ctx, c"%s: '%s' out of range", &[msg, s])),
+        NumParse::Invalid => Err(fatal_with_strs(ctx, c"%s: '%s'", &[msg, s])),
     }
+}
+
+/// Report a fatal error at the current expansion location, formatting `fmt`
+/// with string-only arguments, and return the resulting
+/// [`BuildError`](crate::build_result::BuildError) (see [`fatal_err`]).
+///
+/// Safe because every pointer handed to `fatal_err` comes from a borrowed
+/// `CStr` (valid and NUL-terminated for the call), the location is owned by
+/// `ctx`, and the formatter tolerates any specifier/argument mismatch.
+fn fatal_with_strs(
+    ctx: &crate::execctx::ExecContext,
+    fmt: &::core::ffi::CStr,
+    args: &[&::core::ffi::CStr],
+) -> crate::build_result::BuildError {
+    let len = args.iter().map(|a| a.to_bytes().len()).sum();
+    let fmt_args: Vec<FmtArg> = args.iter().map(|a| FmtArg::Str(a.as_ptr())).collect();
+    // SAFETY: `fmt` and every `fmt_args` pointer borrow live `CStr`s that
+    // outlive the call, and `expanding_var_floc` is null or points at a
+    // `Floc` owned by `ctx`.
+    unsafe { fatal_err(ctx, ctx.expanding_var_floc(), len, fmt.as_ptr(), &fmt_args) }
 }
 fn func_word(
     ctx: &crate::execctx::ExecContext,
@@ -2196,9 +2195,7 @@ fn func_word(
         let args = ::core::slice::from_raw_parts(argv.cast_const(), 2);
         (CStr::from_ptr(args[0]), CStr::from_ptr(args[1]))
     };
-    // SAFETY: `index` and the message are valid `CStr`s that
-    // `parse_numeric_err` only reads.
-    let i = unsafe { parse_numeric_err(ctx, index, c"invalid first argument to 'word' function") }?;
+    let i = parse_numeric_err(ctx, index, c"invalid first argument to 'word' function")?;
     if i < 1 {
         // SAFETY: the format string is a NUL-terminated literal with no
         // conversion specifiers, so the empty argument list matches it.
@@ -2246,25 +2243,12 @@ fn func_wordlist(
     // Parse `arg` as an integer of at least `min`, reporting the same
     // `MSG: 'N'` fatal error C make emits when it is below the bound.
     let bounded = |arg: &CStr, min: i64, msg: &CStr| {
-        // SAFETY: `arg` and `msg` are valid `CStr`s; `parse_numeric_err` only
-        // reads them.
-        let n = unsafe { parse_numeric_err(ctx, arg, msg) }?;
+        let n = parse_numeric_err(ctx, arg, msg)?;
         if n >= min {
             return Ok(n);
         }
-        let text = format!("{}: '{n}'", msg.to_string_lossy());
-        let text = ::std::ffi::CString::new(text).expect("no interior NUL in message");
-        // SAFETY: `text` is a NUL-terminated string that outlives the call
-        // and the `%s` format consumes exactly that one string argument.
-        Err(unsafe {
-            fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                text.as_bytes().len(),
-                c"%s".as_ptr(),
-                &[FmtArg::Str(text.as_ptr())],
-            )
-        })
+        let n = ::std::ffi::CString::new(n.to_string()).expect("digits contain no NUL");
+        Err(fatal_with_strs(ctx, c"%s: '%s'", &[msg, &n]))
     };
     let start = bounded(first, 1, c"invalid first argument to 'wordlist' function")?;
     let stop = bounded(second, 0, c"invalid second argument to 'wordlist' function")?;
@@ -7116,6 +7100,11 @@ mod builtin_rejection_tests {
         // Both bounds have their own diagnostic: start < 1 and stop < 0.
         assert!(unsafe { drive(func_wordlist, "wordlist", &["0", "2", "a b c"]) }.is_err());
         assert!(unsafe { drive(func_wordlist, "wordlist", &["1", "-1", "a b c"]) }.is_err());
+        // Each `parse_numeric_err` diagnostic: empty, invalid, out of range.
+        assert!(unsafe { drive(func_wordlist, "wordlist", &["", "2", "a b c"]) }.is_err());
+        assert!(unsafe { drive(func_wordlist, "wordlist", &["1", "x", "a b c"]) }.is_err());
+        let huge = "99999999999999999999";
+        assert!(unsafe { drive(func_wordlist, "wordlist", &[huge, "2", "a b c"]) }.is_err());
         let ok = unsafe { drive(func_wordlist, "wordlist", &["2", "3", "a b c"]) }
             .expect("2..3 is in range");
         assert_eq!(ok, b"b c");
