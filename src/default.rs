@@ -4,10 +4,7 @@
 //! the consumers (`install_pattern_rule`, `define_variable_in_set`, ...) are
 //! still C-shaped APIs shared across modules.
 
-use ::core::{
-    ffi::{CStr, c_char},
-    ptr::null,
-};
+use ::core::{ffi::CStr, ptr::null};
 
 use crate::{
     dep::DepNode,
@@ -18,8 +15,6 @@ use crate::{
     rule::install_pattern_rule,
     variable::{define_variable_in_set, o_default, undefine_variable_in_set},
 };
-
-const RECIPEPREFIX_DEFAULT: c_char = b'\t' as c_char;
 
 /// The default `.SUFFIXES` list, in the order in which the corresponding
 /// suffix rules are tried.
@@ -347,10 +342,7 @@ fn dep_with_name(name: Vec<u8>) -> DepNode {
 
 /// Enter the default suffix rules into the file table as targets with
 /// recipes, unless `--no-builtin-rules` was given.
-///
-/// # Safety
-/// Must run single-threaded: it mutates the global file table.
-pub unsafe fn install_default_suffix_rules(
+pub fn install_default_suffix_rules(
     ctx: &crate::execctx::ExecContext,
     options: &crate::entry::Options,
 ) {
@@ -365,14 +357,7 @@ pub unsafe fn install_default_suffix_rules(
 /// Install one built-in suffix rule's recipe onto its target file, unless the
 /// makefile already gave the target a recipe. Split out of
 /// [`install_default_suffix_rules`] so the per-rule branching lives on its own.
-///
-/// # Safety
-/// Must run single-threaded: mutates the global file store.
-unsafe fn install_one_suffix_rule(
-    ctx: &crate::execctx::ExecContext,
-    target: &::core::ffi::CStr,
-    recipe: &::core::ffi::CStr,
-) {
+fn install_one_suffix_rule(ctx: &crate::execctx::ExecContext, target: &CStr, recipe: &CStr) {
     let f = enter_file(ctx, target.to_bytes());
     if let Some(node) = ctx.filenodes.get(f) {
         let mut guard = node.lock().expect("file node poisoned");
@@ -383,7 +368,7 @@ unsafe fn install_one_suffix_rule(
                 defined_lineno: 0,
                 text: recipe.to_bytes().to_vec(),
                 lines: Vec::new(),
-                recipe_prefix: RECIPEPREFIX_DEFAULT as u8,
+                recipe_prefix: crate::rule::RECIPEPREFIX_DEFAULT,
                 any_recurse: false,
             });
             guard.builtin = true;
@@ -472,6 +457,7 @@ pub unsafe fn undefine_default_variables(
 mod tests {
     use super::*;
     use crate::read::{MAP_NUL, PARSEFS_NONE, parse_file_seq};
+    use core::ffi::c_char;
 
     /// The pre-cleanup prerequisite walk of `install_builtin_suffixes`, kept
     /// verbatim (bar the table's new `&CStr` type) as an oracle.
@@ -655,5 +641,68 @@ mod tests {
         let got = run_define(true, false);
         assert_eq!(got, run_define(true, true));
         assert!(got.iter().all(Option::is_none));
+    }
+
+    /// `(recipe text, recipe prefix, builtin)` of the file named `name`, or
+    /// `None` if no such file was entered. Uses `lookup_file`, since
+    /// `enter_file` would clear the `builtin` mark being inspected.
+    fn suffix_rule_state(
+        ctx: &crate::execctx::ExecContext,
+        name: &[u8],
+    ) -> Option<(Option<(Vec<u8>, u8)>, bool)> {
+        let node = ctx.filenodes.get(crate::file::lookup_file(ctx, name)?)?;
+        let guard = node.lock().expect("file node poisoned");
+        let recipe = guard
+            .recipe
+            .as_ref()
+            .map(|r| (r.text.clone(), r.recipe_prefix));
+        Some((recipe, guard.builtin))
+    }
+
+    #[test]
+    fn install_default_suffix_rules_enters_every_rule() {
+        let options = crate::entry::Options::default();
+        let ctx = crate::execctx::ExecContext::default();
+        // A makefile-supplied recipe must survive.
+        let kept = enter_file(&ctx, b".c.o");
+        let user_recipe = Recipe {
+            defined_in: None,
+            defined_lineno: 7,
+            text: b"user".to_vec(),
+            lines: Vec::new(),
+            recipe_prefix: b'>',
+            any_recurse: false,
+        };
+        ctx.filenodes
+            .get(kept)
+            .expect("node")
+            .lock()
+            .expect("lock")
+            .recipe = Some(user_recipe);
+
+        install_default_suffix_rules(&ctx, &options);
+
+        for &(target, recipe) in DEFAULT_SUFFIX_RULES {
+            let state = suffix_rule_state(&ctx, target.to_bytes());
+            if target.to_bytes() == b".c.o" {
+                assert_eq!(state, Some((Some((b"user".to_vec(), b'>')), false)));
+            } else {
+                assert_eq!(
+                    state,
+                    Some((Some((recipe.to_bytes().to_vec(), b'\t')), true))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn install_default_suffix_rules_no_builtin_is_noop() {
+        let options = crate::entry::Options::default();
+        options.no_builtin_rules.set(true);
+        let ctx = crate::execctx::ExecContext::default();
+        install_default_suffix_rules(&ctx, &options);
+        for &(target, _) in DEFAULT_SUFFIX_RULES {
+            assert_eq!(suffix_rule_state(&ctx, target.to_bytes()), None);
+        }
     }
 }
