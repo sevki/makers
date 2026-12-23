@@ -2366,11 +2366,9 @@ fn format_prereqs(deps: &[DepNode]) -> Vec<u8> {
 pub fn print_prereqs(deps: &[DepNode]) {
     crate::output::trace_out(&format_prereqs(deps));
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn print_file(ctx: &crate::execctx::ExecContext, fid: FileId) {
+/// Print the `make -p` database entry for `fid`: the head node followed by
+/// each of its inline double-colon entries. An unknown `fid` prints nothing.
+pub fn print_file(ctx: &crate::execctx::ExecContext, fid: FileId) {
     let Some(node) = ctx.filenodes.get(fid) else {
         return;
     };
@@ -2391,7 +2389,7 @@ pub unsafe fn print_file(ctx: &crate::execctx::ExecContext, fid: FileId) {
 /// used for the per-target/per-file variable dumps (inline double-colon entries
 /// share the head's identity). `has_double_colon` controls the `::`/`:` after
 /// the target name.
-unsafe fn print_file_node(
+fn print_file_node(
     ctx: &crate::execctx::ExecContext,
     fid: FileId,
     f: &FileNode,
@@ -2402,12 +2400,15 @@ unsafe fn print_file_node(
     }
     crate::output::trace_out(b"\n");
     if let Some(recipe) = f.recipe.as_ref() {
-        if recipe.recipe_prefix as i32 != crate::entry::opt_cmd_prefix(ctx) as i32 {
+        let prefix = recipe.recipe_prefix;
+        // Compared as C `int`s, exactly as before: on a signed-`char` target a
+        // prefix byte >= 0x80 never equals the stored option and is re-printed.
+        if i32::from(prefix) != i32::from(crate::entry::opt_cmd_prefix(ctx)) {
             crate::output::trace_out(b".RECIPEPREFIX = ");
-            let new_prefix = recipe.recipe_prefix as ::core::ffi::c_char;
+            let new_prefix = ::core::ffi::c_char::from_ne_bytes([prefix]);
             with_options(ctx, |o| o.cmd_prefix.set(new_prefix));
-            if new_prefix as i32 != RECIPEPREFIX_DEFAULT {
-                crate::output::trace_out(&[new_prefix as u8]);
+            if i32::from(new_prefix) != RECIPEPREFIX_DEFAULT {
+                crate::output::trace_out(&[prefix]);
             }
             crate::output::trace_out(b"\n");
         }
@@ -2494,9 +2495,10 @@ unsafe fn print_file_node(
                 crate::output::trace_out(b"#  Successfully updated.\n");
             }
             UpdateStatus::Question => {
-                if crate::entry::opt_question(ctx) {} else {
-                    panic!("assertion failed: question_flag");
-                };
+                assert!(
+                    crate::entry::opt_question(ctx),
+                    "assertion failed: question_flag"
+                );
                 crate::output::trace_out(b"#  Needs to be updated (-q is set).\n");
             }
             _ => {}
@@ -2643,6 +2645,41 @@ pub const FILE_TIMESTAMP_HI_RES: i32 = 1;
 #[cfg(test)]
 mod tests {
     use {super::*, crate::entry::initialize_stopchar_map, std::sync::Mutex};
+
+    /// `print_file` adopts a recipe's non-default `.RECIPEPREFIX` into the
+    /// `cmd_prefix` option (as the C `print_file` did) and ignores unknown ids.
+    #[test]
+    fn print_file_adopts_recipe_prefix() {
+        let ctx = crate::execctx::ExecContext::default();
+        let fid = enter_file(&ctx, b"pf-target");
+        {
+            let node = ctx.filenodes.get(fid).expect("entered file exists");
+            let mut n = node.lock().expect("file node lock poisoned");
+            n.recipe = Some(crate::recipe::Recipe {
+                recipe_prefix: b'>',
+                ..Default::default()
+            });
+            let entry = n.clone();
+            n.double_colon.push(entry);
+        }
+        assert_eq!(
+            i32::from(crate::entry::opt_cmd_prefix(&ctx)),
+            i32::from(b'\t')
+        );
+        print_file(&ctx, fid);
+        assert_eq!(
+            i32::from(crate::entry::opt_cmd_prefix(&ctx)),
+            i32::from(b'>')
+        );
+
+        // A context whose arena never saw `fid`: nothing is printed or adopted.
+        let empty = crate::execctx::ExecContext::default();
+        print_file(&empty, fid);
+        assert_eq!(
+            i32::from(crate::entry::opt_cmd_prefix(&empty)),
+            i32::from(b'\t')
+        );
+    }
 
     /// The previous `print_prereqs` body, verbatim except that `print_one`
     /// appends to a buffer instead of calling `trace_parts` (and the final
