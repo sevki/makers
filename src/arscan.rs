@@ -96,6 +96,25 @@ impl ArHdr {
             ar_fmag: take(&mut rest),
         }
     }
+
+    /// Encode the header as the `AR_HDR_SIZE` bytes it occupies on disk
+    /// (the inverse of [`ArHdr::from_bytes`]).
+    fn to_bytes(self) -> [u8; AR_HDR_SIZE] {
+        let fields: [&[::core::ffi::c_char]; 7] = [
+            &self.ar_name,
+            &self.ar_date,
+            &self.ar_uid,
+            &self.ar_gid,
+            &self.ar_mode,
+            &self.ar_size,
+            &self.ar_fmag,
+        ];
+        let mut raw = [0u8; AR_HDR_SIZE];
+        for (dst, &c) in raw.iter_mut().zip(fields.into_iter().flatten()) {
+            *dst = u8::from_ne_bytes(c.to_ne_bytes());
+        }
+        raw
+    }
 }
 pub const EINTR: i32 = 4;
 pub const INT_MAX: i32 = __INT_MAX__;
@@ -482,7 +501,6 @@ pub unsafe fn ar_member_touch(
     let opos: off_t;
     let mut fd: i32;
     let mut o: off_t;
-    let mut r: i32;
     let datelen: i32;
     if pos < 0 as intmax_t {
         return pos as i32;
@@ -540,22 +558,15 @@ pub unsafe fn ar_member_touch(
                             break;
                         }
                     }
-                    if !(o < 0 as off_t) {
-                        r = writebuf(
-                            fd,
-                            &raw mut ar_hdr as *const ::core::ffi::c_void,
-                            AR_HDR_SIZE,
-                        ) as i32;
-                        if !(r as usize != AR_HDR_SIZE) {
-                            close(fd);
-                            return 0;
-                        }
+                    if !(o < 0 as off_t) && writebuf(fd, &ar_hdr.to_bytes()).is_ok() {
+                        close(fd);
+                        return 0;
                     }
                 }
             }
         }
     }
-    r = *__errno_location();
+    let r = *__errno_location();
     close(fd);
     *__errno_location() = r;
     -3_i32
@@ -586,6 +597,7 @@ mod ar_hdr_tests {
         assert_eq!(bytes(&hdr.ar_mode), b"100644  ");
         assert_eq!(bytes(&hdr.ar_size), b"1234      ");
         assert_eq!(bytes(&hdr.ar_fmag), b"`\n");
+        assert_eq!(&hdr.to_bytes(), raw, "to_bytes inverts from_bytes");
     }
 }
 

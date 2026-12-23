@@ -1858,7 +1858,6 @@ mod outputs_tests {
             if out.syncout() as i32 != 0 {
                 let fd: i32 = if is_err { out.err } else { out.out };
                 if fd != OUTPUT_NONE {
-                    let len: crate::ffi_types::size_t = bytes.len() as crate::ffi_types::size_t;
                     unsafe {
                         let mut r: i32;
                         loop {
@@ -1867,11 +1866,7 @@ mod outputs_tests {
                                 break;
                             }
                         }
-                        crate::misc::writebuf(
-                            fd,
-                            bytes.as_ptr() as *const ::core::ffi::c_void,
-                            len,
-                        );
+                        let _ = crate::misc::writebuf(fd, bytes);
                     }
                 }
             }

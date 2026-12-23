@@ -21,7 +21,7 @@ use libc::{
 
 use crate::{
     entry::{posix_pedantic, stopchar_map},
-    ffi_types::{mode_t, pid_t, size_t, ssize_t},
+    ffi_types::{mode_t, pid_t, size_t},
     file::nameseq,
     floc::Floc,
     output::{FmtArg, error, out_of_memory},
@@ -474,21 +474,18 @@ pub unsafe fn unlink_c(name: *const c_char) -> i32 {
     }
 }
 
-/// Write `len` bytes from `buffer` to `fd`, retrying on EINTR and short
-/// writes (`write_all`'s exact contract). Returns `len` on success or -1 on
-/// failure; errno is left set by the failing write(2).
+/// Write all of `bytes` to `fd`, retrying on EINTR and short writes
+/// (`write_all`'s exact contract). On failure errno is left set by the
+/// failing write(2), and the same error is returned.
 /// # Safety
-/// `buffer` must be valid for reads of `len` bytes; `fd` must be open.
-pub unsafe fn writebuf(fd: i32, buffer: *const c_void, len: size_t) -> ssize_t {
+/// `fd` must be an open descriptor that stays open for the whole call; it is
+/// borrowed, never closed.
+pub unsafe fn writebuf(fd: i32, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let bytes = ::core::slice::from_raw_parts(buffer as *const u8, len);
     // Borrow the fd as a File without taking ownership.
     let mut f =
         ::core::mem::ManuallyDrop::new(<std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd));
-    match f.write_all(bytes) {
-        Ok(()) => len as ssize_t,
-        Err(_) => -1,
-    }
+    f.write_all(bytes)
 }
 
 /// Fill `buf` from `fd`, retrying on EINTR and short reads. Returns the
@@ -897,8 +894,7 @@ mod bufio_tests {
         let mut f = tempfile_for_test();
         let data = b"raw fd round trip";
         unsafe {
-            let n = writebuf(f.as_raw_fd(), data.as_ptr().cast(), data.len());
-            assert_eq!(n, data.len() as isize);
+            writebuf(f.as_raw_fd(), data).expect("writebuf");
             f.rewind().expect("rewind");
             let mut buf = [0u8; 64];
             let n = readbuf(f.as_raw_fd(), &mut buf).expect("readbuf");
@@ -981,9 +977,67 @@ mod bufio_tests {
             .expect("open wo");
         let mut buf = [0u8; 4];
         unsafe {
-            assert_eq!(writebuf(rd.as_raw_fd(), buf.as_ptr().cast(), buf.len()), -1);
+            assert!(writebuf(rd.as_raw_fd(), &buf).is_err());
             assert!(readbuf(wr.as_raw_fd(), &mut buf).is_err());
         }
+    }
+
+    /// The pre-cleanup raw-pointer `writebuf`, kept verbatim as a test oracle.
+    unsafe fn writebuf_unsafe_oracle(
+        fd: i32,
+        buffer: *const ::core::ffi::c_void,
+        len: usize,
+    ) -> isize {
+        use std::io::Write;
+        let bytes = ::core::slice::from_raw_parts(buffer as *const u8, len);
+        // Borrow the fd as a File without taking ownership.
+        let mut f = ::core::mem::ManuallyDrop::new(
+            <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd),
+        );
+        match f.write_all(bytes) {
+            Ok(()) => len as isize,
+            Err(_) => -1,
+        }
+    }
+
+    /// The slice-based `writebuf` writes the same bytes and reports the same
+    /// success/failure as the raw-pointer oracle.
+    #[test]
+    fn writebuf_matches_unsafe_oracle() {
+        use std::io::{Read, Seek};
+        let data: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+        for len in [0usize, 1, 7, 60, 999, 5000] {
+            let mut new_f = tempfile_for_test();
+            let mut old_f = tempfile_for_test();
+            // SAFETY: both files are open for the whole call; `data` is valid
+            // for `len` reads.
+            let (new, old) = unsafe {
+                (
+                    writebuf(new_f.as_raw_fd(), &data[..len]),
+                    writebuf_unsafe_oracle(old_f.as_raw_fd(), data.as_ptr().cast(), len),
+                )
+            };
+            let new = new.map_or(-1, |()| isize::try_from(len).expect("fits"));
+            assert_eq!(new, old, "len {len}");
+            let mut new_out = Vec::new();
+            let mut old_out = Vec::new();
+            new_f.rewind().expect("rewind");
+            old_f.rewind().expect("rewind");
+            new_f.read_to_end(&mut new_out).expect("read");
+            old_f.read_to_end(&mut old_out).expect("read");
+            assert_eq!(new_out, old_out, "len {len}");
+        }
+        let rd = std::fs::File::open("/dev/null").expect("open ro");
+        let buf = [1u8; 4];
+        // SAFETY: `rd` is open; `buf` is valid for 4 reads.
+        let (new, old) = unsafe {
+            (
+                writebuf(rd.as_raw_fd(), &buf).is_err(),
+                writebuf_unsafe_oracle(rd.as_raw_fd(), buf.as_ptr().cast(), buf.len()),
+            )
+        };
+        assert!(new);
+        assert_eq!(old, -1);
     }
 
     fn tempfile_for_test() -> std::fs::File {
