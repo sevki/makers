@@ -1456,11 +1456,10 @@ unsafe fn file_recipe_floc(file: *mut file) -> *const Floc {
         ::core::ptr::null::<Floc>()
     }
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn restore_file_context(
+/// Undo [`install_file_context`]: reinstate the saved variable set list and,
+/// when `oldfloc` is non-null, the saved `reading_file` location. Neither
+/// pointer is dereferenced; both are only stored back on `ctx`.
+pub fn restore_file_context(
     ctx: &crate::execctx::ExecContext,
     oldlist: *mut variable_set_list,
     oldfloc: *const Floc,
@@ -1763,10 +1762,7 @@ pub unsafe fn restore_file_context_id(
     oldfloc: *const Floc,
 ) {
     free_file_setlist(ctx, cur);
-    ctx.variable_globals.current_variable_set_list.set(oldlist);
-    if !oldfloc.is_null() {
-        ctx.reading_file.0.set(oldfloc);
-    }
+    restore_file_context(ctx, oldlist, oldfloc);
 }
 /// Move every variable of `from_set` into `to_set`. A variable `to_set`
 /// already defines wins: the `from_set` duplicate is freed instead.
