@@ -331,83 +331,81 @@ pub fn chop_commands(ctx: &ExecContext, recipe: &mut Recipe) {
         return;
     }
 
-    let text = &recipe.text;
-    let mut raw_lines: Vec<Vec<u8>> = Vec::new();
-    if one_shell(ctx) {
+    let raw_lines = if one_shell(ctx) {
         // .ONESHELL: the entire recipe is a single line (sans final newline).
-        let mut line = text.clone();
-        if line.last() == Some(&b'\n') {
-            line.pop();
-        }
-        raw_lines.push(line);
+        let text = recipe.text.as_slice();
+        vec![text.strip_suffix(b"\n").unwrap_or(text).to_vec()]
     } else {
-        let bytes = text.as_slice();
-        let mut p = 0usize;
-        while p < bytes.len() {
-            // Find the end of this line: an unescaped newline (count the
-            // backslashes preceding it) or the end of the recipe.
-            let mut end = p;
-            loop {
-                match bytes[end..].iter().position(|&b| b == b'\n') {
-                    None => {
-                        end = bytes.len();
-                        break;
-                    }
-                    Some(off) => end += off,
-                }
-                if !(end > p && bytes[end - 1] == b'\\') {
-                    break;
-                }
-                // Count the run of backslashes; an even count means the newline
-                // is not escaped.
-                let mut backslash = true;
-                let mut b = end as isize - 2;
-                while b >= p as isize && bytes[b as usize] == b'\\' {
-                    backslash = !backslash;
-                    b -= 1;
-                }
-                if !backslash {
-                    break;
-                }
-                end += 1;
-            }
-            raw_lines.push(bytes[p..end].to_vec());
-            p = end;
-            if p < bytes.len() {
-                p += 1;
-            }
-        }
-    }
+        split_recipe_lines(&recipe.text)
+    };
 
-    let mut any_recurse = false;
-    for raw in raw_lines {
-        let mut flags = RecipeLineFlags::empty();
-        let mut i = 0usize;
-        while i < raw.len()
-            && (stop_set(raw[i], MAP_BLANK) || raw[i] == b'-' || raw[i] == b'@' || raw[i] == b'+')
-        {
-            match raw[i] {
-                b'+' => flags |= RecipeLineFlags::RECURSE,
-                b'@' => flags |= RecipeLineFlags::SILENT,
-                b'-' => flags |= RecipeLineFlags::NOERROR,
-                _ => {}
+    recipe.lines = raw_lines
+        .into_iter()
+        .map(|text| RecipeLine {
+            flags: line_prefix_flags(&text),
+            text,
+        })
+        .collect();
+    recipe.any_recurse = recipe
+        .lines
+        .iter()
+        .any(|line| line.flags.contains(RecipeLineFlags::RECURSE));
+}
+
+/// Split recipe text at newlines that are not escaped by an odd-length run of
+/// backslashes. The separating newline is dropped; escaped newlines (and their
+/// backslashes) stay in the line. A trailing newline does not start an extra
+/// empty line.
+fn split_recipe_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    let mut p = 0;
+    while p < bytes.len() {
+        let mut end = p;
+        while let Some(off) = bytes[end..].iter().position(|&b| b == b'\n') {
+            end += off;
+            let backslashes = bytes[p..end]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if backslashes % 2 == 0 {
+                break;
             }
-            i += 1;
+            // Escaped newline: keep scanning past it.
+            end += 1;
         }
-        let body = &raw[i..];
-        // A line invoking $(MAKE) recurses even without a `+` prefix.
-        if !flags.contains(RecipeLineFlags::RECURSE)
-            && (find_subslice(body, b"$(MAKE)").is_some()
-                || find_subslice(body, b"${MAKE}").is_some())
-        {
-            flags |= RecipeLineFlags::RECURSE;
+        if !bytes[end..].starts_with(b"\n") {
+            end = bytes.len();
         }
-        if flags.contains(RecipeLineFlags::RECURSE) {
-            any_recurse = true;
-        }
-        recipe.lines.push(RecipeLine { text: raw, flags });
+        lines.push(bytes[p..end].to_vec());
+        // Skip the separating newline, if any.
+        p = (end + 1).min(bytes.len());
     }
-    recipe.any_recurse = any_recurse;
+    lines
+}
+
+/// Collect the `+`/`@`/`-` prefix flags of one recipe line (blanks among the
+/// prefixes are skipped). A line mentioning `$(MAKE)` or `${MAKE}` after the
+/// prefix recurses even without a `+`.
+fn line_prefix_flags(line: &[u8]) -> RecipeLineFlags {
+    let mut flags = RecipeLineFlags::empty();
+    let prefix_len = line
+        .iter()
+        .position(|&c| !(stop_set(c, MAP_BLANK) || matches!(c, b'-' | b'@' | b'+')))
+        .unwrap_or(line.len());
+    for &c in &line[..prefix_len] {
+        match c {
+            b'+' => flags |= RecipeLineFlags::RECURSE,
+            b'@' => flags |= RecipeLineFlags::SILENT,
+            b'-' => flags |= RecipeLineFlags::NOERROR,
+            _ => {}
+        }
+    }
+    let body = &line[prefix_len..];
+    if find_subslice(body, b"$(MAKE)").is_some() || find_subslice(body, b"${MAKE}").is_some() {
+        flags |= RecipeLineFlags::RECURSE;
+    }
+    flags
 }
 
 /// Find the first occurrence of `needle` in `haystack` (substring search).
@@ -1151,5 +1149,113 @@ mod dep_uses_auto_vars_tests {
         assert!(!dep_uses_auto_vars(&dep_with(true, false)));
         assert!(!dep_uses_auto_vars(&dep_with(false, true)));
         assert!(!dep_uses_auto_vars(&dep_with(true, true)));
+    }
+}
+
+#[cfg(test)]
+mod chop_commands_tests {
+    use super::*;
+
+    /// The pre-cleanup line splitter from `chop_commands`, kept verbatim as a
+    /// differential oracle for [`split_recipe_lines`].
+    fn split_recipe_lines_oracle(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut raw_lines: Vec<Vec<u8>> = Vec::new();
+        let mut p = 0usize;
+        while p < bytes.len() {
+            let mut end = p;
+            loop {
+                match bytes[end..].iter().position(|&b| b == b'\n') {
+                    None => {
+                        end = bytes.len();
+                        break;
+                    }
+                    Some(off) => end += off,
+                }
+                if !(end > p && bytes[end - 1] == b'\\') {
+                    break;
+                }
+                let mut backslash = true;
+                let mut b = end as isize - 2;
+                while b >= p as isize && bytes[b as usize] == b'\\' {
+                    backslash = !backslash;
+                    b -= 1;
+                }
+                if !backslash {
+                    break;
+                }
+                end += 1;
+            }
+            raw_lines.push(bytes[p..end].to_vec());
+            p = end;
+            if p < bytes.len() {
+                p += 1;
+            }
+        }
+        raw_lines
+    }
+
+    #[test]
+    fn split_matches_oracle_exhaustively() {
+        // Every string up to length 7 over an alphabet that stresses the
+        // backslash-escape logic.
+        let alphabet = [b'a', b'\\', b'\n'];
+        for len in 0..=7u32 {
+            for n in 0..3usize.pow(len) {
+                let mut k = n;
+                let input: Vec<u8> = (0..len)
+                    .map(|_| {
+                        let c = alphabet[k % 3];
+                        k /= 3;
+                        c
+                    })
+                    .collect();
+                assert_eq!(
+                    split_recipe_lines(&input),
+                    split_recipe_lines_oracle(&input),
+                    "input {:?}",
+                    String::from_utf8_lossy(&input)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_keeps_escaped_newlines() {
+        assert_eq!(
+            split_recipe_lines(b"a \\\n b\nc\n"),
+            vec![b"a \\\n b".to_vec(), b"c".to_vec()]
+        );
+        assert_eq!(
+            split_recipe_lines(b"a\\\\\nb"),
+            vec![b"a\\\\".to_vec(), b"b".to_vec()]
+        );
+        assert_eq!(split_recipe_lines(b"\n\n"), vec![Vec::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn prefix_flags() {
+        // Blanks among the prefixes are recognized through the stop-char map.
+        crate::entry::initialize_stopchar_map();
+        let none = RecipeLineFlags::empty();
+        assert_eq!(line_prefix_flags(b"echo hi"), none);
+        assert_eq!(line_prefix_flags(b""), none);
+        assert_eq!(line_prefix_flags(b"@echo hi"), RecipeLineFlags::SILENT);
+        assert_eq!(line_prefix_flags(b"-rm x"), RecipeLineFlags::NOERROR);
+        assert_eq!(line_prefix_flags(b"+true"), RecipeLineFlags::RECURSE);
+        assert_eq!(
+            line_prefix_flags(b" @ - +cmd"),
+            RecipeLineFlags::SILENT | RecipeLineFlags::NOERROR | RecipeLineFlags::RECURSE
+        );
+        // Prefix characters after the command body are not flags.
+        assert_eq!(line_prefix_flags(b"echo -@+"), none);
+        assert_eq!(
+            line_prefix_flags(b"$(MAKE) -C sub"),
+            RecipeLineFlags::RECURSE
+        );
+        assert_eq!(
+            line_prefix_flags(b"@cd d && ${MAKE}"),
+            RecipeLineFlags::SILENT | RecipeLineFlags::RECURSE
+        );
+        assert_eq!(line_prefix_flags(b"echo $(MAKEFLAGS)"), none);
     }
 }
