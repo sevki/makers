@@ -1761,9 +1761,7 @@ pub fn snap_deps(ctx: &crate::execctx::ExecContext) -> Result<(), crate::build_r
             None
         });
         if let Some(name) = conflict {
-            // SAFETY: `fatal_special_conflict` only formats `ctx`/`name`/`kinds`
-            // into a diagnostic; no raw-pointer precondition beyond that.
-            unsafe { fatal_special_conflict(ctx, &name, b".NOTINTERMEDIATE and .INTERMEDIATE") }?;
+            fatal_special_conflict(ctx, &name, b".NOTINTERMEDIATE and .INTERMEDIATE")?;
         }
     }
 
@@ -1781,10 +1779,7 @@ pub fn snap_deps(ctx: &crate::execctx::ExecContext) -> Result<(), crate::build_r
                     None
                 });
                 if let Some(name) = conflict {
-                    // SAFETY: see the `.INTERMEDIATE` conflict call above.
-                    unsafe {
-                        fatal_special_conflict(ctx, &name, b".NOTINTERMEDIATE and .SECONDARY")
-                    }?;
+                    fatal_special_conflict(ctx, &name, b".NOTINTERMEDIATE and .SECONDARY")?;
                 }
             }
         }
@@ -2025,28 +2020,86 @@ fn mark_notparallel(ctx: &crate::execctx::ExecContext, fid: FileId) {
 
 /// Emit the byte-identical fatal diagnostic for a target that is both
 /// `.NOTINTERMEDIATE` and `.INTERMEDIATE`/`.SECONDARY`.
-unsafe fn fatal_special_conflict(
+///
+/// `name` is the conflicting target's name and `kinds` names the two special
+/// targets (e.g. `.NOTINTERMEDIATE and .SECONDARY`). Always returns
+/// `Err(BuildError::Failure)` after printing the diagnostic.
+fn fatal_special_conflict(
     ctx: &crate::execctx::ExecContext,
     name: &[u8],
     kinds: &[u8],
 ) -> Result<(), crate::build_result::BuildError> {
-    let mut name_c = name.to_vec();
-    name_c.push(0);
-    let mut msg = b"%s cannot be both ".to_vec();
-    msg.extend_from_slice(kinds);
-    msg.push(0);
-    Err(fatal_err(
-        ctx,
-        ::core::ptr::null_mut::<Floc>(),
-        name.len() as size_t,
-        msg.as_ptr() as *const ::core::ffi::c_char,
-        &[FmtArg::Str(name_c.as_ptr() as *const ::core::ffi::c_char)],
-    ))
+    let name_c = [name, b"\0"].concat();
+    let msg = [b"%s cannot be both ".as_slice(), kinds, b"\0"].concat();
+    let args = [FmtArg::Str(name_c.as_ptr().cast())];
+    // SAFETY: `msg` and `name_c` are NUL-terminated buffers that outlive the
+    // call; `msg`'s only conversion is one `%s`, matched by the single
+    // `FmtArg::Str`, and a null `Floc` selects the program-name prefix.
+    Err(unsafe {
+        fatal_err(
+            ctx,
+            ::core::ptr::null(),
+            name.len(),
+            msg.as_ptr().cast(),
+            &args,
+        )
+    })
 }
 
 #[cfg(test)]
 mod fatal_special_conflict_tests {
     use super::fatal_special_conflict;
+    use super::{FmtArg, fatal_err};
+    use crate::floc::Floc;
+
+    /// The pre-cleanup c2rust implementation, kept verbatim as a differential
+    /// oracle for [`fatal_special_conflict`].
+    unsafe fn fatal_special_conflict_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: &[u8],
+        kinds: &[u8],
+    ) -> Result<(), crate::build_result::BuildError> {
+        let mut name_c = name.to_vec();
+        name_c.push(0);
+        let mut msg = b"%s cannot be both ".to_vec();
+        msg.extend_from_slice(kinds);
+        msg.push(0);
+        Err(fatal_err(
+            ctx,
+            ::core::ptr::null_mut::<Floc>(),
+            name.len() as crate::ffi_types::size_t,
+            msg.as_ptr() as *const ::core::ffi::c_char,
+            &[FmtArg::Str(name_c.as_ptr() as *const ::core::ffi::c_char)],
+        ))
+    }
+
+    /// The safe version and the preserved oracle agree on the result and on
+    /// the `dying` side effect for representative names and conflict kinds.
+    #[test]
+    fn matches_unsafe_oracle() {
+        let cases: [(&[u8], &[u8]); 3] = [
+            (b"target", b".NOTINTERMEDIATE and .INTERMEDIATE"),
+            (b"out/foo.o", b".NOTINTERMEDIATE and .SECONDARY"),
+            (b"", b".NOTINTERMEDIATE and .SECONDARY"),
+        ];
+        for (name, kinds) in cases {
+            let safe_ctx = crate::execctx::ExecContext::default();
+            let oracle_ctx = crate::execctx::ExecContext::default();
+            let safe = fatal_special_conflict(&safe_ctx, name, kinds);
+            let oracle = unsafe { fatal_special_conflict_unsafe_oracle(&oracle_ctx, name, kinds) };
+            assert_eq!(safe, oracle);
+            assert_eq!(
+                safe_ctx
+                    .dying
+                    .0
+                    .load(::std::sync::atomic::Ordering::Relaxed),
+                oracle_ctx
+                    .dying
+                    .0
+                    .load(::std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+    }
 
     /// [`fatal_special_conflict`] returns `BuildError::Failure` instead of
     /// aborting the process, and marks the context dying (#432 Phase B,
@@ -2056,8 +2109,7 @@ mod fatal_special_conflict_tests {
         let ctx = crate::execctx::ExecContext::default();
         assert!(!ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
 
-        let result =
-            unsafe { fatal_special_conflict(&ctx, b"target", b".NOTINTERMEDIATE and .SECONDARY") };
+        let result = fatal_special_conflict(&ctx, b"target", b".NOTINTERMEDIATE and .SECONDARY");
 
         assert_eq!(result, Err(crate::build_result::BuildError::Failure));
         assert!(ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
