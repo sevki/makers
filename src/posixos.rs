@@ -239,7 +239,7 @@ pub unsafe fn jobserver_setup(
     ctx.job_root.0.store(true, Ordering::Relaxed);
 
     if style.is_null() || strcmp(style, c"fifo".as_ptr()) == 0 {
-        let fifo_path = fifo_path_in(get_tmpdir(ctx), make_pid() as c_longlong);
+        let fifo_path = fifo_path_in(get_tmpdir(ctx), c_longlong::from(make_pid()));
         // The raw pointer the libc calls below take; `fifo_path` owns it.
         let fifo_name = fifo_path.as_ptr();
         // Recorded before `mkfifo`, so a fatal signal between the two still

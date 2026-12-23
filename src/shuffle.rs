@@ -106,12 +106,13 @@ fn initial_seed(time: libc::time_t, pid: libc::time_t) -> u32 {
 fn make_rand(ctx: &crate::execctx::ExecContext) -> u32 {
     let mut cfg = ctx.shuffle.get();
     let mut next = if cfg.prng == 0 {
-        unsafe {
-            initial_seed(
-                libc::time(::core::ptr::null_mut()),
-                crate::misc::make_pid() as libc::time_t,
-            )
-        }
+        // `time(NULL)`: whole seconds since the Unix epoch.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| libc::time_t::try_from(d.as_secs()).ok())
+            .unwrap_or(-1);
+        initial_seed(now, libc::time_t::from(crate::misc::make_pid()))
     } else {
         cfg.prng
     };

@@ -12,7 +12,7 @@ use ::core::{
     ptr::{null, null_mut},
 };
 #[cfg(unix)]
-use libc::{getpid, mkstemp, umask};
+use libc::{mkstemp, umask};
 
 use libc::{
     __errno_location, EINTR, calloc, free, malloc, realloc, sprintf, strdup, strerror, strlen,
@@ -285,10 +285,17 @@ pub unsafe fn cstr_bytes_or_empty<'a>(p: *const c_char) -> &'a [u8] {
     }
 }
 
-/// # Safety
-/// Always safe; unsafe only for C-API signature compatibility.
-pub unsafe fn make_pid() -> pid_t {
-    getpid() as pid_t
+/// The PID of this make process.
+#[cfg(unix)]
+pub fn make_pid() -> pid_t {
+    // Kernel PIDs are bounded by `pid_max` (<= 2^22), so they always fit.
+    pid_t::try_from(std::process::id()).unwrap_or(pid_t::MAX)
+}
+
+/// The PID of this make process (a fixed stand-in on wasm).
+#[cfg(target_family = "wasm")]
+pub fn make_pid() -> pid_t {
+    getpid()
 }
 
 /// Like `malloc` but abort via `out_of_memory` instead of returning null.
@@ -2285,5 +2292,21 @@ mod free_ns_tests {
             (*c).name = ::core::ptr::null();
             free_ns(c as *mut crate::file::nameseq);
         }
+    }
+}
+
+#[cfg(test)]
+mod make_pid_unsafe_oracle {
+    use super::{make_pid, pid_t};
+
+    /// The original c2rust body, preserved as the behavioural oracle.
+    unsafe fn make_pid_unsafe_oracle() -> pid_t {
+        libc::getpid() as pid_t
+    }
+
+    #[test]
+    fn make_pid_matches_getpid() {
+        assert_eq!(make_pid(), unsafe { make_pid_unsafe_oracle() });
+        assert!(make_pid() > 0);
     }
 }
