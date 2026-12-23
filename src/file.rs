@@ -1440,11 +1440,10 @@ fn apply_static_stem(mut d: DepNode, stem: &[u8]) -> Option<DepNode> {
     d.static_pattern = true;
     Some(d)
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn expand_deps(
+/// Second-expand the prerequisites of `f` (once per file): each dep flagged
+/// `needs_second_expansion` is expanded in `f`'s variable context and replaced
+/// by the prerequisites it expands to.
+pub fn expand_deps(
     ctx: &crate::execctx::ExecContext,
     f: FileId,
 ) -> Result<(), crate::build_result::BuildError> {
@@ -1487,10 +1486,12 @@ pub unsafe fn expand_deps(
 
         // For a static-pattern dep, rewrite every `%` token in the name to
         // `$*` so the upcoming expansion substitutes the stem.
-        let mut name_bytes = d.name.clone().into_bytes();
-        if d.static_pattern && name_bytes.contains(&b'%') {
-            name_bytes = rewrite_static_pattern_name(&name_bytes);
-        }
+        let name = d.name.as_bytes();
+        let mut name_c = if d.static_pattern && name.contains(&b'%') {
+            rewrite_static_pattern_name(name)
+        } else {
+            name.to_vec()
+        };
 
         if !initialized {
             if let Err(e) = initialize_file_variables(ctx, f, 0) {
@@ -1500,30 +1501,26 @@ pub unsafe fn expand_deps(
             }
             initialized = true;
         }
-        let stem: Option<&[u8]> = match &d.stem {
-            Some(s) => Some(s.as_bytes()),
-            None => file_stem.as_deref(),
-        };
+        let stem = d
+            .stem
+            .as_deref()
+            .map(str::as_bytes)
+            .or(file_stem.as_deref());
         set_file_variables(ctx, f, stem)?;
 
         // Second-expansion string expansion in this target's variable context,
         // via the FileId form of `expand_string_for_file`.
-        let mut name_c = name_bytes.clone();
         name_c.push(0);
         let expanded = expand_string_for_file(ctx, &name_c, f)?;
 
         let mut new = split_prereqs(ctx, &expanded)?;
         changed_dep = true;
-        if new.is_empty() {
-            continue;
-        }
-        let fstem = d.stem.clone();
-        for nd in new.iter_mut() {
-            let nm = nd.name.clone().into_bytes();
-            let fid = lookup_file(ctx, &nm).unwrap_or_else(|| enter_file(ctx, &nm));
+        for nd in &mut new {
+            let nm = nd.name.as_bytes();
+            let fid = lookup_file(ctx, nm).unwrap_or_else(|| enter_file(ctx, nm));
             nd.file = Some(fid);
-            nd.stem = fstem.clone();
-            if fstem.is_none() {
+            nd.stem.clone_from(&d.stem);
+            if d.stem.is_none() {
                 if let Some(fnode) = ctx.filenodes.get(fid) {
                     fnode.lock().expect("file node lock poisoned").is_explicit = true;
                 }
@@ -2645,6 +2642,68 @@ pub const FILE_TIMESTAMP_HI_RES: i32 = 1;
 #[cfg(test)]
 mod tests {
     use {super::*, crate::entry::initialize_stopchar_map, std::sync::Mutex};
+
+    /// `expand_deps` passes plain deps through, replaces second-expansion deps
+    /// with their resolved expansion (static-pattern `%` becomes the stem), and
+    /// latches `snapped` so a second call is a no-op.
+    #[test]
+    fn expand_deps_second_expands_flagged_deps_once() {
+        initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let fid = enter_file(&ctx, b"ed-target.o");
+        let node = ctx.filenodes.get(fid).expect("entered file exists");
+        {
+            let mut n = node.lock().expect("file node lock poisoned");
+            n.deps = vec![
+                DepNode {
+                    name: "plain.c".to_string(),
+                    ..Default::default()
+                },
+                DepNode {
+                    name: "%.c".to_string(),
+                    stem: Some("ed".to_string()),
+                    static_pattern: true,
+                    needs_second_expansion: true,
+                    ..Default::default()
+                },
+                DepNode {
+                    name: "one.h two.h".to_string(),
+                    needs_second_expansion: true,
+                    ..Default::default()
+                },
+            ];
+        }
+        expand_deps(&ctx, fid).expect("expansion succeeds");
+        let names = |ctx: &crate::execctx::ExecContext| -> Vec<(String, Option<String>, bool)> {
+            let n = ctx.filenodes.get(fid).unwrap().lock().unwrap().clone();
+            n.deps
+                .iter()
+                .map(|d| (d.name.clone(), d.stem.clone(), d.file.is_some()))
+                .collect()
+        };
+        let after = names(&ctx);
+        assert_eq!(
+            after,
+            vec![
+                ("plain.c".to_string(), None, false),
+                ("ed.c".to_string(), Some("ed".to_string()), true),
+                ("one.h".to_string(), None, true),
+                ("two.h".to_string(), None, true),
+            ]
+        );
+        assert!(node.lock().unwrap().snapped);
+        let one = lookup_file(&ctx, b"one.h").expect("one.h entered");
+        assert!(ctx.filenodes.get(one).unwrap().lock().unwrap().is_explicit);
+
+        // Already snapped: a second call leaves the deps untouched.
+        node.lock().unwrap().deps[0].needs_second_expansion = true;
+        expand_deps(&ctx, fid).expect("no-op");
+        assert_eq!(names(&ctx), after);
+
+        // Unknown file id: nothing to do.
+        let empty = crate::execctx::ExecContext::default();
+        expand_deps(&empty, fid).expect("unknown id is a no-op");
+    }
 
     /// `print_file` adopts a recipe's non-default `.RECIPEPREFIX` into the
     /// `cmd_prefix` option (as the C `print_file` did) and ignores unknown ids.
