@@ -166,20 +166,32 @@ fn make_job_rfd() -> i32 {
 }
 
 /// Retry-on-EINTR wrapper around `fcntl(fd, cmd)`.
-unsafe fn fcntl_retry(fd: i32, cmd: i32) -> i32 {
+///
+/// Only used with the integer-only commands `F_GETFD`/`F_GETFL`, which
+/// read no memory, so any `fd` (even a closed one) is memory-safe: a bad
+/// descriptor just yields `-1`/`EBADF`.
+fn fcntl_retry(fd: i32, cmd: i32) -> i32 {
     loop {
-        let r = fcntl(fd, cmd);
-        if !(r == -1 && *__errno_location() == EINTR) {
+        // SAFETY: `cmd` is an integer-only fcntl command (`F_GETFD`/`F_GETFL`)
+        // that takes no pointer argument and touches no caller memory.
+        let r = unsafe { fcntl(fd, cmd) };
+        if !(r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(EINTR)) {
             return r;
         }
     }
 }
 
 /// Retry-on-EINTR wrapper around `fcntl(fd, cmd, arg)`.
-unsafe fn fcntl_set_retry(fd: i32, cmd: i32, arg: i32) -> i32 {
+///
+/// Only used with the integer-argument commands `F_SETFD`/`F_SETFL`, which
+/// read no memory, so any `fd` is memory-safe: a bad descriptor just
+/// yields `-1`/`EBADF`.
+fn fcntl_set_retry(fd: i32, cmd: i32, arg: i32) -> i32 {
     loop {
-        let r = fcntl(fd, cmd, arg);
-        if !(r == -1 && *__errno_location() == EINTR) {
+        // SAFETY: `cmd` is an integer-argument fcntl command
+        // (`F_SETFD`/`F_SETFL`); `arg` is a plain flag word, not a pointer.
+        let r = unsafe { fcntl(fd, cmd, arg) };
+        if !(r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(EINTR)) {
             return r;
         }
     }
@@ -656,11 +668,8 @@ pub unsafe fn jobserver_acquire_all(ctx: &crate::execctx::ExecContext) -> u32 {
 }
 
 /// Re-share the pipe fds with a recursive child (fifo jobservers pass the
-/// path instead).
-///
-/// # Safety
-/// Must run single-threaded around fork/exec.
-pub unsafe fn jobserver_pre_child(ctx: &crate::execctx::ExecContext, recursive: i32) {
+/// path instead). Meant to run single-threaded around fork/exec.
+pub fn jobserver_pre_child(ctx: &crate::execctx::ExecContext, recursive: i32) {
     if recursive != 0 && js_type_get(ctx) == JsType::Pipe {
         let fds = ctx.job_fds.0.get();
         fd_inherit(fds[0]);
@@ -669,10 +678,7 @@ pub unsafe fn jobserver_pre_child(ctx: &crate::execctx::ExecContext, recursive: 
 }
 
 /// Undo [`jobserver_pre_child`].
-///
-/// # Safety
-/// Must run single-threaded around fork/exec.
-pub unsafe fn jobserver_post_child(ctx: &crate::execctx::ExecContext, recursive: i32) {
+pub fn jobserver_post_child(ctx: &crate::execctx::ExecContext, recursive: i32) {
     if recursive != 0 && js_type_get(ctx) == JsType::Pipe {
         let fds = ctx.job_fds.0.get();
         fd_noinherit(fds[0]);
@@ -1022,22 +1028,16 @@ pub unsafe fn get_bad_stdin(ctx: &crate::execctx::ExecContext) -> i32 {
     }
 }
 
-/// Clear `FD_CLOEXEC` on `fd`.
-///
-/// # Safety
-/// `fd` must be an open descriptor.
-pub unsafe fn fd_inherit(fd: i32) {
+/// Clear `FD_CLOEXEC` on `fd` (a no-op if `fd` is not open).
+pub fn fd_inherit(fd: i32) {
     let flags = fcntl_retry(fd, F_GETFD);
     if flags >= 0 {
         fcntl_set_retry(fd, F_SETFD, flags & !FD_CLOEXEC);
     }
 }
 
-/// Set `FD_CLOEXEC` on `fd`.
-///
-/// # Safety
-/// `fd` must be an open descriptor.
-pub unsafe fn fd_noinherit(fd: i32) {
+/// Set `FD_CLOEXEC` on `fd` (a no-op if `fd` is not open).
+pub fn fd_noinherit(fd: i32) {
     let flags = fcntl_retry(fd, F_GETFD);
     if flags >= 0 {
         fcntl_set_retry(fd, F_SETFD, flags | FD_CLOEXEC);
@@ -1055,7 +1055,7 @@ pub unsafe fn fd_set_append(fd: i32) -> i32 {
     // Only a regular file can meaningfully be put in append mode; a pipe or
     // terminal is left as it is.
     if crate::fs::metadata_of_fd(fd).is_ok_and(|m| m.is_file()) {
-        flags = fcntl(fd, F_GETFL, 0);
+        flags = fcntl_retry(fd, F_GETFL);
         if flags >= 0 {
             fcntl_set_retry(fd, F_SETFL, flags | O_APPEND);
         }
@@ -1063,12 +1063,9 @@ pub unsafe fn fd_set_append(fd: i32) -> i32 {
     flags
 }
 
-/// Restore the flags saved by [`fd_set_append`].
-///
-/// # Safety
-/// `fd` must be an open descriptor; `flags` must come from
-/// [`fd_set_append`].
-pub unsafe fn fd_reset_append(fd: i32, flags: i32) {
+/// Restore the flags saved by [`fd_set_append`] (`flags` should come from
+/// it; a negative value means nothing was changed and is ignored).
+pub fn fd_reset_append(fd: i32, flags: i32) {
     if flags >= 0 {
         fcntl_set_retry(fd, F_SETFL, flags);
     }
@@ -1170,6 +1167,83 @@ mod tests {
     use super::*;
     use crate::output::{INTSTR_LENGTH, error};
     use libc::{O_RDONLY, O_RDWR, perror, sscanf, strncmp};
+
+    /// The c2rust `fcntl_retry`, kept verbatim as a differential oracle.
+    unsafe fn fcntl_retry_unsafe_oracle(fd: i32, cmd: i32) -> i32 {
+        loop {
+            let r = fcntl(fd, cmd);
+            if !(r == -1 && *__errno_location() == EINTR) {
+                return r;
+            }
+        }
+    }
+
+    /// The c2rust `fcntl_set_retry`, kept verbatim as a differential oracle.
+    unsafe fn fcntl_set_retry_unsafe_oracle(fd: i32, cmd: i32, arg: i32) -> i32 {
+        loop {
+            let r = fcntl(fd, cmd, arg);
+            if !(r == -1 && *__errno_location() == EINTR) {
+                return r;
+            }
+        }
+    }
+
+    /// The safe `fcntl_retry`/`fcntl_set_retry` agree with the c2rust
+    /// originals on return value and resulting fd state, for open and
+    /// closed descriptors alike.
+    #[test]
+    fn fcntl_retry_wrappers_match_unsafe_oracle() {
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let fd = fds[0];
+
+        for &(cmd, arg) in &[
+            (F_SETFD, FD_CLOEXEC),
+            (F_SETFD, 0),
+            (F_SETFL, O_NONBLOCK),
+            (F_SETFL, 0),
+        ] {
+            let get = if cmd == F_SETFD { F_GETFD } else { F_GETFL };
+            let new = fcntl_set_retry(fd, cmd, arg);
+            let after_new = fcntl_retry(fd, get);
+            let old = unsafe { fcntl_set_retry_unsafe_oracle(fd, cmd, arg) };
+            let after_old = unsafe { fcntl_retry_unsafe_oracle(fd, get) };
+            assert_eq!(new, old);
+            assert_eq!(after_new, after_old);
+        }
+
+        // An invalid descriptor fails identically (-1, no retry loop).
+        assert_eq!(fcntl_retry(-1, F_GETFD), unsafe {
+            fcntl_retry_unsafe_oracle(-1, F_GETFD)
+        });
+        assert_eq!(fcntl_set_retry(-1, F_SETFD, FD_CLOEXEC), unsafe {
+            fcntl_set_retry_unsafe_oracle(-1, F_SETFD, FD_CLOEXEC)
+        });
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+        }
+    }
+
+    /// `fd_reset_append` restores saved flags and ignores the `-1`
+    /// "nothing changed" sentinel.
+    #[test]
+    fn fd_reset_append_restores_flags_and_ignores_sentinel() {
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let fd = fds[1];
+        let orig = fcntl_retry(fd, F_GETFL);
+        assert!(orig >= 0);
+        assert!(fcntl_set_retry(fd, F_SETFL, orig | O_NONBLOCK) >= 0);
+        fd_reset_append(fd, -1);
+        assert_ne!(fcntl_retry(fd, F_GETFL) & O_NONBLOCK, 0, "-1 is a no-op");
+        fd_reset_append(fd, orig);
+        assert_eq!(fcntl_retry(fd, F_GETFL), orig);
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+        }
+    }
 
     /// The c2rust `osync_release`, kept verbatim as a differential oracle.
     unsafe fn osync_release_unsafe_oracle(ctx: &crate::execctx::ExecContext) {
@@ -1695,30 +1769,28 @@ mod tests {
         let mut fds = [-1i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         ctx.job_fds.0.set(fds);
-        unsafe {
-            fd_noinherit(fds[0]);
-            fd_noinherit(fds[1]);
-        }
-        let cloexec = |fd: i32| unsafe { fcntl_retry(fd, F_GETFD) } & FD_CLOEXEC;
+        fd_noinherit(fds[0]);
+        fd_noinherit(fds[1]);
+        let cloexec = |fd: i32| fcntl_retry(fd, F_GETFD) & FD_CLOEXEC;
 
         // recursive == 0: no-op regardless of style.
         js_type_set(&ctx, JsType::Pipe);
-        unsafe { jobserver_pre_child(&ctx, 0) };
+        jobserver_pre_child(&ctx, 0);
         assert_eq!(cloexec(fds[0]), FD_CLOEXEC, "non-recursive is a no-op");
 
         // recursive != 0 but fifo-style: no-op.
         js_type_set(&ctx, JsType::Fifo);
-        unsafe { jobserver_pre_child(&ctx, 1) };
+        jobserver_pre_child(&ctx, 1);
         assert_eq!(cloexec(fds[0]), FD_CLOEXEC, "fifo style is a no-op");
 
         // recursive != 0 and pipe-style: actually clears FD_CLOEXEC.
         js_type_set(&ctx, JsType::Pipe);
-        unsafe { jobserver_pre_child(&ctx, 1) };
+        jobserver_pre_child(&ctx, 1);
         assert_eq!(cloexec(fds[0]), 0, "pre_child inherits both fds");
         assert_eq!(cloexec(fds[1]), 0, "pre_child inherits both fds");
 
         // jobserver_post_child undoes it under the same conditions.
-        unsafe { jobserver_post_child(&ctx, 1) };
+        jobserver_post_child(&ctx, 1);
         assert_eq!(cloexec(fds[0]), FD_CLOEXEC, "post_child restores cloexec");
         assert_eq!(cloexec(fds[1]), FD_CLOEXEC, "post_child restores cloexec");
 
