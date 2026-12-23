@@ -768,29 +768,22 @@ pub fn expand_string_for_file(
     string: &[u8],
     file: crate::file::FileId,
 ) -> Result<Vec<u8>, crate::build_result::BuildError> {
-    // SAFETY: the inner expander remains the c2rust pointer machinery; we feed
-    // it a NUL-terminated buffer and a freshly-built per-file scope, then read
-    // the NUL-terminated result back into an owned Vec.
+    let mut savev = ::core::ptr::null_mut::<variable_set_list>();
+    let mut savef = ::core::ptr::null::<Floc>();
+    let source = string.as_ptr().cast::<::core::ffi::c_char>();
+    // SAFETY: `source` is NUL-terminated (callers push the terminator), the
+    // save slots are live locals, and `cur`/`savev`/`savef` are exactly what
+    // the install handed out. The global-context allocating expander sets the
+    // caller's variable buffer aside and swaps it back on both paths; its
+    // result is a fresh `malloc`ed string (or the error), owned here.
     unsafe {
-        let mut savev: *mut variable_set_list = ::core::ptr::null_mut::<variable_set_list>();
-        let mut savef: *const Floc = ::core::ptr::null::<Floc>();
         crate::variable::install_file_context_id(ctx, file, &raw mut savev, &raw mut savef)?;
         let cur = ctx.variable_globals.current_variable_set_list.get();
-        let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-        let mut olen: size_t = 0;
-        install_variable_buffer(ctx, &raw mut obuf, &raw mut olen);
-        // Held rather than `?`-ed so the variable buffer is swapped back and
-        // the file context restored before the error leaves this frame (the
-        // cleanup-paths contract from #561).
-        let expanded = expand_string_buf(
-            ctx,
-            ::core::ptr::null_mut::<::core::ffi::c_char>(),
-            string.as_ptr() as *const ::core::ffi::c_char,
-            SIZE_MAX,
-        );
-        let result = swap_variable_buffer(ctx, obuf, olen);
+        // Held rather than `?`-ed so the file context is restored before the
+        // error leaves this frame (the cleanup-paths contract from #561).
+        let expanded = allocated_expand_string_for_file(ctx, source, ::core::ptr::null_mut());
         crate::variable::restore_file_context_id(ctx, cur, savev, savef);
-        claim_expansion(expanded.map(|_| ()), result).map(|p| owned_nul_bytes(p))
+        expanded.map(|p| owned_nul_bytes(p))
     }
 }
 /// Expand `string` (in `file`'s variable context, or the global one when
@@ -2094,6 +2087,97 @@ mod expander_cleanup_path_tests {
             expand_string_for_file(&ctx, b"plain\0", f).expect("well-formed"),
             b"plain\0".to_vec()
         );
+    }
+
+    /// The pre-cleanup body of `expand_string_for_file`, kept verbatim as a
+    /// differential oracle for the version that delegates the buffer swap to
+    /// `allocated_expand_string_for_file`.
+    fn expand_string_for_file_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        string: &[u8],
+        file: crate::file::FileId,
+    ) -> Result<Vec<u8>, BuildError> {
+        use super::{
+            Floc, SIZE_MAX, claim_expansion, expand_string_buf, owned_nul_bytes,
+            swap_variable_buffer, variable_set_list,
+        };
+        // SAFETY: as in the pre-cleanup original.
+        unsafe {
+            let mut savev: *mut variable_set_list = ::core::ptr::null_mut::<variable_set_list>();
+            let mut savef: *const Floc = ::core::ptr::null::<Floc>();
+            crate::variable::install_file_context_id(ctx, file, &raw mut savev, &raw mut savef)?;
+            let cur = ctx.variable_globals.current_variable_set_list.get();
+            let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
+            let mut olen: size_t = 0;
+            install_variable_buffer(ctx, &raw mut obuf, &raw mut olen);
+            let expanded = expand_string_buf(
+                ctx,
+                ::core::ptr::null_mut::<::core::ffi::c_char>(),
+                string.as_ptr() as *const ::core::ffi::c_char,
+                SIZE_MAX,
+            );
+            let result = swap_variable_buffer(ctx, obuf, olen);
+            crate::variable::restore_file_context_id(ctx, cur, savev, savef);
+            claim_expansion(expanded.map(|_| ()), result).map(|p| owned_nul_bytes(p))
+        }
+    }
+
+    /// The rewrite and the preserved original agree on output, on rejection,
+    /// and on leaving both the file scope and the caller's variable buffer as
+    /// they found them.
+    #[test]
+    fn file_scoped_expansion_matches_unsafe_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ctx = fresh_ctx();
+        let f = crate::file::enter_file(&ctx, b"expander_oracle_probe");
+        // SAFETY: NUL-terminated sources; fresh context.
+        unsafe {
+            let name = CString::new("ORACLE_VAR").unwrap();
+            let value = CString::new("value $@").unwrap();
+            crate::variable::define_variable_in_set(
+                &ctx,
+                name.as_ptr(),
+                name.as_bytes().len(),
+                value.as_ptr(),
+                crate::variable::o_file,
+                1,
+                (*ctx.variable_globals.current_variable_set_list.get()).set,
+                ::core::ptr::null(),
+            ).expect("define ORACLE_VAR");
+        }
+        let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut();
+        let mut olen: size_t = 0;
+        // SAFETY: the out-params are live locals.
+        unsafe { install_variable_buffer(&ctx, &raw mut obuf, &raw mut olen) };
+        let outer = ctx.variable_buffer.ptr();
+        let before = ctx.variable_globals.current_variable_set_list.get();
+        for src in [
+            "",
+            "plain",
+            "$(ORACLE_VAR)",
+            "a $@ b",
+            "$(subst a,b,aaa)",
+            BAD,
+            "$(word 1) x",
+        ] {
+            let mut s = src.as_bytes().to_vec();
+            s.push(0);
+            let new = expand_string_for_file(&ctx, &s, f);
+            let old = expand_string_for_file_unsafe_oracle(&ctx, &s, f);
+            match (new, old) {
+                (Ok(n), Ok(o)) => assert_eq!(n, o, "`{src}`"),
+                (Err(BuildError::Failure), Err(BuildError::Failure)) => {}
+                (n, o) => panic!("`{src}` diverged: {n:?} vs {o:?}"),
+            }
+            assert_eq!(ctx.variable_buffer.ptr(), outer, "`{src}`: buffer");
+            assert_eq!(
+                ctx.variable_globals.current_variable_set_list.get(),
+                before,
+                "`{src}`: scope"
+            );
+        }
     }
 }
 
