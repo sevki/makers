@@ -1584,7 +1584,7 @@ mod stopchar_map_oracle {
         assert_eq!(*stopchar_map(), build_stopchar_map());
     }
 }
-/// The diagnostic `close_stdout` prints, NUL-terminated, or `None` when
+/// The diagnostic `close_stdout` prints, or `None` when
 /// stdout is healthy. An error first discovered by the final flush gets the
 /// strerror form (falling back to `EIO` when it carries no OS code); one
 /// already recorded during the run (`stdout_failed`) gets the plain form.
@@ -1598,12 +1598,13 @@ fn close_stdout_message(stdout_failed: bool, flush_err: Option<std::io::Error>) 
         None if stdout_failed => msg.extend_from_slice(b"write error: stdout\n"),
         None => return None,
     }
-    msg.push(0);
     Some(msg)
 }
 
 /// `atexit` handler: report a stdout write failure and exit with
 /// `MAKE_TROUBLE`.
+///
+/// Registered with `atexit` in `main_0`, so it must be a C-ABI function.
 pub extern "C" fn close_stdout() {
     // The libc pattern was sticky-`ferror` + `fclose`; every make writer now
     // goes through Rust stdout, whose write failures land in the sticky
@@ -1619,8 +1620,7 @@ pub extern "C" fn close_stdout() {
     // `ExecContext` and there is deliberately no global to read it from, so
     // a default ctx yields the bare diagnostic (no `make[N]:` prefix).
     let ctx = crate::execctx::ExecContext::default();
-    // SAFETY: `msg` is a live, NUL-terminated buffer for the whole call.
-    unsafe { crate::output::outputs(&ctx, 1, msg.as_ptr().cast()) };
+    crate::output::msg::write_line(&ctx, msg, true);
     // SAFETY: `exit` from an `atexit` handler matches the original C behaviour;
     // `std::process::exit` here aborts (it re-enters Rust's own exit machinery).
     unsafe { libc::exit(MAKE_TROUBLE) }
@@ -8356,6 +8356,12 @@ mod close_stdout_tests {
                 // SAFETY: the oracle only calls `strerror` and reads its
                 // static NUL-terminated result.
                 let want = unsafe { close_stdout_message_unsafe_oracle(prev_fail, mk()) };
+                // The oracle NUL-terminates for `outputs`; `write_line` now
+                // appends that NUL itself.
+                let want = want.map(|mut v| {
+                    assert_eq!(v.pop(), Some(0));
+                    v
+                });
                 assert_eq!(close_stdout_message(prev_fail != 0, mk()), want);
             }
         }
@@ -8366,12 +8372,12 @@ mod close_stdout_tests {
         assert_eq!(close_stdout_message(false, None), None);
         assert_eq!(
             close_stdout_message(true, None).as_deref(),
-            Some(&b"write error: stdout\n\0"[..])
+            Some(&b"write error: stdout\n"[..])
         );
         let custom = Some(std::io::Error::from(std::io::ErrorKind::WriteZero));
         assert_eq!(
             close_stdout_message(true, custom).as_deref(),
-            Some(&b"write error: stdout: Input/output error\n\0"[..])
+            Some(&b"write error: stdout: Input/output error\n"[..])
         );
     }
 }

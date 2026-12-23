@@ -997,8 +997,10 @@ pub mod msg {
         }
     }
 
-    fn write_line(ctx: &ExecContext, line: String, is_err: bool) {
-        let mut bytes = line.into_bytes();
+    /// Write an already-formatted `line` (no NUL) to stdout or stderr through
+    /// `outputs`, with no prefix added.
+    pub(crate) fn write_line(ctx: &ExecContext, line: impl Into<Vec<u8>>, is_err: bool) {
+        let mut bytes = line.into();
         bytes.push(0);
         // SAFETY: `outputs` reads up to the trailing NUL we just appended.
         unsafe {
