@@ -569,16 +569,15 @@ pub unsafe fn output_start(ctx: &ExecContext) {
 /// # Safety
 /// `msg` must be null or a valid NUL-terminated string.
 pub unsafe fn outputs(ctx: &ExecContext, is_err: i32, msg: *const ::core::ffi::c_char) {
-    if msg.is_null() || *msg as i32 == 0 {
+    if msg.is_null() {
+        return;
+    }
+    let msg = ::core::ffi::CStr::from_ptr(msg);
+    if msg.is_empty() {
         return;
     }
     output_start(ctx);
-    _outputs(
-        ctx,
-        output_context().as_mut(),
-        is_err != 0,
-        ::core::ffi::CStr::from_ptr(msg),
-    );
+    _outputs(ctx, output_context().as_mut(), is_err != 0, msg);
 }
 // The former shared, growing printer buffer (`static mut fmtbuf` and its
 // `get_buffer` accessor) is gone: each printer builds its line in an owned
@@ -796,7 +795,7 @@ pub unsafe fn message(
     vformat_into(&mut out, fmt, args);
     out.push(b'\n');
     out.push(0);
-    outputs(ctx, 0, out.as_ptr() as *const ::core::ffi::c_char);
+    outputs(ctx, 0, out.as_ptr().cast());
 }
 
 /// printf-subset error to stderr with a file:line or program prefix.
@@ -992,11 +991,7 @@ pub mod msg {
         bytes.push(0);
         // SAFETY: `outputs` reads up to the trailing NUL we just appended.
         unsafe {
-            outputs(
-                ctx,
-                if is_err { 1 } else { 0 },
-                bytes.as_ptr() as *const ::core::ffi::c_char,
-            );
+            outputs(ctx, i32::from(is_err), bytes.as_ptr().cast());
         }
     }
 
@@ -1541,6 +1536,70 @@ mod outputs_tests {
             super::outputs(&ctx, 0, ::core::ptr::null());
             super::outputs(&ctx, 0, c"".as_ptr());
         }
+    }
+
+    /// The pre-cleanup `outputs` body, kept verbatim as a differential oracle.
+    unsafe fn outputs_entry_unsafe_oracle(
+        ctx: &ExecContext,
+        is_err: i32,
+        msg: *const ::core::ffi::c_char,
+    ) {
+        use super::{output_context, output_start};
+        if msg.is_null() || *msg as i32 == 0 {
+            return;
+        }
+        output_start(ctx);
+        _outputs(
+            ctx,
+            output_context().as_mut(),
+            is_err != 0,
+            ::core::ffi::CStr::from_ptr(msg),
+        );
+    }
+
+    /// `outputs` and its preserved oracle agree on every guard case: both
+    /// skip null and empty messages, and both route a non-empty one to the
+    /// active sync descriptor for the selected stream.
+    #[test]
+    fn outputs_matches_entry_unsafe_oracle() {
+        type Entry = unsafe fn(&ExecContext, i32, *const ::core::ffi::c_char);
+        let ctx = crate::entry::install_default_exec_context_for_test();
+        let msgs: [*const ::core::ffi::c_char; 4] = [
+            ::core::ptr::null(),
+            c"".as_ptr(),
+            c"x\n".as_ptr(),
+            c"line one\nline two\n".as_ptr(),
+        ];
+        let run = |f: Entry, tag: &str, is_err: i32, msg| {
+            let out_path = temp_path(&format!("{tag}o"));
+            let err_path = temp_path(&format!("{tag}e"));
+            let mut o = unsafe { sync_output(open_temp_fd(&out_path), open_temp_fd(&err_path)) };
+            let prev = super::output_context();
+            super::set_output_context(&raw mut o);
+            unsafe { f(ctx, is_err, msg) };
+            super::set_output_context(prev);
+            unsafe {
+                libc::close(o.out);
+                libc::close(o.err);
+            }
+            let got = (read_all(&out_path), read_all(&err_path));
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
+            got
+        };
+        for msg in msgs {
+            for is_err in [0, 1] {
+                assert_eq!(
+                    run(super::outputs, "eos", is_err, msg),
+                    run(outputs_entry_unsafe_oracle, "eoo", is_err, msg),
+                );
+            }
+        }
+        assert_eq!(
+            run(super::outputs, "eon", 1, c"x\n".as_ptr()),
+            (String::new(), "x\n".to_string()),
+            "a non-empty message reaches the selected sync descriptor"
+        );
     }
 
     /// The sticky stdout errno keeps the first recorded error, like libc's
