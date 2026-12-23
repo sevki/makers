@@ -2905,8 +2905,8 @@ unsafe fn set_env_override(item: *const ::core::ffi::c_void, arg: *mut ::core::f
 /// translation; all pointer arguments must be valid for the call.
 pub unsafe fn reset_env_override(ctx: &crate::execctx::ExecContext) {
     hash_map_arg(
-        &raw mut (*ctx.variable_globals.global_variable_set.as_ptr()).table,
-        Some(set_env_override),
+        &mut (*ctx.variable_globals.global_variable_set.as_ptr()).table,
+        set_env_override,
         ctx as *const crate::execctx::ExecContext as *mut ::core::ffi::c_void,
     );
 }
@@ -3017,10 +3017,10 @@ unsafe fn print_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi
 /// `set` must point at a live, initialised [`variable_set`] whose table
 /// holds valid `variable` records.
 unsafe fn print_variable_set(set: *mut variable_set) {
-    let table = &raw mut (*set).table;
-    hash_map_arg(table, Some(print_variable), c"".as_ptr().cast_mut().cast());
+    let table = &mut (*set).table;
+    hash_map_arg(table, print_variable, c"".as_ptr().cast_mut().cast());
     crate::output::trace_out(b"# variable set hash-table stats:\n# ");
-    hash_print_stats(&*table);
+    hash_print_stats(table);
     crate::output::trace_out(b"\n");
 }
 /// # Safety
