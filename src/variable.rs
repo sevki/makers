@@ -3045,7 +3045,7 @@ unsafe fn print_variable_set(set: *mut variable_set) {
     let table = &raw mut (*set).table;
     hash_map_arg(table, Some(print_variable), c"".as_ptr().cast_mut().cast());
     crate::output::trace_out(b"# variable set hash-table stats:\n# ");
-    hash_print_stats(table);
+    hash_print_stats(&*table);
     crate::output::trace_out(b"\n");
 }
 /// # Safety

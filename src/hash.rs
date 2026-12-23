@@ -428,17 +428,15 @@ fn hash_stats_string(
 }
 
 /// Print load/rehash/collision statistics to stdout (used by `make -p`);
-/// the caller supplies surrounding prefix/newline bytes.
-///
-/// # Safety
-/// `ht` must be initialized.
-pub unsafe fn hash_print_stats(ht: *mut HashTable) {
+/// the caller supplies surrounding prefix/newline bytes. Only the counters
+/// are read; the item vector is never touched.
+pub fn hash_print_stats(ht: &HashTable) {
     let stats = hash_stats_string(
-        (*ht).ht_fill,
-        (*ht).ht_size,
-        (*ht).ht_rehashes,
-        (*ht).ht_collisions,
-        (*ht).ht_lookups,
+        ht.ht_fill,
+        ht.ht_size,
+        ht.ht_rehashes,
+        ht.ht_collisions,
+        ht.ht_lookups,
     );
     crate::output::trace_out(stats.as_bytes());
 }
@@ -634,14 +632,38 @@ mod tests {
         );
     }
 
+    /// The pre-cleanup `hash_print_stats`, kept verbatim as a differential oracle.
+    unsafe fn hash_print_stats_unsafe_oracle(ht: *mut HashTable) {
+        let stats = hash_stats_string(
+            (*ht).ht_fill,
+            (*ht).ht_size,
+            (*ht).ht_rehashes,
+            (*ht).ht_collisions,
+            (*ht).ht_lookups,
+        );
+        crate::output::trace_out(stats.as_bytes());
+    }
+
     #[test]
     fn hash_print_stats_reads_the_table_counters() {
-        // Exercise the unsafe wrapper over a real table: it must read the
-        // counters without touching the item vector.
+        // Drive the safe version and the preserved unsafe one over the same
+        // real table: both read only the counters, never the item vector.
         unsafe {
             let mut ht: HashTable = ::core::mem::zeroed();
             hash_init(&raw mut ht, 4, None, None, None);
-            hash_print_stats(&raw mut ht);
+            ht.ht_fill = 3;
+            ht.ht_rehashes = 2;
+            ht.ht_collisions = 5;
+            ht.ht_lookups = 9;
+            let before = (ht.ht_fill, ht.ht_size, ht.ht_lookups, ht.ht_vec);
+            hash_print_stats(&ht);
+            hash_print_stats_unsafe_oracle(&raw mut ht);
+            assert_eq!(before, (ht.ht_fill, ht.ht_size, ht.ht_lookups, ht.ht_vec));
+            assert_eq!(
+                hash_stats_string(ht.ht_fill, ht.ht_size, 2, 5, 9),
+                "Load=3/8=38%, Rehash=2, Collisions=5/9=56%"
+            );
+            ht.ht_fill = 0;
             hash_free(&mut ht, false);
         }
     }
