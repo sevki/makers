@@ -2153,41 +2153,40 @@ fn func_word(
     argv: *mut *mut ::core::ffi::c_char,
     _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    // SAFETY: `argv[0]`/`argv[1]` are NUL-terminated C strings from the
-    // dispatcher; `parse_numeric`/`fatal` are the c2rust FFI-edge helpers.
-    let i = unsafe {
-        parse_numeric_err(
-            ctx,
-            ::core::ffi::CStr::from_ptr(*argv.offset(0_i32 as isize)),
-            c"invalid first argument to 'word' function",
-        )
-    }?;
+    use ::core::ffi::CStr;
+
+    // SAFETY: the dispatcher passes an `argv` of at least `maximum_args`
+    // NUL-terminated C strings (`word` has min = max = 2), so `argv[0..2]`
+    // are valid for the duration of this call.
+    let (index, list) = unsafe {
+        let args = ::core::slice::from_raw_parts(argv.cast_const(), 2);
+        (CStr::from_ptr(args[0]), CStr::from_ptr(args[1]))
+    };
+    // SAFETY: `index` and the message are valid `CStr`s that
+    // `parse_numeric_err` only reads.
+    let i = unsafe { parse_numeric_err(ctx, index, c"invalid first argument to 'word' function") }?;
     if i < 1 {
-        unsafe {
-            return Err(fatal_err(
+        // SAFETY: the format string is a NUL-terminated literal with no
+        // conversion specifiers, so the empty argument list matches it.
+        return Err(unsafe {
+            fatal_err(
                 ctx,
                 ctx.expanding_var_floc(),
                 0,
                 c"first argument to 'word' function must be greater than 0".as_ptr(),
                 &[],
-            ));
-        }
+            )
+        });
     }
-    let bytes = unsafe { ::core::ffi::CStr::from_ptr(*argv.offset(1_i32 as isize)).to_bytes() };
     // `i >= 1` here; an index too large for `usize` (only reachable on 32-bit
     // targets) scans past the end and yields the empty string, as in C make.
-    if let Some(w) = usize::try_from(i - 1)
+    let word = usize::try_from(i - 1)
         .ok()
-        .and_then(|n| tokens(bytes).nth(n))
-    {
-        o = unsafe {
-            variable_buffer_output(
-                ctx,
-                o,
-                w.as_ptr() as *const ::core::ffi::c_char,
-                w.len() as size_t,
-            )
-        };
+        .and_then(|n| tokens(list.to_bytes()).nth(n));
+    if let Some(w) = word {
+        // SAFETY: `o` is the caller's variable-buffer output cursor and `w`
+        // is a valid byte slice of the given length.
+        o = unsafe { variable_buffer_output(ctx, o, w.as_ptr().cast(), w.len()) };
     }
     Ok(o)
 }
