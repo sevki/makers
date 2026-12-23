@@ -2756,20 +2756,17 @@ pub unsafe fn check_specials(
     }
     Ok(())
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn check_special_file(
-    ctx: &crate::execctx::ExecContext,
-    file: FileId,
-    flocp: *const Floc,
-) {
+/// Check a just-recorded target for special-target misuse. Currently only
+/// `.WAIT` is checked: it should have neither prerequisites nor a recipe.
+/// Each warning is printed at most once per run (`wpre_warned` /
+/// `wcmd_warned` on the context replace the C function-local statics).
+pub fn check_special_file(ctx: &crate::execctx::ExecContext, file: FileId, loc: Option<&Floc>) {
+    use std::sync::atomic::Ordering;
+
+    let Some(node) = ctx.filenodes.get(file) else {
+        return;
+    };
     let (is_wait, has_deps, has_recipe) = {
-        let node = match ctx.filenodes.get(file) {
-            Some(n) => n,
-            None => return,
-        };
         let n = node.lock().expect("file node lock poisoned");
         (
             crate::parser::is_wait_token(&n.name),
@@ -2777,28 +2774,14 @@ pub unsafe fn check_special_file(
             n.recipe.is_some(),
         )
     };
-    if is_wait {
-        use std::sync::atomic::Ordering;
-        if !ctx.wpre_warned.0.load(Ordering::Relaxed) && has_deps {
-            error(
-                ctx,
-                flocp,
-                0,
-                b".WAIT should not have prerequisites\0" as *const u8 as *const ::core::ffi::c_char,
-                &[],
-            );
-            ctx.wpre_warned.0.store(true, Ordering::Relaxed);
-        }
-        if !ctx.wcmd_warned.0.load(Ordering::Relaxed) && has_recipe {
-            error(
-                ctx,
-                flocp,
-                0,
-                b".WAIT should not have commands\0" as *const u8 as *const ::core::ffi::c_char,
-                &[],
-            );
-            ctx.wcmd_warned.0.store(true, Ordering::Relaxed);
-        }
+    if !is_wait {
+        return;
+    }
+    if has_deps && !ctx.wpre_warned.0.swap(true, Ordering::Relaxed) {
+        crate::output::msg::error(ctx, loc, ".WAIT should not have prerequisites");
+    }
+    if has_recipe && !ctx.wcmd_warned.0.swap(true, Ordering::Relaxed) {
+        crate::output::msg::error(ctx, loc, ".WAIT should not have commands");
     }
 }
 /// Parse a prerequisite string into an owned `Vec<DepNode>` — the pointer-free
@@ -3318,7 +3301,7 @@ unsafe fn record_files(
                 deps_slot.append(&mut this);
             }
         }
-        check_special_file(ctx, f, flocp);
+        check_special_file(ctx, f, flocp.as_ref());
 
         if is_last {
             break;
@@ -5051,5 +5034,104 @@ mod eval_buffer_unsafe_oracle {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod check_special_file_unsafe_oracle {
+    //! `check_special_file` against its preserved c2rust form: both must set
+    //! the one-shot `.WAIT` warning flags under exactly the same conditions.
+
+    use super::*;
+
+    /// The pre-cleanup c2rust implementation, kept verbatim as an oracle.
+    unsafe fn check_special_file_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        file: FileId,
+        flocp: *const Floc,
+    ) {
+        let (is_wait, has_deps, has_recipe) = {
+            let node = match ctx.filenodes.get(file) {
+                Some(n) => n,
+                None => return,
+            };
+            let n = node.lock().expect("file node lock poisoned");
+            (
+                crate::parser::is_wait_token(&n.name),
+                !n.deps.is_empty(),
+                n.recipe.is_some(),
+            )
+        };
+        if is_wait {
+            use std::sync::atomic::Ordering;
+            if !ctx.wpre_warned.0.load(Ordering::Relaxed) && has_deps {
+                error(
+                    ctx,
+                    flocp,
+                    0,
+                    b".WAIT should not have prerequisites\0"
+                        as *const u8 as *const ::core::ffi::c_char,
+                    &[],
+                );
+                ctx.wpre_warned.0.store(true, Ordering::Relaxed);
+            }
+            if !ctx.wcmd_warned.0.load(Ordering::Relaxed) && has_recipe {
+                error(
+                    ctx,
+                    flocp,
+                    0,
+                    b".WAIT should not have commands\0" as *const u8 as *const ::core::ffi::c_char,
+                    &[],
+                );
+                ctx.wcmd_warned.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Enter `name` with optional deps/recipe, run the check twice, and
+    /// report the resulting `(wpre_warned, wcmd_warned)` flags.
+    fn run(name: &str, deps: bool, recipe: bool, safe: bool) -> (bool, bool) {
+        use std::sync::atomic::Ordering;
+        let ctx = crate::execctx::ExecContext::default();
+        let f = enter_file(&ctx, name.as_bytes());
+        {
+            let node = ctx.filenodes.get(f).expect("entered file");
+            let mut n = node.lock().expect("file node lock poisoned");
+            if deps {
+                n.deps.push(crate::dep::DepNode::default());
+            }
+            if recipe {
+                n.recipe = Some(crate::recipe::Recipe::default());
+            }
+        }
+        for _ in 0..2 {
+            if safe {
+                check_special_file(&ctx, f, None);
+            } else {
+                // SAFETY: a null location is accepted by `error`.
+                unsafe { check_special_file_unsafe_oracle(&ctx, f, ::core::ptr::null()) };
+            }
+        }
+        (
+            ctx.wpre_warned.0.load(Ordering::Relaxed),
+            ctx.wcmd_warned.0.load(Ordering::Relaxed),
+        )
+    }
+
+    #[test]
+    fn matches_oracle() {
+        for name in [".WAIT", "all", ".WAITX"] {
+            for deps in [false, true] {
+                for recipe in [false, true] {
+                    assert_eq!(
+                        run(name, deps, recipe, true),
+                        run(name, deps, recipe, false),
+                        "{name} deps={deps} recipe={recipe}"
+                    );
+                }
+            }
+        }
+        assert_eq!(run(".WAIT", true, true, true), (true, true));
+        assert_eq!(run("all", true, true, true), (false, false));
     }
 }
