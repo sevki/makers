@@ -5839,10 +5839,7 @@ pub unsafe fn define_new_function(
     (*ent).set_alloc_fn(1 as ::core::ffi::c_uint as ::core::ffi::c_uint);
     (*ent).set_adds_command(1 as ::core::ffi::c_uint as ::core::ffi::c_uint);
     (*ent).fptr.alloc_func_ptr = func;
-    ent = hash_insert(
-        ctx.function_table.0.as_ptr(),
-        ent as *const ::core::ffi::c_void,
-    ) as *mut FunctionTableEntry;
+    ent = hash_insert(ctx.function_table.0.as_ptr(), ent.cast_const());
     free(ent as *mut ::core::ffi::c_void);
     Ok(())
 }

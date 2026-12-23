@@ -128,7 +128,7 @@ pub unsafe fn hash_init(
 /// `ht` must be initialized, and its callbacks must accept pointers to `T`.
 pub unsafe fn hash_load<T>(ht: *mut HashTable, items: &'static [T]) {
     for item in items {
-        hash_insert(ht, ::core::ptr::from_ref(item).cast());
+        hash_insert(ht, ::core::ptr::from_ref(item));
     }
 }
 
@@ -199,17 +199,21 @@ pub unsafe fn hash_find_item<T>(ht: *mut HashTable, key: *const c_void) -> *mut 
 
 /// Insert `item`, returning the previous item with the same key (or null).
 ///
+/// Generic over the item type so callers keep their typed pointers; the
+/// table itself only ever sees them as `void *`.
+///
 /// # Safety
-/// `ht` must be initialized and `item` valid for its callbacks and for the
-/// table's lifetime.
-pub unsafe fn hash_insert(ht: *mut HashTable, item: *const c_void) -> *mut c_void {
-    let slot = hash_find_slot(ht, item)
-        .as_mut()
-        .expect("hash_find_slot always returns a slot");
-    let old_item: *mut c_void = *slot;
-    hash_insert_at(ht, item, (&raw mut *slot).cast());
+/// `ht` must be initialized, its callbacks must accept pointers to `T`, and
+/// `item` must stay valid for the table's lifetime. Every item already in
+/// the table with `item`'s key must also be a `T`.
+pub unsafe fn hash_insert<T>(ht: *mut HashTable, item: *const T) -> *mut T {
+    let item = item.cast::<c_void>();
+    // `hash_find_slot` always returns a pointer into the live slot vector.
+    let slot = hash_find_slot(ht, item);
+    let old_item = *slot;
+    hash_insert_at(ht, item, slot.cast_const().cast());
     if is_real_item(old_item) {
-        old_item
+        old_item.cast()
     } else {
         null_mut()
     }
@@ -896,7 +900,7 @@ mod tests {
                     for i in 0..insert {
                         let item = libc::malloc(::core::mem::size_of::<u64>()).cast::<u64>();
                         item.write(u64::try_from(i).unwrap() * 13 + 5);
-                        hash_insert(ht, item.cast());
+                        hash_insert(ht, item.cast_const());
                         items.push(item.cast::<c_void>());
                     }
                     for &item in &items[..delete] {
@@ -968,7 +972,7 @@ mod tests {
                     for i in 0..insert {
                         let item = libc::malloc(::core::mem::size_of::<u64>()).cast::<u64>();
                         item.write(u64::try_from(i).unwrap() * 13 + 5);
-                        hash_insert(ht, item.cast());
+                        hash_insert(ht, item.cast_const());
                         items.push(item.cast::<c_void>());
                     }
                     for &item in &items[..delete] {
@@ -1258,6 +1262,64 @@ mod tests {
         }
     }
 
+    /// The pre-cleanup `hash_insert`, kept verbatim as a differential oracle.
+    unsafe fn hash_insert_unsafe_oracle(ht: *mut HashTable, item: *const c_void) -> *mut c_void {
+        let slot = hash_find_slot(ht, item)
+            .as_mut()
+            .expect("hash_find_slot always returns a slot");
+        let old_item: *mut c_void = *slot;
+        hash_insert_at(ht, item, (&raw mut *slot).cast());
+        if is_real_item(old_item) {
+            old_item
+        } else {
+            null_mut()
+        }
+    }
+
+    #[test]
+    fn hash_insert_matches_unsafe_oracle() {
+        // The second half holds equal-valued copies, which replace existing
+        // items via the comparator and so return the displaced original.
+        let all: Vec<u64> = (0..128u64).map(|i| (i % 64) * 13 + 5).collect();
+        let (keys, copies) = all.split_at(64);
+        let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+        for ht in &mut tables {
+            unsafe { hash_init(ht, 8, Some(test_hash_1), Some(test_hash_2), Some(test_cmp)) };
+        }
+        let [a, b] = &mut tables;
+        let ops = keys
+            .iter()
+            .map(|k| (k, false))
+            .chain(keys[..20].iter().map(|k| (k, true)))
+            .chain(keys[..30].iter().map(|k| (k, false)))
+            .chain(copies[..40].iter().map(|k| (k, false)))
+            .chain(keys[..10].iter().map(|k| (k, false)));
+        let mut replaced = 0;
+        for (n, (key, delete)) in ops.enumerate() {
+            let p = ::core::ptr::from_ref(key);
+            if delete {
+                unsafe {
+                    hash_delete(a, p.cast());
+                    hash_delete(b, p.cast());
+                }
+                continue;
+            }
+            let (got, want) =
+                unsafe { (hash_insert(a, p), hash_insert_unsafe_oracle(b, p.cast())) };
+            assert_eq!(got.cast::<c_void>(), want, "op {n}");
+            replaced += usize::from(!got.is_null());
+            assert_eq!(a.ht_fill, b.ht_fill, "op {n}");
+            assert_eq!(a.ht_empty_slots, b.ht_empty_slots, "op {n}");
+            assert_eq!(a.ht_lookups, b.ht_lookups, "op {n}");
+            assert_eq!(table_snapshot(a, &all), table_snapshot(b, &all), "op {n}");
+        }
+        assert!(replaced > 0, "test must exercise the replace path");
+        assert!(a.ht_rehashes > 0, "test must exercise the rehash path");
+        for ht in &mut tables {
+            unsafe { hash_free(ht, false) };
+        }
+    }
+
     /// The pre-cleanup `hash_delete_at`, kept verbatim as a differential oracle.
     unsafe fn hash_delete_at_unsafe_oracle(ht: *mut HashTable, slot: *const c_void) -> *mut c_void {
         let slot = (slot as *mut *const c_void)
@@ -1281,7 +1343,7 @@ mod tests {
             unsafe {
                 hash_init(ht, 16, Some(test_hash_1), Some(test_hash_2), Some(test_cmp));
                 for key in &keys[..16] {
-                    hash_insert(ht, ::core::ptr::from_ref(key).cast());
+                    hash_insert(ht, ::core::ptr::from_ref(key));
                 }
             }
         }
@@ -1471,7 +1533,7 @@ mod tests {
                 unsafe {
                     hash_init(ht, 8, Some(test_hash_1), Some(test_hash_2), Some(test_cmp));
                     for key in keys.iter_mut() {
-                        hash_insert(ht, ::core::ptr::from_mut(key).cast_const().cast());
+                        hash_insert(ht, ::core::ptr::from_mut(key).cast_const());
                     }
                     for key in &keys[..delete] {
                         hash_delete(ht, ::core::ptr::from_ref(key).cast());
@@ -1526,7 +1588,7 @@ mod tests {
                 unsafe {
                     hash_init(ht, 8, Some(test_hash_1), Some(test_hash_2), Some(test_cmp));
                     for key in keys.iter_mut() {
-                        hash_insert(ht, ::core::ptr::from_mut(key).cast_const().cast());
+                        hash_insert(ht, ::core::ptr::from_mut(key).cast_const());
                     }
                     for key in &keys[..delete] {
                         hash_delete(ht, ::core::ptr::from_ref(key).cast());
