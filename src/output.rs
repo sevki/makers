@@ -1060,7 +1060,15 @@ pub mod msg {
     /// Print `msg` to stderr with the make program/file:line prefix and a
     /// trailing newline.
     pub fn error(ctx: &ExecContext, loc: Option<&Floc>, msg: &str) {
-        let line = format!("{}{msg}\n", build_prefix(ctx, loc, false));
+        error_bytes(ctx, loc, msg.as_bytes());
+    }
+
+    /// [`error`] for a message that may not be UTF-8 (e.g. it embeds a file
+    /// name): the bytes are written verbatim, as the C `%s` printer did.
+    pub fn error_bytes(ctx: &ExecContext, loc: Option<&Floc>, msg: &[u8]) {
+        let mut line = build_prefix(ctx, loc, false).into_bytes();
+        line.extend_from_slice(msg);
+        line.push(b'\n');
         write_line(ctx, line, true);
     }
 
