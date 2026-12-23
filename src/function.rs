@@ -1034,38 +1034,25 @@ fn flavor_message(recursive: Option<bool>) -> &'static [u8] {
 }
 fn func_flavor(
     ctx: &crate::execctx::ExecContext,
-    mut o: *mut ::core::ffi::c_char,
+    o: *mut ::core::ffi::c_char,
     argv: *mut *mut ::core::ffi::c_char,
-    mut _funcname: *const ::core::ffi::c_char,
+    _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
     // SAFETY: as in `func_origin`, `argv[0]` is a valid NUL-terminated
-    // string owned by the dispatcher for the call's duration.
-    let v: *mut variable = unsafe {
-        lookup_variable(
-            ctx,
-            *argv.offset(0_i32 as isize),
-            strlen(*argv.offset(0_i32 as isize)) as size_t,
-        )
-    }?;
-    let recursive = if v.is_null() {
-        None
-    } else {
-        // SAFETY: `v` is non-null, so it's a valid pointer to a live
-        // `variable` returned by `lookup_variable`.
-        Some(unsafe { (*v).recursive() != 0 })
-    };
-    let msg = flavor_message(recursive);
-    // SAFETY: `o` is the caller's variable-buffer output cursor and `msg`
-    // is a valid byte buffer of the given length.
-    o = unsafe {
-        variable_buffer_output(
+    // string owned by the dispatcher for the call's duration; a non-null
+    // `lookup_variable` result points at a live `variable`; and `o` is the
+    // caller's variable-buffer output cursor while `msg` is a valid byte
+    // buffer of the given length.
+    unsafe {
+        let v = lookup_variable(ctx, *argv, strlen(*argv))?;
+        let msg = flavor_message(v.as_ref().map(|v| v.recursive() != 0));
+        Ok(variable_buffer_output(
             ctx,
             o,
-            msg.as_ptr() as *const ::core::ffi::c_char,
-            msg.len() as size_t,
-        )
-    };
-    Ok(o)
+            msg.as_ptr().cast(),
+            msg.len(),
+        ))
+    }
 }
 
 #[cfg(test)]
