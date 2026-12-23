@@ -734,29 +734,33 @@ extern "C" fn open_dirstream(directory: *const c_char) -> *mut c_void {
         // SAFETY: glob passes `gl_opendir` the NUL-terminated name of the
         // directory it is about to scan.
         unsafe { open_dirstream_cached(ctx, directory) }
-    }).unwrap_or_else(|e| crate::output::exit_on_err(e))
+    })
+    .unwrap_or_else(|e| crate::output::exit_on_err(e))
+    // Hand ownership to glob; `close_dirstream` reclaims it with `Box::from_raw`.
+    .map_or(null_mut(), |ds| Box::into_raw(ds).cast())
 }
 
 /// The body of [`open_dirstream`], with the fallible directory-cache reads
 /// left propagating so the callback's C boundary is the only bridge.
 ///
-/// Returns null when the directory could not be stat'd or opened; otherwise a
-/// `Box`-allocated [`DirStream`] for [`close_dirstream`] to free.
+/// Returns `None` when the directory could not be stat'd or opened; otherwise
+/// a snapshot [`DirStream`] over its fully read contents.
 ///
 /// # Safety
 /// As [`open_dirstream`]: `directory` must be NUL-terminated.
 unsafe fn open_dirstream_cached(
     ctx: &crate::execctx::ExecContext,
     directory: *const c_char,
-) -> Result<*mut c_void, crate::build_result::BuildError> {
-    let dir = find_directory(ctx, directory)?;
-    // Read it all in now so the cache is complete. This is a no-op when the
-    // directory could not be stat'd (no contents) or opened (no file map),
-    // and it never changes which of those holds.
-    dir_contents_file_exists_p(ctx, dir, null())?;
-    let dir = dir.as_ref().expect("find_directory never returns null");
-    let Some(dirfiles) = dir.contents.as_ref().and_then(|dc| dc.dirfiles.as_ref()) else {
-        return Ok(null_mut());
+) -> Result<Option<Box<DirStream>>, crate::build_result::BuildError> {
+    // Look the directory up and read it all in now so the cache is complete.
+    // The read is a no-op when the directory could not be stat'd (no
+    // contents) or opened (no file map), and never changes which holds.
+    dir_file_exists_p(ctx, directory, null())?;
+    // The entry was just validated for this command, so this second lookup
+    // is a pure cache hit returning the same contents.
+    let contents = dir_contents_of(ctx, directory)?;
+    let Some(dirfiles) = contents.as_ref().and_then(|dc| dc.dirfiles.as_ref()) else {
+        return Ok(None);
     };
 
     // Snapshot the non-impossible entries once. The cache is fully read and
@@ -768,7 +772,7 @@ unsafe fn open_dirstream_cached(
         .filter(|(_, e)| !e.impossible)
         .map(|(name, e)| (name.clone(), e.kind))
         .collect();
-    Ok(Box::into_raw(Box::new(DirStream { entries, index: 0 })).cast())
+    Ok(Some(Box::new(DirStream { entries, index: 0 })))
 }
 
 /// glob `readdir` callback: synthesize a `dirent` for the next cached
@@ -1335,7 +1339,14 @@ mod open_dirstream_tests {
         prep(&new_ctx);
         prep(&oracle_ctx);
         // SAFETY: `dir` is NUL-terminated.
-        let new = take(unsafe { open_dirstream_cached(&new_ctx, dir.as_ptr()) }.expect("new"));
+        let new = unsafe { open_dirstream_cached(&new_ctx, dir.as_ptr()) }
+            .expect("new")
+            .map(|ds| {
+                assert_eq!(ds.index, 0);
+                let mut entries = ds.entries;
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                entries
+            });
         // SAFETY: as above.
         let oracle = take(
             unsafe { open_dirstream_cached_unsafe_oracle(&oracle_ctx, dir.as_ptr()) }
