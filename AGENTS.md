@@ -10,7 +10,9 @@ Cleanup is graded by crate-wide counts from `cargo clippy --lib` of: `unsafe_cod
 `ptr_as_ptr`, `ptr_offset_with_cast`, `borrow_as_ptr`, `cast_possible_truncation`,
 `cast_sign_loss`, `cast_possible_wrap`. If ANY one rises, the change fails, even if
 others fall. A smaller function that adds one `as` cast or one extra `unsafe`
-block is a regression.
+block is a regression. Progress is measured on every lint except
+`undocumented_unsafe_blocks` and `missing_safety_doc`: a comment satisfies those two
+without making any code safer, so they never count as improvement, only as regressions.
 
 1. These lints are OFF by default, so a plain `cargo clippy --lib` shows none of
    them and a zero-looking baseline is meaningless. Measure with the grader's flags,
