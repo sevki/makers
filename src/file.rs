@@ -1761,9 +1761,7 @@ pub fn snap_deps(ctx: &crate::execctx::ExecContext) -> Result<(), crate::build_r
             None
         });
         if let Some(name) = conflict {
-            // SAFETY: `fatal_special_conflict` only formats `ctx`/`name`/`kinds`
-            // into a diagnostic; no raw-pointer precondition beyond that.
-            unsafe { fatal_special_conflict(ctx, &name, b".NOTINTERMEDIATE and .INTERMEDIATE") }?;
+            fatal_special_conflict(ctx, &name, b".NOTINTERMEDIATE and .INTERMEDIATE")?;
         }
     }
 
@@ -1781,10 +1779,7 @@ pub fn snap_deps(ctx: &crate::execctx::ExecContext) -> Result<(), crate::build_r
                     None
                 });
                 if let Some(name) = conflict {
-                    // SAFETY: see the `.INTERMEDIATE` conflict call above.
-                    unsafe {
-                        fatal_special_conflict(ctx, &name, b".NOTINTERMEDIATE and .SECONDARY")
-                    }?;
+                    fatal_special_conflict(ctx, &name, b".NOTINTERMEDIATE and .SECONDARY")?;
                 }
             }
         }
@@ -2025,28 +2020,86 @@ fn mark_notparallel(ctx: &crate::execctx::ExecContext, fid: FileId) {
 
 /// Emit the byte-identical fatal diagnostic for a target that is both
 /// `.NOTINTERMEDIATE` and `.INTERMEDIATE`/`.SECONDARY`.
-unsafe fn fatal_special_conflict(
+///
+/// `name` is the conflicting target's name and `kinds` names the two special
+/// targets (e.g. `.NOTINTERMEDIATE and .SECONDARY`). Always returns
+/// `Err(BuildError::Failure)` after printing the diagnostic.
+fn fatal_special_conflict(
     ctx: &crate::execctx::ExecContext,
     name: &[u8],
     kinds: &[u8],
 ) -> Result<(), crate::build_result::BuildError> {
-    let mut name_c = name.to_vec();
-    name_c.push(0);
-    let mut msg = b"%s cannot be both ".to_vec();
-    msg.extend_from_slice(kinds);
-    msg.push(0);
-    Err(fatal_err(
-        ctx,
-        ::core::ptr::null_mut::<Floc>(),
-        name.len() as size_t,
-        msg.as_ptr() as *const ::core::ffi::c_char,
-        &[FmtArg::Str(name_c.as_ptr() as *const ::core::ffi::c_char)],
-    ))
+    let name_c = [name, b"\0"].concat();
+    let msg = [b"%s cannot be both ".as_slice(), kinds, b"\0"].concat();
+    let args = [FmtArg::Str(name_c.as_ptr().cast())];
+    // SAFETY: `msg` and `name_c` are NUL-terminated buffers that outlive the
+    // call; `msg`'s only conversion is one `%s`, matched by the single
+    // `FmtArg::Str`, and a null `Floc` selects the program-name prefix.
+    Err(unsafe {
+        fatal_err(
+            ctx,
+            ::core::ptr::null(),
+            name.len(),
+            msg.as_ptr().cast(),
+            &args,
+        )
+    })
 }
 
 #[cfg(test)]
 mod fatal_special_conflict_tests {
     use super::fatal_special_conflict;
+    use super::{FmtArg, fatal_err};
+    use crate::floc::Floc;
+
+    /// The pre-cleanup c2rust implementation, kept verbatim as a differential
+    /// oracle for [`fatal_special_conflict`].
+    unsafe fn fatal_special_conflict_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: &[u8],
+        kinds: &[u8],
+    ) -> Result<(), crate::build_result::BuildError> {
+        let mut name_c = name.to_vec();
+        name_c.push(0);
+        let mut msg = b"%s cannot be both ".to_vec();
+        msg.extend_from_slice(kinds);
+        msg.push(0);
+        Err(fatal_err(
+            ctx,
+            ::core::ptr::null_mut::<Floc>(),
+            name.len() as crate::ffi_types::size_t,
+            msg.as_ptr() as *const ::core::ffi::c_char,
+            &[FmtArg::Str(name_c.as_ptr() as *const ::core::ffi::c_char)],
+        ))
+    }
+
+    /// The safe version and the preserved oracle agree on the result and on
+    /// the `dying` side effect for representative names and conflict kinds.
+    #[test]
+    fn matches_unsafe_oracle() {
+        let cases: [(&[u8], &[u8]); 3] = [
+            (b"target", b".NOTINTERMEDIATE and .INTERMEDIATE"),
+            (b"out/foo.o", b".NOTINTERMEDIATE and .SECONDARY"),
+            (b"", b".NOTINTERMEDIATE and .SECONDARY"),
+        ];
+        for (name, kinds) in cases {
+            let safe_ctx = crate::execctx::ExecContext::default();
+            let oracle_ctx = crate::execctx::ExecContext::default();
+            let safe = fatal_special_conflict(&safe_ctx, name, kinds);
+            let oracle = unsafe { fatal_special_conflict_unsafe_oracle(&oracle_ctx, name, kinds) };
+            assert_eq!(safe, oracle);
+            assert_eq!(
+                safe_ctx
+                    .dying
+                    .0
+                    .load(::std::sync::atomic::Ordering::Relaxed),
+                oracle_ctx
+                    .dying
+                    .0
+                    .load(::std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+    }
 
     /// [`fatal_special_conflict`] returns `BuildError::Failure` instead of
     /// aborting the process, and marks the context dying (#432 Phase B,
@@ -2056,8 +2109,7 @@ mod fatal_special_conflict_tests {
         let ctx = crate::execctx::ExecContext::default();
         assert!(!ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
 
-        let result =
-            unsafe { fatal_special_conflict(&ctx, b"target", b".NOTINTERMEDIATE and .SECONDARY") };
+        let result = fatal_special_conflict(&ctx, b"target", b".NOTINTERMEDIATE and .SECONDARY");
 
         assert_eq!(result, Err(crate::build_result::BuildError::Failure));
         assert!(ctx.dying.0.load(::std::sync::atomic::Ordering::Relaxed));
@@ -2273,36 +2325,34 @@ pub fn file_timestamp_string(ts: uintmax_t) -> String {
     out.push_str(&frac_str);
     out
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn print_prereqs(deps: &[DepNode]) {
-    // Print one prerequisite: optional `.WAIT ` marker plus its name.
-    unsafe fn print_one(d: &DepNode, leading: &[u8]) {
-        let name = dep_name_bytes(d);
-        let wait: &[u8] = if d.wait_here { b".WAIT " } else { b"" };
-        crate::output::trace_parts(&[leading, wait, &name]);
-    }
-    // Normal prerequisites first; the first order-only prereq starts the `|`
-    // block.
-    let mut first_ood: Option<usize> = None;
-    for (i, d) in deps.iter().enumerate() {
-        if !d.ignore_mtime {
-            print_one(d, b" ");
-        } else if first_ood.is_none() {
-            first_ood = Some(i);
+/// Render the prerequisite list of a `make -p` rule line: the normal
+/// prerequisites first, then (after ` |`) the order-only ones, each optionally
+/// preceded by a `.WAIT ` marker, terminated by a newline.
+fn format_prereqs(deps: &[DepNode]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut push = |d: &DepNode, leading: &[u8]| {
+        out.extend_from_slice(leading);
+        if d.wait_here {
+            out.extend_from_slice(b".WAIT ");
         }
+        out.extend_from_slice(&dep_name_bytes(d));
+    };
+    let (order_only, normal): (Vec<&DepNode>, Vec<&DepNode>) =
+        deps.iter().partition(|d| d.ignore_mtime);
+    for d in normal {
+        push(d, b" ");
     }
-    if let Some(start) = first_ood {
-        print_one(&deps[start], b" | ");
-        for d in &deps[start + 1..] {
-            if d.ignore_mtime {
-                print_one(d, b" ");
-            }
-        }
+    for (i, d) in order_only.into_iter().enumerate() {
+        push(d, if i == 0 { b" | " } else { b" " });
     }
-    crate::output::trace_out(b"\n");
+    out.push(b'\n');
+    out
+}
+
+/// Print the prerequisite list of a `make -p` rule line (see
+/// [`format_prereqs`]).
+pub fn print_prereqs(deps: &[DepNode]) {
+    crate::output::trace_out(&format_prereqs(deps));
 }
 /// # Safety
 ///
@@ -2581,6 +2631,71 @@ pub const FILE_TIMESTAMP_HI_RES: i32 = 1;
 #[cfg(test)]
 mod tests {
     use {super::*, crate::entry::initialize_stopchar_map, std::sync::Mutex};
+
+    /// The previous `print_prereqs` body, verbatim except that `print_one`
+    /// appends to a buffer instead of calling `trace_parts` (and the final
+    /// `trace_out(b"\n")` becomes a push), so its byte stream can be compared.
+    fn print_prereqs_oracle(deps: &[DepNode]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut print_one = |d: &DepNode, leading: &[u8]| {
+            let name = dep_name_bytes(d);
+            let wait: &[u8] = if d.wait_here { b".WAIT " } else { b"" };
+            for p in [leading, wait, &name] {
+                buf.extend_from_slice(p);
+            }
+        };
+        let mut first_ood: Option<usize> = None;
+        for (i, d) in deps.iter().enumerate() {
+            if !d.ignore_mtime {
+                print_one(d, b" ");
+            } else if first_ood.is_none() {
+                first_ood = Some(i);
+            }
+        }
+        if let Some(start) = first_ood {
+            print_one(&deps[start], b" | ");
+            for d in &deps[start + 1..] {
+                if d.ignore_mtime {
+                    print_one(d, b" ");
+                }
+            }
+        }
+        buf.push(b'\n');
+        buf
+    }
+
+    #[test]
+    fn format_prereqs_matches_oracle() {
+        let dep = |name: &str, order_only: bool, wait: bool| DepNode {
+            name: name.to_owned(),
+            ignore_mtime: order_only,
+            wait_here: wait,
+            ..DepNode::default()
+        };
+        let cases: Vec<Vec<DepNode>> = vec![
+            vec![],
+            vec![dep("a", false, false)],
+            vec![dep("a", true, false)],
+            vec![dep("a", false, false), dep("b", false, true)],
+            vec![
+                dep("o1", true, true),
+                dep("a", false, false),
+                dep("o2", true, false),
+            ],
+            vec![
+                dep("a", false, false),
+                dep("o1", true, false),
+                dep("b", false, true),
+                dep("o2", true, true),
+                dep("c", false, false),
+            ],
+        ];
+        for deps in &cases {
+            assert_eq!(format_prereqs(deps), print_prereqs_oracle(deps));
+        }
+        assert_eq!(format_prereqs(&[]), b"\n");
+        assert_eq!(format_prereqs(&cases[4]), b" a | .WAIT o1 o2\n".to_vec());
+    }
 
     // FFI declarations and types the pre-std clock cascade depended on. They
     // were removed from production code when `file_timestamp_now` moved to

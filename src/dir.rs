@@ -15,7 +15,7 @@ use crate::{
 
 use {
     ::core::{
-        ffi::{c_char, c_long, c_uchar, c_uint, c_ushort, c_void},
+        ffi::{c_char, c_long, c_uchar, c_ushort, c_void},
         ptr::{null, null_mut},
     },
     rustc_hash::FxHashMap,
@@ -566,25 +566,31 @@ pub unsafe fn file_impossible_p(
 ) -> Result<i32, crate::build_result::BuildError> {
     // `and_then` rather than `?`: the lookup's verdict is the whole function,
     // so threading it through keeps this frame branch-free.
-    split_for_contents(ctx, filename).map(|(dir, base)| impossible_flag(dir, base))
+    split_for_contents(ctx, ::core::ffi::CStr::from_ptr(filename))
+        .map(|(dir, base)| impossible_flag(dir, base.as_ptr()))
 }
 
 /// Split `filename` at its final slash and return the directory part's cached
 /// contents (null when it has none) alongside the base name. Split out of
 /// [`file_impossible_p`] so both arms share one lookup.
-///
-/// # Safety
-/// As [`file_impossible_p`].
-unsafe fn split_for_contents(
+fn split_for_contents<'n>(
     ctx: &crate::execctx::ExecContext,
-    filename: *const c_char,
-) -> Result<(*mut DirectoryContents, *const c_char), crate::build_result::BuildError> {
-    match split_dir(::core::ffi::CStr::from_ptr(filename)) {
-        None => dir_contents_of(ctx, c".".as_ptr()).map(|d| (d, filename)),
-        Some((dirname, base)) => {
-            dir_contents_of(ctx, dirname.as_ptr().cast()).map(|d| (d, base.as_ptr()))
-        }
-    }
+    filename: &'n ::core::ffi::CStr,
+) -> Result<(*mut DirectoryContents, &'n ::core::ffi::CStr), crate::build_result::BuildError> {
+    // `split` owns the dirname buffer, so it must outlive the lookup below.
+    let split = split_dir(filename);
+    let (dirname, base) = match &split {
+        None => (c".", filename),
+        Some((dirname, base)) => (
+            ::core::ffi::CStr::from_bytes_with_nul(dirname)
+                .expect("split_dir NUL-terminates dirname exactly once"),
+            *base,
+        ),
+    };
+    // SAFETY: `dirname` is a valid NUL-terminated `&CStr`, and the directory
+    // tables live on `ctx`.
+    let contents = unsafe { dir_contents_of(ctx, dirname.as_ptr()) };
+    contents.map(|d| (d, base))
 }
 
 /// Is `filename` marked impossible in `dir`'s cached contents?
@@ -613,13 +619,13 @@ pub unsafe fn dir_name(
     find_directory(ctx, dir).map(|d| d.as_ref().expect("find_directory never returns null").name)
 }
 
-/// Print `n`, or `word` when `n` is zero (the "No files" / "no
+/// Append `n`, or `zero_word` when `n` is zero (the "No files" / "no
 /// impossibilities" phrasing in the data base dump).
-fn print_count(n: c_uint, zero_word: &[u8]) {
+fn push_count(out: &mut Vec<u8>, n: usize, zero_word: &[u8]) {
     if n == 0 {
-        crate::output::trace_out(zero_word);
+        out.extend_from_slice(zero_word);
     } else {
-        crate::output::trace_out(n.to_string().as_bytes());
+        out.extend_from_slice(n.to_string().as_bytes());
     }
 }
 
@@ -642,75 +648,60 @@ fn describe_key(key: Option<&DirKey>) -> Vec<u8> {
 }
 
 /// Print the directory cache for `make -p`.
-///
-/// # Safety
-///
-/// The directory tables must be initialized.
-pub unsafe fn print_dir_data_base(ctx: &crate::execctx::ExecContext) {
-    crate::output::trace_out(b"\n# Directories\n\n");
+pub fn print_dir_data_base(ctx: &crate::execctx::ExecContext) {
+    crate::output::trace_out(&dir_data_base(ctx));
+}
 
-    let mut files: c_uint = 0;
-    let mut impossible: c_uint = 0;
-    // Borrow the name-keyed table; it is not mutated while printing.
+/// Render the directory cache dump that [`print_dir_data_base`] prints.
+fn dir_data_base(ctx: &crate::execctx::ExecContext) -> Vec<u8> {
+    let mut out = b"\n# Directories\n\n".to_vec();
+    let mut files = 0;
+    let mut impossible = 0;
+    // Borrow the name-keyed table; it is not mutated while printing. Each
+    // entry is keyed by its own name bytes (the same bytes `directory::name`
+    // interns), so the key stands in for reading the C string.
     let table = ctx.directories.0.borrow();
-    for boxed in table.values() {
-        let dir: &directory = boxed;
-        if dir.contents.is_null() {
-            crate::output::trace_parts(&[
-                b"# ",
-                ::core::ffi::CStr::from_ptr(dir.name).to_bytes(),
-                b": could not be stat'd.\n",
-            ]);
+    for (name, dir) in table.iter() {
+        out.extend_from_slice(b"# ");
+        out.extend_from_slice(name);
+        // SAFETY: a non-null `contents` points at a boxed `DirectoryContents`
+        // held by `ctx.directory_contents` (or leaked for the run by
+        // `impossible_contents`); it is never freed, and nothing mutates it
+        // while the dump is rendered.
+        let Some(dc) = (unsafe { dir.contents.as_ref() }) else {
+            out.extend_from_slice(b": could not be stat'd.\n");
             continue;
-        }
-        let dc = dir.contents.as_ref().expect("checked non-null above");
+        };
+        out.extend_from_slice(&describe_key(dc.key.as_ref()));
         let Some(dirfiles) = dc.dirfiles.as_ref() else {
-            crate::output::trace_parts(&[
-                b"# ",
-                ::core::ffi::CStr::from_ptr(dir.name).to_bytes(),
-                &describe_key(dc.key.as_ref()),
-                b": could not be opened.\n",
-            ]);
+            out.extend_from_slice(b": could not be opened.\n");
             continue;
         };
 
-        let mut f: c_uint = 0;
-        let mut im: c_uint = 0;
-        for entry in dirfiles.values() {
-            if entry.impossible {
-                im += 1;
-            } else {
-                f += 1;
-            }
-        }
-        crate::output::trace_parts(&[
-            b"# ",
-            ::core::ffi::CStr::from_ptr(dir.name).to_bytes(),
-            &describe_key(dc.key.as_ref()),
-            b": ",
-        ]);
-        print_count(f, b"No");
-        crate::output::trace_out(b" files, ");
-        print_count(im, b"no");
-        crate::output::trace_out(b" impossibilities");
-        if dc.dirstream.is_none() {
-            crate::output::trace_out(b".\n");
+        let im = dirfiles.values().filter(|entry| entry.impossible).count();
+        let f = dirfiles.len() - im;
+        out.extend_from_slice(b": ");
+        push_count(&mut out, f, b"No");
+        out.extend_from_slice(b" files, ");
+        push_count(&mut out, im, b"no");
+        out.extend_from_slice(b" impossibilities");
+        out.extend_from_slice(if dc.dirstream.is_none() {
+            b".\n"
         } else {
-            crate::output::trace_out(b" so far.\n");
-        }
+            b" so far.\n"
+        });
         files += f;
         impossible += im;
     }
 
-    crate::output::trace_out(b"\n# ");
-    print_count(files, b"No");
-    crate::output::trace_out(b" files, ");
-    print_count(impossible, b"no");
-    crate::output::trace_parts(&[
-        b" impossibilities in ",
-        (table.len() as u64).to_string().as_bytes(),
-        b" directories.\n",
-    ]);
+    out.extend_from_slice(b"\n# ");
+    push_count(&mut out, files, b"No");
+    out.extend_from_slice(b" files, ");
+    push_count(&mut out, impossible, b"no");
+    out.extend_from_slice(b" impossibilities in ");
+    out.extend_from_slice(table.len().to_string().as_bytes());
+    out.extend_from_slice(b" directories.\n");
+    out
 }
 
 /// glob `opendir` callback: position a cursor over the cached contents of
@@ -1098,6 +1089,139 @@ mod file_exists_p_unsafe_oracle {
 }
 
 #[cfg(test)]
+mod print_dir_data_base_unsafe_oracle {
+    //! `print_dir_data_base` was an `unsafe fn` reading each entry's name via
+    //! `CStr::from_ptr`. The pre-conversion body is kept here as a
+    //! differential oracle (AGENTS rule 3); its `crate::output::trace_*` calls
+    //! are redirected into a buffer so its output can be compared with
+    //! [`dir_data_base`]'s.
+    use {
+        super::{
+            DirectoryContents, describe_key, dir_data_base, directory, file_exists_p,
+            file_impossible,
+        },
+        crate::execctx::ExecContext,
+        ::core::ffi::c_uint,
+        std::ffi::CString,
+    };
+
+    fn print_count(out: &mut Vec<u8>, n: c_uint, zero_word: &[u8]) {
+        if n == 0 {
+            out.extend_from_slice(zero_word);
+        } else {
+            out.extend_from_slice(n.to_string().as_bytes());
+        }
+    }
+
+    unsafe fn print_dir_data_base_unsafe_oracle(ctx: &ExecContext) -> Vec<u8> {
+        let mut out = Vec::new();
+        let o = &mut out;
+        o.extend_from_slice(b"\n# Directories\n\n");
+
+        let mut files: c_uint = 0;
+        let mut impossible: c_uint = 0;
+        let table = ctx.directories.0.borrow();
+        for boxed in table.values() {
+            let dir: &directory = boxed;
+            if dir.contents.is_null() {
+                o.extend_from_slice(b"# ");
+                o.extend_from_slice(::core::ffi::CStr::from_ptr(dir.name).to_bytes());
+                o.extend_from_slice(b": could not be stat'd.\n");
+                continue;
+            }
+            let dc: &DirectoryContents = dir.contents.as_ref().expect("checked non-null above");
+            let Some(dirfiles) = dc.dirfiles.as_ref() else {
+                o.extend_from_slice(b"# ");
+                o.extend_from_slice(::core::ffi::CStr::from_ptr(dir.name).to_bytes());
+                o.extend_from_slice(&describe_key(dc.key.as_ref()));
+                o.extend_from_slice(b": could not be opened.\n");
+                continue;
+            };
+
+            let mut f: c_uint = 0;
+            let mut im: c_uint = 0;
+            for entry in dirfiles.values() {
+                if entry.impossible {
+                    im += 1;
+                } else {
+                    f += 1;
+                }
+            }
+            o.extend_from_slice(b"# ");
+            o.extend_from_slice(::core::ffi::CStr::from_ptr(dir.name).to_bytes());
+            o.extend_from_slice(&describe_key(dc.key.as_ref()));
+            o.extend_from_slice(b": ");
+            print_count(o, f, b"No");
+            o.extend_from_slice(b" files, ");
+            print_count(o, im, b"no");
+            o.extend_from_slice(b" impossibilities");
+            if dc.dirstream.is_none() {
+                o.extend_from_slice(b".\n");
+            } else {
+                o.extend_from_slice(b" so far.\n");
+            }
+            files += f;
+            impossible += im;
+        }
+
+        o.extend_from_slice(b"\n# ");
+        print_count(o, files, b"No");
+        o.extend_from_slice(b" files, ");
+        print_count(o, impossible, b"no");
+        o.extend_from_slice(b" impossibilities in ");
+        o.extend_from_slice((table.len() as u64).to_string().as_bytes());
+        o.extend_from_slice(b" directories.\n");
+        drop(table);
+        out
+    }
+
+    fn check(ctx: &ExecContext) -> Vec<u8> {
+        let new = dir_data_base(ctx);
+        // SAFETY: the directory tables live on `ctx` and are populated only
+        // through the cache API.
+        let oracle = unsafe { print_dir_data_base_unsafe_oracle(ctx) };
+        assert_eq!(
+            String::from_utf8_lossy(&new),
+            String::from_utf8_lossy(&oracle)
+        );
+        new
+    }
+
+    #[test]
+    fn empty_cache() {
+        let out = check(&ExecContext::default());
+        assert_eq!(
+            out,
+            b"\n# Directories\n\n\n# No files, no impossibilities in 0 directories.\n"
+        );
+    }
+
+    #[test]
+    fn differential() {
+        let ctx = ExecContext::default();
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let path = |p: &str| CString::new(format!("{manifest}/{p}")).unwrap();
+        for p in ["Cargo.toml", "src/dir.rs", "no-such-dir.xyz/a.c"] {
+            // SAFETY: `path` yields a valid NUL-terminated C string.
+            unsafe { file_exists_p(&ctx, path(p).as_ptr()) }.expect("file_exists_p");
+        }
+        // An impossible name in a readable directory and in a missing one
+        // (the latter gets a standalone, key-less contents entry).
+        file_impossible(&ctx, &path("src/zz-impossible.o")).expect("file_impossible");
+        file_impossible(&ctx, &path("missing-dir.xyz/b.o")).expect("file_impossible");
+        let out = String::from_utf8(check(&ctx)).unwrap();
+        assert!(
+            out.contains("no-such-dir.xyz: could not be stat'd.\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(" impossibilities in 4 directories.\n"),
+            "{out}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod open_directories_tests {
     use crate::execctx::ExecContext;
 
@@ -1389,8 +1513,8 @@ mod open_dirstream_tests {
 #[cfg(test)]
 mod file_impossible_tests {
     use super::{
-        DirFileEntry, DirectoryContents, directory, file_impossible, file_impossible_p,
-        find_directory, split_dir,
+        DirFileEntry, DirectoryContents, dir_contents_of, directory, file_impossible,
+        file_impossible_p, find_directory, split_dir, split_for_contents,
     };
     use crate::execctx::ExecContext;
     use ::core::ffi::{CStr, c_char};
@@ -1483,5 +1607,40 @@ mod file_impossible_tests {
         let new = verdicts(marks, probes, false);
         assert_eq!(new, verdicts(marks, probes, true));
         assert_eq!(new, [1, 0, 0, 1, 1, 1, 0]);
+    }
+
+    /// The pre-cleanup `split_for_contents`, verbatim.
+    unsafe fn split_for_contents_unsafe_oracle(
+        ctx: &ExecContext,
+        filename: *const c_char,
+    ) -> Result<(*mut DirectoryContents, *const c_char), crate::build_result::BuildError> {
+        match split_dir(::core::ffi::CStr::from_ptr(filename)) {
+            None => dir_contents_of(ctx, c".".as_ptr()).map(|d| (d, filename)),
+            Some((dirname, base)) => {
+                dir_contents_of(ctx, dirname.as_ptr().cast()).map(|d| (d, base.as_ptr()))
+            }
+        }
+    }
+
+    #[test]
+    fn split_for_contents_matches_oracle() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let in_src = std::ffi::CString::new(format!("{manifest}/src/dir.rs")).unwrap();
+        let names: &[&CStr] = &[
+            c"plain.o",
+            c"no-such-dir.xyz/ghost.o",
+            c"/at-root.o",
+            c"dir/",
+            &in_src,
+        ];
+        let ctx = ExecContext::default();
+        for name in names {
+            let (dir, base) = split_for_contents(&ctx, name).expect("new");
+            // SAFETY: `name` is NUL-terminated.
+            let (odir, obase) =
+                unsafe { split_for_contents_unsafe_oracle(&ctx, name.as_ptr()) }.expect("oracle");
+            assert_eq!(dir, odir, "{name:?}");
+            assert_eq!(base.as_ptr(), obase, "{name:?}");
+        }
     }
 }

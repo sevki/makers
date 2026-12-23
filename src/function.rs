@@ -253,24 +253,85 @@ fn function_table_entry_hash_2(keyv: *const ::core::ffi::c_void) -> u64 {
     let mut _result_: u64 = 0;
     _result_
 }
+/// Hash-table comparator for the function table: orders entries by name
+/// length, then by name bytes (`memcmp`), short-circuiting on a shared name
+/// pointer.
+///
+/// # Safety
+///
+/// `xv` and `yv` must each point to a valid `FunctionTableEntry` whose `name`
+/// addresses at least `len` readable bytes.
 unsafe fn function_table_entry_hash_cmp(
     xv: *const ::core::ffi::c_void,
     yv: *const ::core::ffi::c_void,
 ) -> i32 {
-    let x: *const FunctionTableEntry = xv as *const FunctionTableEntry;
-    let y: *const FunctionTableEntry = yv as *const FunctionTableEntry;
-    let result: i32 = (*x).len as i32 - (*y).len as i32;
-    if result != 0 {
+    let x = &*xv.cast::<FunctionTableEntry>();
+    let y = &*yv.cast::<FunctionTableEntry>();
+    let result = i32::from(x.len) - i32::from(y.len);
+    if result != 0 || x.name == y.name {
         return result;
     }
-    if (*x).name == (*y).name {
-        0
-    } else {
-        memcmp(
-            (*x).name as *const ::core::ffi::c_void,
-            (*y).name as *const ::core::ffi::c_void,
-            (*x).len as size_t,
-        )
+    memcmp(x.name.cast(), y.name.cast(), size_t::from(x.len))
+}
+
+#[cfg(test)]
+mod hash_cmp_tests {
+    use super::*;
+
+    /// The c2rust translation, kept verbatim as a differential oracle.
+    unsafe fn function_table_entry_hash_cmp_unsafe_oracle(
+        xv: *const ::core::ffi::c_void,
+        yv: *const ::core::ffi::c_void,
+    ) -> i32 {
+        let x: *const FunctionTableEntry = xv as *const FunctionTableEntry;
+        let y: *const FunctionTableEntry = yv as *const FunctionTableEntry;
+        let result: i32 = (*x).len as i32 - (*y).len as i32;
+        if result != 0 {
+            return result;
+        }
+        if (*x).name == (*y).name {
+            0
+        } else {
+            memcmp(
+                (*x).name as *const ::core::ffi::c_void,
+                (*y).name as *const ::core::ffi::c_void,
+                (*x).len as size_t,
+            )
+        }
+    }
+
+    #[test]
+    fn matches_oracle_on_static_table_and_copies() {
+        let table = unsafe { std::slice::from_raw_parts(function_table_init.as_ptr(), 38) };
+        let mut entries: Vec<FunctionTableEntry> = table.to_vec();
+        // Same name bytes behind a distinct pointer, and same-length names
+        // that differ in content, to exercise the `memcmp` path.
+        // Heap copies, so no name can share a pointer with the static table.
+        let names: Vec<Vec<u8>> = [&b"subst\0"[..], b"substX\0", b"aaaaa\0", b"zzzzz\0"]
+            .iter()
+            .map(|n| n.to_vec())
+            .collect();
+        for n in &names {
+            let mut e = table[0];
+            e.name = n.as_ptr().cast();
+            e.len = u8::try_from(n.len() - 1).unwrap();
+            entries.push(e);
+        }
+        let mut saw_eq = false;
+        for x in &entries {
+            for y in &entries {
+                let xp = std::ptr::from_ref(x).cast::<::core::ffi::c_void>();
+                let yp = std::ptr::from_ref(y).cast::<::core::ffi::c_void>();
+                let got = unsafe { function_table_entry_hash_cmp(xp, yp) };
+                let want = unsafe { function_table_entry_hash_cmp_unsafe_oracle(xp, yp) };
+                assert_eq!(got, want);
+                saw_eq |= got == 0 && x.name != y.name;
+            }
+        }
+        assert!(
+            saw_eq,
+            "expected an equal-by-content, distinct-pointer pair"
+        );
     }
 }
 /// Append `bytes` to the variable buffer at `o`, returning the new cursor.
@@ -2153,41 +2214,40 @@ fn func_word(
     argv: *mut *mut ::core::ffi::c_char,
     _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    // SAFETY: `argv[0]`/`argv[1]` are NUL-terminated C strings from the
-    // dispatcher; `parse_numeric`/`fatal` are the c2rust FFI-edge helpers.
-    let i = unsafe {
-        parse_numeric_err(
-            ctx,
-            ::core::ffi::CStr::from_ptr(*argv.offset(0_i32 as isize)),
-            c"invalid first argument to 'word' function",
-        )
-    }?;
+    use ::core::ffi::CStr;
+
+    // SAFETY: the dispatcher passes an `argv` of at least `maximum_args`
+    // NUL-terminated C strings (`word` has min = max = 2), so `argv[0..2]`
+    // are valid for the duration of this call.
+    let (index, list) = unsafe {
+        let args = ::core::slice::from_raw_parts(argv.cast_const(), 2);
+        (CStr::from_ptr(args[0]), CStr::from_ptr(args[1]))
+    };
+    // SAFETY: `index` and the message are valid `CStr`s that
+    // `parse_numeric_err` only reads.
+    let i = unsafe { parse_numeric_err(ctx, index, c"invalid first argument to 'word' function") }?;
     if i < 1 {
-        unsafe {
-            return Err(fatal_err(
+        // SAFETY: the format string is a NUL-terminated literal with no
+        // conversion specifiers, so the empty argument list matches it.
+        return Err(unsafe {
+            fatal_err(
                 ctx,
                 ctx.expanding_var_floc(),
                 0,
                 c"first argument to 'word' function must be greater than 0".as_ptr(),
                 &[],
-            ));
-        }
+            )
+        });
     }
-    let bytes = unsafe { ::core::ffi::CStr::from_ptr(*argv.offset(1_i32 as isize)).to_bytes() };
     // `i >= 1` here; an index too large for `usize` (only reachable on 32-bit
     // targets) scans past the end and yields the empty string, as in C make.
-    if let Some(w) = usize::try_from(i - 1)
+    let word = usize::try_from(i - 1)
         .ok()
-        .and_then(|n| tokens(bytes).nth(n))
-    {
-        o = unsafe {
-            variable_buffer_output(
-                ctx,
-                o,
-                w.as_ptr() as *const ::core::ffi::c_char,
-                w.len() as size_t,
-            )
-        };
+        .and_then(|n| tokens(list.to_bytes()).nth(n));
+    if let Some(w) = word {
+        // SAFETY: `o` is the caller's variable-buffer output cursor and `w`
+        // is a valid byte slice of the given length.
+        o = unsafe { variable_buffer_output(ctx, o, w.as_ptr().cast(), w.len()) };
     }
     Ok(o)
 }

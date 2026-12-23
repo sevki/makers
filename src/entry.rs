@@ -1810,29 +1810,18 @@ fn classify_output_sync(value: &[u8]) -> Option<i32> {
         _ => None,
     }
 }
-/// # Safety
-///
-/// Reads the global `FLAGS.output_sync_option` / `FLAGS.sync_mutex` C strings; both must be
-/// null or valid NUL-terminated strings, and this must run single-threaded
-/// during option decoding.
-pub unsafe fn decode_output_sync_flags(
+/// Resolve the `-O`/`--output-sync` argument into `options.output_sync` and
+/// adopt an inherited `--sync-mutex`, if either was given. An unknown
+/// output-sync type is reported as a fatal error and returned.
+pub fn decode_output_sync_flags(
     ctx: &crate::execctx::ExecContext,
     options: &Options,
 ) -> Result<(), crate::build_result::BuildError> {
-    if let Some(opt) = options.output_sync_option.borrow().as_ref() {
-        match classify_output_sync(opt.as_bytes()) {
-            Some(mode) => options.output_sync.set(mode),
-            None => {
-                let c = ::std::ffi::CString::new(opt.as_bytes()).unwrap_or_default();
-                return Err(fatal_err(
-                    ctx,
-                    ::core::ptr::null_mut::<Floc>(),
-                    opt.len() as size_t,
-                    b"unknown output-sync type '%s'\0" as *const u8 as *const ::core::ffi::c_char,
-                    &[FmtArg::Str((c.as_ptr()) as *const ::core::ffi::c_char)],
-                ));
-            }
-        }
+    if let Some(opt) = options.output_sync_option.borrow().as_deref() {
+        let mode = classify_output_sync(opt.as_bytes()).ok_or_else(|| {
+            crate::output::msg::fatal_err(ctx, None, &format!("unknown output-sync type '{opt}'"))
+        })?;
+        options.output_sync.set(mode);
     }
     if let Some(mtx) = options.sync_mutex.borrow().as_ref() {
         let c = ::std::ffi::CString::new(mtx.as_bytes()).unwrap_or_default();
@@ -2916,17 +2905,9 @@ pub unsafe fn main_0(
             style_ptr,
         )? != 0
         {
-            let auth = jobserver_get_auth(&ctx);
-            if !auth.is_null() {
-                *options.jobserver_auth.borrow_mut() = Some(
-                    ::core::ffi::CStr::from_ptr(auth)
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-                free(auth as *mut ::core::ffi::c_void);
-                options.master_job_slots.set(options.job_slots.get());
-                options.job_slots.set(0);
-            }
+            *options.jobserver_auth.borrow_mut() = Some(jobserver_get_auth(&ctx));
+            options.master_job_slots.set(options.job_slots.get());
+            options.job_slots.set(0);
         }
     }
     if syncing != 0 && options.job_slots.get() == 1 {
@@ -3757,30 +3738,24 @@ pub unsafe fn reset_makeflags(
     options: &Options,
     origin: variable_origin,
 ) -> Result<(), crate::build_result::BuildError> {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "wasi")]
+    use std::os::wasi::ffi::OsStrExt;
+    const NAME: &[u8] = b"MAKEFLAGS";
     options.env_overrides.set(false);
-    decode_env_switches(
-        ctx,
-        options,
-        b"MAKEFLAGS\0" as *const u8 as *const ::core::ffi::c_char,
-        (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t).wrapping_sub(1),
-        origin,
-    )?;
-    {
-        let include_dirs = options.include_dirs.borrow();
-        let inc_paths: Vec<std::path::PathBuf> = include_dirs
-            .iter()
-            .map(|s| {
-                #[cfg(unix)]
-                use std::os::unix::ffi::OsStrExt;
-                #[cfg(target_os = "wasi")]
-                use std::os::wasi::ffi::OsStrExt;
-                std::path::PathBuf::from(std::ffi::OsStr::from_bytes(s.as_bytes()))
-            })
-            .collect();
-        construct_include_path(ctx, &inc_paths)?;
-    }
+    decode_env_switches(ctx, options, NAME.as_ptr().cast(), NAME.len(), origin)?;
+    // The `Ref` on `include_dirs` is a temporary of this statement, so it is
+    // released before `construct_include_path` runs.
+    let inc_paths: Vec<std::path::PathBuf> = options
+        .include_dirs
+        .borrow()
+        .iter()
+        .map(|s| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(s.as_bytes())))
+        .collect();
+    construct_include_path(ctx, &inc_paths)?;
     disable_builtins(ctx, options)?;
-    define_makeflags(ctx, options, opt_rebuilding_makefiles(ctx) as i32)?;
+    define_makeflags(ctx, options, i32::from(opt_rebuilding_makefiles(ctx)))?;
     Ok(())
 }
 /// Switch chars whose `CommandSwitch.type_0` is `flag`/`flag_off` and which
@@ -4408,19 +4383,15 @@ fn decode_switches(
         }
     }
 
-    // SAFETY: none of these take raw pointers or impose a precondition
-    // beyond a valid `&ExecContext`/`&Options`, which we have. The
-    // bad-switch path runs the same end-of-run cleanup the retired `die`
+    // The bad-switch path runs the same end-of-run cleanup the retired `die`
     // did and then returns the failure to `main_0` (#432 Phase B, #537).
-    unsafe {
-        if bad != 0 && origin == o_command {
-            print_usage(ctx, options, bad);
-            die_cleanup(ctx, MAKE_FAILURE);
-            return Err(crate::build_result::BuildError::Failure);
-        }
-        decode_debug_flags(ctx, options)?;
-        decode_output_sync_flags(ctx, options)?;
+    if bad != 0 && origin == o_command {
+        print_usage(ctx, options, bad);
+        die_cleanup(ctx, MAKE_FAILURE);
+        return Err(crate::build_result::BuildError::Failure);
     }
+    decode_debug_flags(ctx, options)?;
+    decode_output_sync_flags(ctx, options)?;
     if options.warn_undefined_variables.get() {
         crate::warning::decode_actions(ctx, "undefined-var", None);
         options.warn_undefined_variables.set(false);
@@ -4666,29 +4637,18 @@ unsafe fn define_tty_var(
 }
 /// Define `name` as an empty, default-origin variable in the current scope and
 /// mark it special — the shape every built-in special variable is seeded with.
-/// The trailing NUL is not part of the name, so the length passed down is one
-/// less than the literal's.
 ///
 /// # Safety
 ///
-/// Inherits `define_variable_in_set`'s contract; `name` must end in a NUL byte.
+/// Inherits `define_named`'s contract; `name` must end in a NUL byte.
 unsafe fn define_special(
     ctx: &crate::execctx::ExecContext,
     name: &'static [u8],
 ) -> Result<(), crate::build_result::BuildError> {
-    define_variable_in_set(
-        ctx,
-        name.as_ptr() as *const ::core::ffi::c_char,
-        (name.len() - 1) as size_t,
-        b"\0" as *const u8 as *const ::core::ffi::c_char,
-        o_default,
-        0,
-        (*ctx.variable_globals.current_variable_set_list.get()).set,
-        NILF,
-    )?
-    .as_mut()
-    .expect("define_variable_in_set always returns a variable")
-    .set_special(1 as ::core::ffi::c_uint);
+    crate::variable::define_named(ctx, name, c"".as_ptr(), o_default, 0)?
+        .as_mut()
+        .expect("define_variable_in_set always returns a variable")
+        .set_special(1);
     Ok(())
 }
 /// Look up a variable whose name is a NUL-terminated byte literal, the shape
@@ -5211,7 +5171,7 @@ pub unsafe fn clean_jobserver(ctx: &crate::execctx::ExecContext, status: i32) {
         if status == 2 {
             // Keep the one implicit token; hand every other one back.
             while ctx.jobserver_tokens.0.fetch_sub(1, Ordering::Relaxed) > 1 {
-                jobserver_release(ctx, 0);
+                jobserver_release(ctx, false);
             }
         } else {
             crate::output::msg::error(
@@ -6181,6 +6141,78 @@ mod define_tty_var_tests {
         };
         assert_eq!(value, b"true");
         assert_eq!(export, v_export);
+    }
+}
+
+#[cfg(test)]
+mod define_special_tests {
+    use super::{define_special, lookup_named};
+    use crate::variable::{NILF, define_variable_in_set, o_default};
+    use std::ffi::CStr;
+
+    /// The pre-cleanup c2rust body, kept verbatim as a differential oracle.
+    unsafe fn define_special_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        name: &'static [u8],
+    ) -> Result<(), crate::build_result::BuildError> {
+        define_variable_in_set(
+            ctx,
+            name.as_ptr() as *const ::core::ffi::c_char,
+            (name.len() - 1) as libc::size_t,
+            b"\0" as *const u8 as *const ::core::ffi::c_char,
+            o_default,
+            0,
+            (*ctx.variable_globals.current_variable_set_list.get()).set,
+            NILF,
+        )?
+        .as_mut()
+        .expect("define_variable_in_set always returns a variable")
+        .set_special(1 as ::core::ffi::c_uint);
+        Ok(())
+    }
+
+    type Snapshot = (Vec<u8>, Vec<u8>, u32, u32, u32);
+
+    fn define_and_snapshot(
+        define: unsafe fn(
+            &crate::execctx::ExecContext,
+            &'static [u8],
+        ) -> Result<(), crate::build_result::BuildError>,
+        name: &'static [u8],
+    ) -> Snapshot {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context whose global set is initialized before use;
+        // `name` is NUL-terminated and the looked-up variable lives as long
+        // as `ctx`.
+        unsafe {
+            crate::variable::init_hash_global_variable_set(&ctx);
+            define(&ctx, name).expect("define failed");
+            let v = &*lookup_named(&ctx, name).expect("lookup failed");
+            (
+                CStr::from_ptr(v.name).to_bytes().to_vec(),
+                CStr::from_ptr(v.value).to_bytes().to_vec(),
+                v.special(),
+                v.origin as u32,
+                v.recursive(),
+            )
+        }
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        for name in [
+            &b"MAKEFLAGS\0"[..],
+            b".VARIABLES\0",
+            b".RECIPEPREFIX\0",
+            b".WARNINGS\0",
+        ] {
+            let new = define_and_snapshot(define_special, name);
+            let old = define_and_snapshot(define_special_unsafe_oracle, name);
+            assert_eq!(new, old);
+            assert_eq!(new.0, &name[..name.len() - 1]);
+            assert_eq!(new.2, 1);
+        }
     }
 }
 
@@ -7822,10 +7854,69 @@ mod decode_switches_error_paths {
         let ctx = ExecContext::default();
         let options = Options::new();
         *options.output_sync_option.borrow_mut() = Some("bogus".to_string());
-        // SAFETY: `decode_output_sync_flags` reads the two option strings,
-        // both of which are live `String`s here, and needs a valid context.
-        let r = unsafe { decode_output_sync_flags(&ctx, &options) };
+        let r = decode_output_sync_flags(&ctx, &options);
         assert_eq!(r, Err(BuildError::Failure));
+    }
+
+    /// The pre-cleanup c2rust-shaped implementation, kept verbatim as a
+    /// differential oracle for the safe `decode_output_sync_flags`.
+    unsafe fn decode_output_sync_flags_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        options: &Options,
+    ) -> Result<(), crate::build_result::BuildError> {
+        use super::{Floc, FmtArg, classify_output_sync, fatal_err, osync_parse_mutex, size_t};
+        if let Some(opt) = options.output_sync_option.borrow().as_ref() {
+            match classify_output_sync(opt.as_bytes()) {
+                Some(mode) => options.output_sync.set(mode),
+                None => {
+                    let c = ::std::ffi::CString::new(opt.as_bytes()).unwrap_or_default();
+                    return Err(fatal_err(
+                        ctx,
+                        ::core::ptr::null_mut::<Floc>(),
+                        opt.len() as size_t,
+                        b"unknown output-sync type '%s'\0"
+                            as *const u8 as *const ::core::ffi::c_char,
+                        &[FmtArg::Str((c.as_ptr()) as *const ::core::ffi::c_char)],
+                    ));
+                }
+            }
+        }
+        if let Some(mtx) = options.sync_mutex.borrow().as_ref() {
+            let c = ::std::ffi::CString::new(mtx.as_bytes()).unwrap_or_default();
+            osync_parse_mutex(ctx, &c)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_output_sync_flags_matches_unsafe_oracle() {
+        let inputs = [
+            None,
+            Some("none"),
+            Some("line"),
+            Some("target"),
+            Some("recurse"),
+            Some("bogus"),
+            Some(""),
+            Some("LINE"),
+        ];
+        for input in inputs {
+            let run = |oracle: bool| {
+                let _ctx = install_default_exec_context_for_test();
+                let ctx = ExecContext::default();
+                let options = Options::new();
+                *options.output_sync_option.borrow_mut() = input.map(str::to_string);
+                let r = if oracle {
+                    // SAFETY: the oracle only reads the live option `String`s
+                    // and a valid context, exactly like the safe version.
+                    unsafe { decode_output_sync_flags_unsafe_oracle(&ctx, &options) }
+                } else {
+                    decode_output_sync_flags(&ctx, &options)
+                };
+                (r, options.output_sync.get())
+            };
+            assert_eq!(run(false), run(true), "output-sync {input:?}");
+        }
     }
 
     #[test]
@@ -7840,8 +7931,7 @@ mod decode_switches_error_paths {
             let ctx = ExecContext::default();
             let options = Options::new();
             *options.output_sync_option.borrow_mut() = Some(name.to_string());
-            // SAFETY: as above.
-            let r = unsafe { decode_output_sync_flags(&ctx, &options) };
+            let r = decode_output_sync_flags(&ctx, &options);
             assert_eq!(r, Ok(()), "output-sync {name:?} should be accepted");
             assert_eq!(options.output_sync.get(), mode);
         }
@@ -7867,6 +7957,32 @@ mod decode_switches_error_paths {
         // `options` are freshly built and valid for the call.
         let r = unsafe { super::reset_makeflags(&ctx, &options, super::o_env) };
         assert!(r.is_ok(), "a clean context has no MAKEFLAGS to reject");
+    }
+
+    /// A `MAKEFLAGS` value is read back by name (the `NAME` literal and its
+    /// length) and decoded into `options`, including the dash-less legacy form.
+    #[test]
+    fn reset_makeflags_decodes_the_makeflags_variable() {
+        super::initialize_stopchar_map();
+        let _ctx = install_default_exec_context_for_test();
+        let ctx = ExecContext::default();
+        // SAFETY: the global variable set and builtin function table must exist
+        // before `decode_env_switches` and `define_makeflags` look anything up.
+        unsafe {
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::function::hash_init_function_table(&ctx);
+        }
+        // SAFETY: `define_named` copies the NUL-terminated value literal.
+        let defined = unsafe {
+            crate::variable::define_named(&ctx, b"MAKEFLAGS\0", c"k".as_ptr(), super::o_file, 0)
+        };
+        assert!(defined.is_ok());
+        let options = Options::new();
+        assert!(!options.keep_going.get());
+        // SAFETY: as in `reset_makeflags_succeeds_on_a_clean_context`.
+        let r = unsafe { super::reset_makeflags(&ctx, &options, super::o_env) };
+        assert!(r.is_ok());
+        assert!(options.keep_going.get(), "MAKEFLAGS=k must set keep_going");
     }
 
     #[test]

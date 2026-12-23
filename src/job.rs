@@ -1273,7 +1273,7 @@ fn release_jobserver_token(
     if jobserver_enabled(ctx) != 0 && jobserver_tokens(ctx) > 1 {
         // SAFETY: the jobserver is enabled, so its fds in `ctx.job_fds` were
         // set up by jobserver setup; releasing one token just writes a byte.
-        unsafe { jobserver_release(ctx, 1) };
+        unsafe { jobserver_release(ctx, true) };
         if 0x4_i32 & db_level(ctx) != 0 {
             crate::output::trace_parts(&[
                 b"Released token for child ",
@@ -4784,7 +4784,7 @@ mod free_child_tests {
             ));
         }
         if jobserver_enabled(ctx) != 0 && jobserver_tokens(ctx) > 1 {
-            jobserver_release(ctx, 1);
+            jobserver_release(ctx, true);
             if 0x4_i32 & db_level(ctx) != 0 {
                 crate::output::trace_parts(&[
                     b"Released token for child ",

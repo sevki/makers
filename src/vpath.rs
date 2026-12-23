@@ -693,14 +693,64 @@ struct VpathView<'a> {
 /// `searchpath` entries are valid NUL-terminated strings for `'a`.
 unsafe fn vpath_view<'a>(path: *const Vpath) -> Option<VpathView<'a>> {
     let vp = path.as_ref()?;
+    // Every string a node holds lives in the string cache, so the pattern and
+    // the directories all borrow through this one conversion.
+    let cstr = |s: *const c_char| -> &'a CStr { CStr::from_ptr(s) };
     Some(VpathView {
-        pattern: CStr::from_ptr(vp.pattern),
-        dirs: searchpath_entries(vp)
-            .iter()
-            .map(|&entry| CStr::from_ptr(entry))
-            .collect(),
+        pattern: cstr(vp.pattern),
+        dirs: searchpath_entries(vp).iter().copied().map(cstr).collect(),
         next: vp.next,
     })
+}
+
+#[cfg(test)]
+mod vpath_view_unsafe_oracle {
+    use {super::*, std::ffi::CString};
+
+    /// The pre-cleanup implementation, verbatim.
+    unsafe fn vpath_view_oracle<'a>(path: *const Vpath) -> Option<VpathView<'a>> {
+        let vp = path.as_ref()?;
+        Some(VpathView {
+            pattern: CStr::from_ptr(vp.pattern),
+            dirs: searchpath_entries(vp)
+                .iter()
+                .map(|&entry| CStr::from_ptr(entry))
+                .collect(),
+            next: vp.next,
+        })
+    }
+
+    #[test]
+    fn safe_matches_oracle() {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: a null pointer is the end of a chain.
+        assert!(unsafe { vpath_view(null()) }.is_none());
+        // SAFETY: as above.
+        assert!(unsafe { vpath_view_oracle(null()) }.is_none());
+
+        for (pat, dirs) in [("%.c", "src"), ("%.h", "inc:include:/usr/inc")] {
+            let pattern = CString::new(pat).unwrap();
+            let dirpath = CString::new(dirs).unwrap();
+            // SAFETY: owned NUL-terminated strings, leaked into the vpath chain.
+            unsafe { construct_vpath_list(&ctx, pattern.into_raw(), dirpath.into_raw()) }.unwrap();
+        }
+
+        let mut v: *const Vpath = ctx.vpaths.0.get();
+        let mut seen = 0;
+        // SAFETY: the chain was built by `construct_vpath_list` above and its
+        // strings are leaked, so every node stays valid for the test.
+        while let Some(new) = unsafe { vpath_view(v) } {
+            // SAFETY: as above.
+            let old = unsafe { vpath_view_oracle(v) }.unwrap();
+            assert_eq!(new.pattern, old.pattern);
+            assert_eq!(new.dirs, old.dirs);
+            assert_eq!(new.next, old.next);
+            seen += 1;
+            v = new.next;
+        }
+        assert_eq!(seen, 2);
+    }
 }
 
 /// Print the data base of VPATH search paths.

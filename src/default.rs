@@ -272,16 +272,7 @@ unsafe fn populate_suffixes(
     suffix_file: crate::file::FileId,
 ) -> Result<(), crate::build_result::BuildError> {
     if options.no_builtin_rules.get() {
-        define_variable_in_set(
-            ctx,
-            c"SUFFIXES".as_ptr(),
-            8,
-            c"".as_ptr(),
-            o_default,
-            0,
-            (*ctx.variable_globals.current_variable_set_list.get()).set,
-            null::<Floc>(),
-        )?;
+        crate::variable::define_named(ctx, b"SUFFIXES\0", c"".as_ptr(), o_default, 0)?;
     } else {
         install_builtin_suffixes(ctx, suffix_file)?;
     }
@@ -531,5 +522,64 @@ mod tests {
         assert_eq!(safe.len(), 35);
         assert_eq!(safe.first().map(|d| d.name.as_str()), Some(".out"));
         assert_eq!(safe.last().map(|d| d.name.as_str()), Some(".el"));
+    }
+
+    /// The pre-cleanup `--no-builtin-rules` branch of `populate_suffixes`,
+    /// kept verbatim as an oracle.
+    unsafe fn populate_suffixes_no_builtin_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+    ) -> Result<(), crate::build_result::BuildError> {
+        define_variable_in_set(
+            ctx,
+            c"SUFFIXES".as_ptr(),
+            8,
+            c"".as_ptr(),
+            o_default,
+            0,
+            (*ctx.variable_globals.current_variable_set_list.get()).set,
+            null::<Floc>(),
+        )?;
+        Ok(())
+    }
+
+    /// `(value, origin, recursive)` of `SUFFIXES` in `ctx`, if defined.
+    fn suffixes_var(ctx: &crate::execctx::ExecContext) -> Option<(Vec<u8>, u32, bool)> {
+        // SAFETY: single-threaded test; the lookup returns null or a live entry
+        // whose `value` is a NUL-terminated string owned by the variable set.
+        unsafe {
+            let v = crate::variable::lookup_variable(ctx, c"SUFFIXES".as_ptr(), 8)
+                .expect("lookup")
+                .as_ref()?;
+            Some((
+                core::ffi::CStr::from_ptr(v.value).to_bytes().to_vec(),
+                u32::from(v.origin()),
+                v.recursive() != 0,
+            ))
+        }
+    }
+
+    #[test]
+    fn populate_suffixes_no_builtin_matches_oracle() {
+        let options = crate::entry::Options::default();
+        options.no_builtin_rules.set(true);
+
+        let ctx = crate::execctx::ExecContext::default();
+        let suffix_file = enter_file(&ctx, b".SUFFIXES");
+        // SAFETY: single-threaded test with a fresh, exclusively owned context.
+        unsafe {
+            crate::variable::init_hash_global_variable_set(&ctx);
+            populate_suffixes(&ctx, &options, suffix_file).expect("populate");
+        }
+
+        let oracle_ctx = crate::execctx::ExecContext::default();
+        // SAFETY: as above.
+        unsafe {
+            crate::variable::init_hash_global_variable_set(&oracle_ctx);
+            populate_suffixes_no_builtin_unsafe_oracle(&oracle_ctx).expect("oracle");
+        }
+
+        let got = suffixes_var(&ctx);
+        assert_eq!(got, suffixes_var(&oracle_ctx));
+        assert_eq!(got, Some((Vec::new(), u32::from(o_default), false)));
     }
 }

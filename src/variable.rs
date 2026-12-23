@@ -899,7 +899,9 @@ pub unsafe fn undefine_variable_in_set(
         origin: 0,
         export: 0,
     };
-    let var_slot = hash_find_slot(&raw mut set.table, (&raw const var_key).cast());
+    let var_slot = hash_find_slot(&raw mut set.table, (&raw const var_key).cast())
+        .as_mut()
+        .expect("hash_find_slot always returns a slot");
     let v = *var_slot;
     if !is_real_item(v) {
         return Ok(());
@@ -912,7 +914,7 @@ pub unsafe fn undefine_variable_in_set(
         existing.set_origin(o_env_override);
     }
     if origin >= existing.origin() {
-        hash_delete_at(&raw mut set.table, var_slot.cast_const().cast());
+        hash_delete_at(&mut set.table, var_slot);
         free_variable_name_and_value(v);
         free(v);
         if ::core::ptr::eq(set_ptr, global) {
@@ -1272,35 +1274,144 @@ pub unsafe fn push_new_variable_scope(ctx: &crate::execctx::ExecContext) -> *mut
     }
     ctx.variable_globals.current_variable_set_list.get()
 }
+/// Tear down the innermost variable scope pushed by
+/// [`push_new_variable_scope`] (or installed from [`create_new_variable_set`]),
+/// freeing its set list node and every variable in its set.
+///
+/// When the current scope is the global set list itself, the pushed scope's
+/// set was swapped into it on push, so the parent node's set is swapped back
+/// and the parent node is the one released.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `ctx`'s current variable set list must be a live, xmalloc-owned scope
+/// chain whose head has a non-null `next`, and no other borrow of the nodes
+/// or sets involved may be live for the call.
 pub unsafe fn pop_variable_scope(ctx: &crate::execctx::ExecContext) {
-    let setlist: *mut variable_set_list;
-    let set: *mut variable_set;
-    let global_setlist_ptr = ctx.variable_globals.global_setlist.as_ptr();
-    let cur = ctx.variable_globals.current_variable_set_list.get();
-    if !(*cur).next.is_null() {} else {
-        panic!("assertion failed: current_variable_set_list->next != NULL");
-    };
-    if cur != global_setlist_ptr {
-        setlist = cur;
-        set = (*setlist).set;
-        ctx.variable_globals
-            .current_variable_set_list
-            .set((*setlist).next);
+    let globals = &ctx.variable_globals;
+    let global_setlist_ptr = globals.global_setlist.as_ptr();
+    let cur_ptr = globals.current_variable_set_list.get();
+    let cur = &mut *cur_ptr;
+    assert!(
+        !cur.next.is_null(),
+        "assertion failed: current_variable_set_list->next != NULL"
+    );
+    let (setlist, set) = if cur_ptr == global_setlist_ptr {
+        // The global node holds the pushed set; hand it back and drop the
+        // parent node instead, so `global_setlist`'s address stays fixed.
+        let parent = &mut *cur.next;
+        let set = ::core::mem::replace(&mut cur.set, parent.set);
+        cur.next = parent.next;
+        cur.next_is_parent = parent.next_is_parent;
+        (::core::ptr::from_mut(parent), set)
     } else {
-        setlist = (*global_setlist_ptr).next;
-        set = (*global_setlist_ptr).set;
-        (*global_setlist_ptr).set = (*setlist).set;
-        (*global_setlist_ptr).next = (*setlist).next;
-        (*global_setlist_ptr).next_is_parent = (*setlist).next_is_parent;
+        globals.current_variable_set_list.set(cur.next);
+        (cur_ptr, cur.set)
+    };
+    free(setlist.cast());
+    let table = &mut (*set).table;
+    hash_map(table, free_variable_name_and_value);
+    hash_free(table, true);
+    free(set.cast());
+}
+
+#[cfg(test)]
+mod pop_variable_scope_tests {
+    use super::*;
+    use crate::execctx::{Config, ExecContext};
+
+    /// The c2rust translation of `pop_variable_scope`, kept verbatim as a
+    /// differential oracle for the cleaned-up version.
+    unsafe fn pop_variable_scope_unsafe_oracle(ctx: &ExecContext) {
+        let setlist: *mut variable_set_list;
+        let set: *mut variable_set;
+        let global_setlist_ptr = ctx.variable_globals.global_setlist.as_ptr();
+        let cur = ctx.variable_globals.current_variable_set_list.get();
+        if !(*cur).next.is_null() {} else {
+            panic!("assertion failed: current_variable_set_list->next != NULL");
+        };
+        if cur != global_setlist_ptr {
+            setlist = cur;
+            set = (*setlist).set;
+            ctx.variable_globals
+                .current_variable_set_list
+                .set((*setlist).next);
+        } else {
+            setlist = (*global_setlist_ptr).next;
+            set = (*global_setlist_ptr).set;
+            (*global_setlist_ptr).set = (*setlist).set;
+            (*global_setlist_ptr).next = (*setlist).next;
+            (*global_setlist_ptr).next_is_parent = (*setlist).next_is_parent;
+        }
+        free(setlist as *mut ::core::ffi::c_void);
+        hash_map(&mut (*set).table, free_variable_name_and_value);
+        hash_free(&mut (*set).table, true);
+        free(set as *mut ::core::ffi::c_void);
     }
-    free(setlist as *mut ::core::ffi::c_void);
-    hash_map(&mut (*set).table, free_variable_name_and_value);
-    hash_free(&mut (*set).table, true);
-    free(set as *mut ::core::ffi::c_void);
+
+    fn fresh_ctx() -> ExecContext {
+        ExecContext::new(Config {
+            makelevel: 0,
+            ..Default::default()
+        })
+    }
+
+    /// Observable scope-chain state: the current list, plus the global node's
+    /// set/next/next_is_parent (compared relative to each context's own
+    /// global records so two contexts can be checked against each other).
+    fn snapshot(ctx: &ExecContext) -> (bool, bool, bool, bool) {
+        let g = ctx.variable_globals.global_setlist.as_ptr();
+        // SAFETY: `g` is the context's own boxed global set list.
+        let gl = unsafe { &*g };
+        (
+            ctx.variable_globals.current_variable_set_list.get() == g,
+            gl.set == ctx.variable_globals.global_variable_set.as_ptr(),
+            gl.next.is_null(),
+            gl.next_is_parent != 0,
+        )
+    }
+
+    fn drive(pop: unsafe fn(&ExecContext)) -> Vec<(bool, bool, bool, bool)> {
+        let ctx = fresh_ctx();
+        let mut states = vec![snapshot(&ctx)];
+        // SAFETY: every scope is created by the crate's own allocators and
+        // popped exactly once, innermost first.
+        unsafe {
+            // Global-node branch: push swaps the new set into the global node.
+            push_new_variable_scope(&ctx);
+            states.push(snapshot(&ctx));
+            pop(&ctx);
+            states.push(snapshot(&ctx));
+            // Non-global branch: a throwaway scope installed on top.
+            let scope = create_new_variable_set(&ctx);
+            ctx.variable_globals.current_variable_set_list.set(scope);
+            states.push(snapshot(&ctx));
+            pop(&ctx);
+            states.push(snapshot(&ctx));
+            // Nested: non-global scope above a pushed one.
+            push_new_variable_scope(&ctx);
+            let scope = create_new_variable_set(&ctx);
+            ctx.variable_globals.current_variable_set_list.set(scope);
+            pop(&ctx);
+            states.push(snapshot(&ctx));
+            pop(&ctx);
+            states.push(snapshot(&ctx));
+        }
+        states
+    }
+
+    #[test]
+    fn pop_variable_scope_matches_oracle() {
+        let new = drive(pop_variable_scope);
+        let old = drive(pop_variable_scope_unsafe_oracle);
+        assert_eq!(new, old);
+        // After every pop the chain is back at the pristine global state.
+        let pristine = new[0];
+        assert!(pristine.0 && pristine.1);
+        assert_eq!(new[2], pristine);
+        assert_eq!(new[4], pristine);
+        assert_eq!(new[6], pristine);
+    }
 }
 /// # Safety
 ///
@@ -1728,33 +1839,21 @@ pub unsafe fn merge_variable_set_lists(
         }
     }
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-/// The `$(dir ...)`/`$(notdir ...)` automatic variables, defined verbatim by
-/// [`define_automatic_variables`]. Each entry is `(name, body)`, both
-/// Render `MAKE_VERSION` into `buf`: the version string, plus `-<description>`
-/// when a remote job backend is configured.
-///
-/// # Safety
-///
-/// `buf` must point to a writable buffer large enough for the version string
-/// and the backend description.
-unsafe fn write_make_version(ctx: &crate::execctx::ExecContext, buf: *mut ::core::ffi::c_char) {
-    sprintf(
-        buf,
-        b"%s%s%s\0" as *const u8 as *const ::core::ffi::c_char,
-        crate::version::version_string(),
-        match ctx.remote_backend.0.description() {
-            None => b"\0" as *const u8 as *const ::core::ffi::c_char,
-            Some(_) => b"-\0" as *const u8 as *const ::core::ffi::c_char,
-        },
-        match ctx.remote_backend.0.description() {
-            None => b"\0" as *const u8 as *const ::core::ffi::c_char,
-            Some(desc) => desc.as_ptr(),
-        },
-    );
+/// The NUL-terminated value of `MAKELEVEL`: the recursion depth in decimal.
+fn makelevel_value(ctx: &crate::execctx::ExecContext) -> Vec<u8> {
+    format!("{}\0", ctx.makelevel()).into_bytes()
+}
+/// The NUL-terminated value of `MAKE_VERSION`: the version string, plus
+/// `-<description>` when a remote job backend is configured.
+fn make_version_value(ctx: &crate::execctx::ExecContext) -> Vec<u8> {
+    let version = crate::version::PACKAGE_VERSION.trim_end_matches('\0');
+    let mut value = version.as_bytes().to_vec();
+    if let Some(desc) = ctx.remote_backend.0.description() {
+        value.push(b'-');
+        value.extend_from_slice(desc.to_bytes());
+    }
+    value.push(0);
+    value
 }
 /// Seed `SHELL` and `MAKEFILES`, the two automatic variables that need more
 /// than a name and a body: `SHELL` falls back to the built-in default when the
@@ -1778,6 +1877,8 @@ unsafe fn seed_shell_and_makefiles(
     makefiles.set_export(v_ifset);
     Ok(())
 }
+/// The `$(dir ...)`/`$(notdir ...)` automatic variables, defined verbatim by
+/// [`define_automatic_variables`]. Each entry is `(name, body)`, both
 /// NUL-terminated so they can be handed straight to the variable layer.
 const AUTOMATIC_PATTERN_VARS: &[(&[u8], &[u8])] = &[
     (b"+F\0", b"$(notdir $+)\0"),
@@ -1795,31 +1896,25 @@ const AUTOMATIC_PATTERN_VARS: &[(&[u8], &[u8])] = &[
     (b"?F\0", b"$(notdir $?)\0"),
     (b"^F\0", b"$(notdir $^)\0"),
 ];
+/// Define the variables `make` provides before reading any makefile:
+/// `MAKELEVEL`, `MAKE_VERSION`, `MAKE_HOST`, `SHELL`, `MAKEFILES`, and the
+/// `$(@D)`/`$(@F)`-style automatic variables.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `ctx` must have its global variable set initialized.
 pub unsafe fn define_automatic_variables(
     ctx: &crate::execctx::ExecContext,
 ) -> Result<(), crate::build_result::BuildError> {
-    let mut buf: [::core::ffi::c_char; 200] = [0; 200];
-    sprintf(
-        &raw mut buf as *mut ::core::ffi::c_char,
-        b"%u\0" as *const u8 as *const ::core::ffi::c_char,
-        ctx.makelevel(),
-    );
-    define_named(
-        ctx,
-        b"MAKELEVEL\0",
-        &raw mut buf as *mut ::core::ffi::c_char,
-        o_env,
-        0,
-    )?;
-    write_make_version(ctx, &raw mut buf as *mut ::core::ffi::c_char);
+    // `define_named` copies the value, so these buffers only need to outlive
+    // each call.
+    let makelevel = makelevel_value(ctx);
+    define_named(ctx, b"MAKELEVEL\0", makelevel.as_ptr().cast(), o_env, 0)?;
+    let make_version = make_version_value(ctx);
     define_named(
         ctx,
         b"MAKE_VERSION\0",
-        &raw mut buf as *mut ::core::ffi::c_char,
+        make_version.as_ptr().cast(),
         o_default,
         0,
     )?;
@@ -1836,16 +1931,8 @@ pub unsafe fn define_automatic_variables(
     // a table keeps this frame from carrying one decision point per definition
     // now that each can be refused (#442).
     AUTOMATIC_PATTERN_VARS.iter().try_for_each(|&(name, body)| {
-        define_named(
-            ctx,
-            name,
-            body.as_ptr() as *const ::core::ffi::c_char,
-            o_automatic,
-            1,
-        ).map(|_| ())
-    })?;
-
-    Ok(())
+        define_named(ctx, name, body.as_ptr().cast(), o_automatic, 1).map(|_| ())
+    })
 }
 /// Pure decision behind [`should_export`]: given a variable's export mode,
 /// origin, whether it is exportable, and the `export_all_variables` flag,
@@ -2927,8 +3014,8 @@ unsafe fn set_env_override(item: *const ::core::ffi::c_void, arg: *mut ::core::f
 /// translation; all pointer arguments must be valid for the call.
 pub unsafe fn reset_env_override(ctx: &crate::execctx::ExecContext) {
     hash_map_arg(
-        &raw mut (*ctx.variable_globals.global_variable_set.as_ptr()).table,
-        Some(set_env_override),
+        &mut (*ctx.variable_globals.global_variable_set.as_ptr()).table,
+        set_env_override,
         ctx as *const crate::execctx::ExecContext as *mut ::core::ffi::c_void,
     );
 }
@@ -3039,10 +3126,10 @@ unsafe fn print_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi
 /// `set` must point at a live, initialised [`variable_set`] whose table
 /// holds valid `variable` records.
 unsafe fn print_variable_set(set: *mut variable_set) {
-    let table = &raw mut (*set).table;
-    hash_map_arg(table, Some(print_variable), c"".as_ptr().cast_mut().cast());
+    let table = &mut (*set).table;
+    hash_map_arg(table, print_variable, c"".as_ptr().cast_mut().cast());
     crate::output::trace_out(b"# variable set hash-table stats:\n# ");
-    hash_print_stats(&*table);
+    hash_print_stats(table);
     crate::output::trace_out(b"\n");
 }
 /// # Safety
@@ -5263,5 +5350,76 @@ mod populate_set_from_targets_tests {
         assert_eq!(synth.defined_in, None);
         assert_eq!(synth.defined_lineno, 0);
         assert!(synth.private_var && synth.special && synth.recursive);
+    }
+}
+
+#[cfg(test)]
+mod define_automatic_variables_tests {
+    use {
+        super::{make_version_value, makelevel_value},
+        crate::execctx::ExecContext,
+        libc::sprintf,
+    };
+
+    /// The original c2rust `MAKE_VERSION` rendering, kept as a differential
+    /// oracle for [`make_version_value`].
+    unsafe fn write_make_version_unsafe_oracle(ctx: &ExecContext, buf: *mut ::core::ffi::c_char) {
+        sprintf(
+            buf,
+            b"%s%s%s\0" as *const u8 as *const ::core::ffi::c_char,
+            crate::version::version_string(),
+            match ctx.remote_backend.0.description() {
+                None => b"\0" as *const u8 as *const ::core::ffi::c_char,
+                Some(_) => b"-\0" as *const u8 as *const ::core::ffi::c_char,
+            },
+            match ctx.remote_backend.0.description() {
+                None => b"\0" as *const u8 as *const ::core::ffi::c_char,
+                Some(desc) => desc.as_ptr(),
+            },
+        );
+    }
+
+    /// The original c2rust `MAKELEVEL` rendering, kept as a differential
+    /// oracle for [`makelevel_value`].
+    unsafe fn write_makelevel_unsafe_oracle(level: u32, buf: *mut ::core::ffi::c_char) {
+        sprintf(
+            buf,
+            b"%u\0" as *const u8 as *const ::core::ffi::c_char,
+            level,
+        );
+    }
+
+    /// The C string in `buf`, as bytes including its terminating NUL.
+    fn nul_terminated(buf: &[::core::ffi::c_char; 200]) -> Vec<u8> {
+        // SAFETY: the oracle wrote a NUL-terminated string into `buf`.
+        let s = unsafe { ::core::ffi::CStr::from_ptr(buf.as_ptr()) };
+        s.to_bytes_with_nul().to_vec()
+    }
+
+    #[test]
+    fn make_version_matches_unsafe_oracle() {
+        let ctx = ExecContext::default();
+        let mut buf: [::core::ffi::c_char; 200] = [0; 200];
+        // SAFETY: `buf` is 200 bytes, far more than the version string plus
+        // any backend description.
+        unsafe { write_make_version_unsafe_oracle(&ctx, buf.as_mut_ptr()) };
+        let safe = make_version_value(&ctx);
+        assert_eq!(safe, nul_terminated(&buf));
+        assert!(safe.starts_with(env!("CARGO_PKG_VERSION").as_bytes()));
+    }
+
+    #[test]
+    fn makelevel_matches_unsafe_oracle() {
+        let ctx = ExecContext::default();
+        let mut buf: [::core::ffi::c_char; 200] = [0; 200];
+        // SAFETY: `buf` holds any decimal `u32` with room to spare.
+        unsafe { write_makelevel_unsafe_oracle(ctx.makelevel(), buf.as_mut_ptr()) };
+        assert_eq!(makelevel_value(&ctx), nul_terminated(&buf));
+        for level in [0u32, 1, 9, 10, u32::MAX] {
+            let mut buf: [::core::ffi::c_char; 200] = [0; 200];
+            // SAFETY: as above.
+            unsafe { write_makelevel_unsafe_oracle(level, buf.as_mut_ptr()) };
+            assert_eq!(format!("{level}\0").into_bytes(), nul_terminated(&buf));
+        }
     }
 }

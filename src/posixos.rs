@@ -35,9 +35,7 @@ use crate::{
     entry::db_level,
     floc::Floc,
     misc::{get_tmpdir, make_pid, open_named_tmpfd, xmalloc},
-    output::{
-        FmtArg, INTSTR_LENGTH, fatal_err, perror_with_name, pfatal_with_name, pfatal_with_name_err,
-    },
+    output::{FmtArg, fatal_err, perror_with_name, pfatal_with_name, pfatal_with_name_err},
 };
 
 /// `check_io_state` bits (see os.h).
@@ -477,26 +475,25 @@ pub unsafe fn jobserver_parse_auth(
     Ok(true)
 }
 
-/// Return an `xmalloc`'d `--jobserver-auth` value describing this
-/// jobserver.
+/// The `--jobserver-auth` value describing this jobserver: `fifo:<path>`
+/// for a fifo jobserver, otherwise `<rfd>,<wfd>`.
 ///
-/// # Safety
-/// The jobserver must be set up; must run single-threaded.
-pub unsafe fn jobserver_get_auth(ctx: &crate::execctx::ExecContext) -> *mut c_char {
+/// The jobserver must already be set up. A non-UTF-8 fifo path is converted
+/// lossily, the same way the caller used to convert the C string.
+pub fn jobserver_get_auth(ctx: &crate::execctx::ExecContext) -> String {
     if js_type_get(ctx) == JsType::Fifo {
         let fifo_name = ctx
             .fifo_name
             .get()
             .expect("a fifo jobserver always has a recorded path");
-        let auth =
-            xmalloc(fifo_name.count_bytes() + FIFO_PREFIX.to_bytes().len() + 1) as *mut c_char;
-        sprintf(auth, c"fifo:%s".as_ptr(), fifo_name.as_ptr());
-        auth
+        format!(
+            "{}{}",
+            FIFO_PREFIX.to_string_lossy(),
+            fifo_name.to_string_lossy()
+        )
     } else {
-        let fds = ctx.job_fds.0.get();
-        let auth = xmalloc(INTSTR_LENGTH * 2 + 2) as *mut c_char;
-        sprintf(auth, c"%d,%d".as_ptr(), fds[0], fds[1]);
-        auth
+        let [rfd, wfd] = ctx.job_fds.0.get();
+        format!("{rfd},{wfd}")
     }
 }
 
@@ -515,9 +512,33 @@ pub fn jobserver_enabled(ctx: &crate::execctx::ExecContext) -> c_uint {
     (js_type_get(ctx) != JsType::None) as c_uint
 }
 
+/// Close `fd` if it is a live descriptor (`>= 0`); errors are ignored, as in
+/// the C original.
+fn close_if_open(fd: i32) {
+    if fd >= 0 {
+        // SAFETY: `close` takes a plain integer and touches no Rust memory;
+        // the fd is one the jobserver owns and forgets right after this call.
+        unsafe { close(fd) };
+    }
+}
+
+/// unlink(2) the fifo at `name`, retrying on EINTR. Failure is ignored (the
+/// C original discards `unlink`'s result too).
+fn unlink_fifo(name: &CStr) {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "wasi")]
+    use std::os::wasi::ffi::OsStrExt;
+    let path = std::ffi::OsStr::from_bytes(name.to_bytes());
+    while let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            break;
+        }
+    }
+}
+
 /// Close down the jobserver, unlinking the fifo if we created it.
 ///
-/// # Safety
 /// Must run single-threaded. Also called from the fatal-signal path (where
 /// it avoids freeing), so it reaches `main_0`'s live context through the
 /// `CTX_PTR` borrow channel rather than taking `&ExecContext` — and, since
@@ -525,37 +546,29 @@ pub fn jobserver_enabled(ctx: &crate::execctx::ExecContext) -> c_uint {
 /// context installed at all, `try_with_exec_context` treats that as "no
 /// fds/fifo to clear" rather than panicking, matching the former statics'
 /// all-default behavior outside `main_0`.
-pub unsafe fn jobserver_clear() {
+pub fn jobserver_clear() {
     crate::entry::try_with_exec_context(|ctx| {
-        let fds = ctx.job_fds.0.get();
-        if fds[0] >= 0 {
-            close(fds[0]);
-        }
-        if fds[1] >= 0 {
-            close(fds[1]);
-        }
+        let [rfd, wfd] = ctx.job_fds.0.get();
+        close_if_open(rfd);
+        close_if_open(wfd);
         ctx.job_fds.0.set([-1, -1]);
 
+        let job_root = ctx.job_root.0.load(Ordering::Relaxed);
         if handling_fatal_signal(ctx) {
             // The signal path only reads the name: it neither frees nor
             // clears it (the process is about to die), and `try_with` never
             // blocks or allocates. If the lock is held at this instant, the
             // fifo file is left behind (see `SignalPathCell`).
-            if ctx.job_root.0.load(Ordering::Relaxed) {
-                let _ = ctx
-                    .fifo_name
-                    .try_with(|name| crate::misc::unlink_c(name.as_ptr()));
+            if job_root {
+                let _ = ctx.fifo_name.try_with(unlink_fifo);
             }
         } else if let Some(name) = ctx.fifo_name.take() {
-            if ctx.job_root.0.load(Ordering::Relaxed) {
-                let _ = crate::misc::unlink_c(name.as_ptr());
+            if job_root {
+                unlink_fifo(&name);
             }
         }
 
-        let rfd = job_rfd(ctx);
-        if rfd >= 0 {
-            close(rfd);
-        }
+        close_if_open(job_rfd(ctx));
         ctx.job_rfd.0.store(-1, Ordering::Relaxed);
 
         js_type_set(ctx, JsType::None);
@@ -577,18 +590,18 @@ pub unsafe fn jobserver_clear() {
 ///
 /// # Safety
 /// The jobserver must be set up; must run single-threaded.
-pub unsafe fn jobserver_release(ctx: &crate::execctx::ExecContext, is_fatal: i32) {
-    let mut r: i32;
+pub unsafe fn jobserver_release(ctx: &crate::execctx::ExecContext, is_fatal: bool) {
     let wfd = ctx.job_fds.0.get()[1];
-    let token_byte: c_char = token;
-    loop {
-        r = write(wfd, &raw const token_byte as *const c_void, 1) as i32;
-        if !(r == -1 && *__errno_location() == EINTR) {
-            break;
+    // Retry on EINTR; any other outcome (one byte written, or a real error)
+    // ends the loop.
+    let written = loop {
+        let n = write(wfd, ::core::ptr::from_ref(&token).cast(), 1);
+        if n != -1 || last_errno() != EINTR {
+            break n;
         }
-    }
-    if r != 1 {
-        if is_fatal != 0 {
+    };
+    if written != 1 {
+        if is_fatal {
             pfatal_with_name(ctx, c"write jobserver".as_ptr());
         }
         perror_with_name(ctx, c"write".as_ptr(), c"".as_ptr());
@@ -1152,8 +1165,70 @@ fn anon_unlinked_tmp() -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::error;
+    use crate::output::{INTSTR_LENGTH, error};
     use libc::{O_RDONLY, O_RDWR, sscanf, strncmp};
+
+    /// The c2rust `jobserver_get_auth`, kept verbatim as a differential
+    /// oracle: an `xmalloc`'d, `sprintf`-formatted auth string.
+    unsafe fn jobserver_get_auth_unsafe_oracle(ctx: &crate::execctx::ExecContext) -> *mut c_char {
+        if js_type_get(ctx) == JsType::Fifo {
+            let fifo_name = ctx
+                .fifo_name
+                .get()
+                .expect("a fifo jobserver always has a recorded path");
+            let auth =
+                xmalloc(fifo_name.count_bytes() + FIFO_PREFIX.to_bytes().len() + 1) as *mut c_char;
+            sprintf(auth, c"fifo:%s".as_ptr(), fifo_name.as_ptr());
+            auth
+        } else {
+            let fds = ctx.job_fds.0.get();
+            let auth = xmalloc(INTSTR_LENGTH * 2 + 2) as *mut c_char;
+            sprintf(auth, c"%d,%d".as_ptr(), fds[0], fds[1]);
+            auth
+        }
+    }
+
+    #[test]
+    fn jobserver_get_auth_matches_oracle() {
+        let ctx = crate::entry::install_default_exec_context_for_test();
+        let saved_type = js_type_get(&ctx);
+        let saved_fds = ctx.job_fds.0.get();
+        let saved_name = ctx.fifo_name.take();
+
+        let check = |case: &str| {
+            let new = jobserver_get_auth(&ctx);
+            // SAFETY: the oracle returns a fresh `xmalloc`'d NUL-terminated
+            // string, read once and freed once here.
+            let old = unsafe {
+                let p = jobserver_get_auth_unsafe_oracle(&ctx);
+                let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+                libc::free(p.cast());
+                s
+            };
+            assert_eq!(new, old, "{case}");
+        };
+
+        for (ty, fds) in [
+            (JsType::Pipe, [3, 4]),
+            (JsType::Pipe, [-1, -1]),
+            (JsType::Pipe, [i32::MAX, i32::MIN]),
+            (JsType::None, [7, 0]),
+        ] {
+            js_type_set(&ctx, ty);
+            ctx.job_fds.0.set(fds);
+            check(&format!("type {} fds {fds:?}", ty as u8));
+        }
+
+        js_type_set(&ctx, JsType::Fifo);
+        for name in [c"/tmp/GmFIFO123", c"", c"/tmp/dir with space/\xffx"] {
+            ctx.fifo_name.set(Some(name.to_owned()));
+            check(&format!("fifo {name:?}"));
+        }
+
+        js_type_set(&ctx, saved_type);
+        ctx.job_fds.0.set(saved_fds);
+        ctx.fifo_name.set(saved_name);
+    }
 
     /// The c2rust `O_TMPFILE` open loop from `os_anontmp`, kept verbatim as
     /// a differential oracle for `open_tmpfile_in`. Returns the fd or errno.
@@ -1396,6 +1471,55 @@ mod tests {
         let left = ctx.job_fds.0.get();
         assert_eq!(left[1], -1, "write side closed and recorded as -1");
         unsafe { libc::close(left[0]) };
+    }
+
+    /// The c2rust body of `jobserver_release`, kept verbatim as a
+    /// differential oracle for the cleaned-up version.
+    unsafe fn jobserver_release_unsafe_oracle(ctx: &crate::execctx::ExecContext, is_fatal: i32) {
+        let mut r: i32;
+        let wfd = ctx.job_fds.0.get()[1];
+        let token_byte: c_char = token;
+        loop {
+            r = write(wfd, &raw const token_byte as *const c_void, 1) as i32;
+            if !(r == -1 && *__errno_location() == EINTR) {
+                break;
+            }
+        }
+        if r != 1 {
+            if is_fatal != 0 {
+                pfatal_with_name(ctx, c"write jobserver".as_ptr());
+            }
+            perror_with_name(ctx, c"write".as_ptr(), c"".as_ptr());
+        }
+    }
+
+    /// `jobserver_release` writes exactly one `+` token to the jobserver's
+    /// write end, same as the c2rust oracle; with a bad write fd and
+    /// `is_fatal == false` both report the error and return.
+    #[test]
+    fn jobserver_release_matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        let mut fds: [i32; 2] = [-1, -1];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe()");
+        ctx.job_fds.0.set(fds);
+
+        unsafe { jobserver_release(&ctx, false) };
+        unsafe { jobserver_release_unsafe_oracle(&ctx, 0) };
+        unsafe { jobserver_release(&ctx, true) };
+        unsafe { jobserver_release_unsafe_oracle(&ctx, 1) };
+
+        let mut buf = [0u8; 8];
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(n, 4, "one token byte per release");
+        assert_eq!(&buf[..4], b"++++");
+
+        // A closed write end: both versions report and return (non-fatal).
+        unsafe { libc::close(fds[1]) };
+        ctx.job_fds.0.set([fds[0], -1]);
+        unsafe { jobserver_release(&ctx, false) };
+        unsafe { jobserver_release_unsafe_oracle(&ctx, 0) };
+
+        unsafe { libc::close(fds[0]) };
     }
 
     /// An empty jobserver pipe drains to zero tokens rather than blocking:
@@ -2151,7 +2275,7 @@ mod tests {
         let (path, name) = make("child");
         ctx.job_root.0.store(false, Ordering::Relaxed);
         ctx.fifo_name.set(Some(name));
-        unsafe { jobserver_clear() };
+        jobserver_clear();
         assert!(path.exists(), "a non-root must not unlink the fifo");
         assert!(ctx.fifo_name.get().is_none());
         std::fs::remove_file(&path).unwrap();
@@ -2160,7 +2284,7 @@ mod tests {
         let (path, name) = make("root");
         ctx.job_root.0.store(true, Ordering::Relaxed);
         ctx.fifo_name.set(Some(name));
-        unsafe { jobserver_clear() };
+        jobserver_clear();
         assert!(!path.exists(), "the job root unlinks its fifo");
         assert!(ctx.fifo_name.get().is_none());
 
@@ -2168,11 +2292,106 @@ mod tests {
         let (path, name) = make("signal");
         ctx.fifo_name.set(Some(name.clone()));
         ctx.handling_fatal_signal.0.store(true, Ordering::Relaxed);
-        unsafe { jobserver_clear() };
+        jobserver_clear();
         ctx.handling_fatal_signal.0.store(false, Ordering::Relaxed);
         assert!(!path.exists(), "the signal path still unlinks the fifo");
         assert_eq!(ctx.fifo_name.get().as_deref(), Some(name.as_c_str()));
         ctx.fifo_name.set(None);
+    }
+
+    /// The c2rust `jobserver_clear`, kept verbatim as a differential oracle
+    /// for the safe version.
+    unsafe fn jobserver_clear_unsafe_oracle() {
+        crate::entry::try_with_exec_context(|ctx| {
+            let fds = ctx.job_fds.0.get();
+            if fds[0] >= 0 {
+                close(fds[0]);
+            }
+            if fds[1] >= 0 {
+                close(fds[1]);
+            }
+            ctx.job_fds.0.set([-1, -1]);
+
+            if handling_fatal_signal(ctx) {
+                if ctx.job_root.0.load(Ordering::Relaxed) {
+                    let _ = ctx
+                        .fifo_name
+                        .try_with(|name| crate::misc::unlink_c(name.as_ptr()));
+                }
+            } else if let Some(name) = ctx.fifo_name.take() {
+                if ctx.job_root.0.load(Ordering::Relaxed) {
+                    let _ = crate::misc::unlink_c(name.as_ptr());
+                }
+            }
+
+            let rfd = job_rfd(ctx);
+            if rfd >= 0 {
+                close(rfd);
+            }
+            ctx.job_rfd.0.store(-1, Ordering::Relaxed);
+
+            js_type_set(ctx, JsType::None);
+        });
+    }
+
+    /// Drive the safe `jobserver_clear` and its preserved oracle through
+    /// every (job root, fatal signal) combination with live pipe fds, a
+    /// dup'd read fd, and a fifo file, and assert identical end states.
+    #[test]
+    fn jobserver_clear_matches_unsafe_oracle() {
+        let ctx = crate::entry::install_default_exec_context_for_test();
+        let is_open = |fd: i32| unsafe { fcntl(fd, libc::F_GETFD) } != -1;
+        let run = |use_oracle: bool, root: bool, signal: bool| {
+            let path = std::env::temp_dir().join(format!(
+                "makers_fifo_oracle_{}_{use_oracle}_{root}_{signal}",
+                std::process::id()
+            ));
+            std::fs::write(&path, b"").unwrap();
+            let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+            let dup_rfd = unsafe { libc::dup(fds[0]) };
+            assert!(dup_rfd >= 0);
+            ctx.job_fds.0.set(fds);
+            ctx.job_rfd.0.store(dup_rfd, Ordering::Relaxed);
+            js_type_set(ctx, JsType::Pipe);
+            ctx.job_root.0.store(root, Ordering::Relaxed);
+            ctx.fifo_name.set(Some(name));
+            ctx.handling_fatal_signal.0.store(signal, Ordering::Relaxed);
+            if use_oracle {
+                unsafe { jobserver_clear_unsafe_oracle() };
+            } else {
+                jobserver_clear();
+            }
+            ctx.handling_fatal_signal.0.store(false, Ordering::Relaxed);
+            let state = (
+                path.exists(),
+                ctx.fifo_name.take(),
+                ctx.job_fds.0.get(),
+                job_rfd(ctx),
+                js_type_get(ctx) == JsType::None,
+                [fds[0], fds[1], dup_rfd].map(is_open),
+            );
+            let _ = std::fs::remove_file(&path);
+            // Normalize the per-run path so the two runs compare equal.
+            (
+                state.0,
+                state.1.is_some(),
+                state.2,
+                state.3,
+                state.4,
+                state.5,
+            )
+        };
+        for root in [false, true] {
+            for signal in [false, true] {
+                assert_eq!(
+                    run(false, root, signal),
+                    run(true, root, signal),
+                    "root {root}, signal {signal}"
+                );
+            }
+        }
     }
 
     /// `osync_clear`: only the process that created the lock file

@@ -859,11 +859,11 @@ unsafe fn owned_nul_bytes(produced: *mut ::core::ffi::c_char) -> Vec<u8> {
     if produced.is_null() {
         return vec![0];
     }
-    let len = strlen(produced) as usize;
-    let mut v = ::core::slice::from_raw_parts(produced as *const u8, len).to_vec();
-    v.push(0);
-    free(produced as *mut ::core::ffi::c_void);
-    v
+    let bytes = ::core::ffi::CStr::from_ptr(produced)
+        .to_bytes_with_nul()
+        .to_vec();
+    free(produced.cast());
+    bytes
 }
 /// Walk the variable-set chain outward from `set`, concatenating every
 /// `+=`-style definition of `name` (outermost first) into the variable buffer,
@@ -2519,6 +2519,55 @@ mod append_override_parent_oracle {
                     "outer = {outer:?}, append = {append}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod owned_nul_bytes_oracle {
+    //! The pre-cleanup `owned_nul_bytes`, kept verbatim as a differential
+    //! oracle for the `CStr`-based version.
+
+    use {
+        super::owned_nul_bytes,
+        libc::{free, strdup, strlen},
+        std::ffi::CString,
+    };
+
+    unsafe fn owned_nul_bytes_unsafe_oracle(produced: *mut ::core::ffi::c_char) -> Vec<u8> {
+        if produced.is_null() {
+            return vec![0];
+        }
+        let len = strlen(produced) as usize;
+        let mut v = ::core::slice::from_raw_parts(produced as *const u8, len).to_vec();
+        v.push(0);
+        free(produced as *mut ::core::ffi::c_void);
+        v
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        // SAFETY: null is accepted by both; it is never dereferenced or freed.
+        let (new, old) = unsafe {
+            (
+                owned_nul_bytes(::core::ptr::null_mut()),
+                owned_nul_bytes_unsafe_oracle(::core::ptr::null_mut()),
+            )
+        };
+        assert_eq!(new, old);
+        assert_eq!(new, b"\0");
+        for s in ["", "a", "hello world", "$(FOO) bar\tbaz\n"] {
+            let c = CString::new(s).unwrap();
+            // SAFETY: each `strdup` yields a fresh NUL-terminated `malloc`ed
+            // copy whose ownership passes to exactly one of the two functions.
+            let (new, old) = unsafe {
+                (
+                    owned_nul_bytes(strdup(c.as_ptr())),
+                    owned_nul_bytes_unsafe_oracle(strdup(c.as_ptr())),
+                )
+            };
+            assert_eq!(new, old, "s = {s:?}");
+            assert_eq!(new, c.as_bytes_with_nul(), "s = {s:?}");
         }
     }
 }

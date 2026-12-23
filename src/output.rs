@@ -11,13 +11,13 @@ use {
     std::sync::atomic::Ordering,
 };
 
-use libc::{__errno_location, EINTR, close, lseek, strerror};
+use libc::{__errno_location, close, strerror};
 
 use crate::{
     execctx::ExecContext,
     ffi_types::{size_t, uintmax_t},
     floc::Floc,
-    misc::{open_anon_tmpfd, writebuf},
+    misc::open_anon_tmpfd,
     posixos::{
         check_io_state, fd_noinherit, fd_reset_append, fd_set_append, osync_acquire, osync_clear,
         osync_release,
@@ -162,40 +162,36 @@ pub fn trace_parts(parts: &[&[u8]]) {
     }
     trace_out(&msg);
 }
-/// `msg` and `out` are already-safe Rust types at this boundary (a `&CStr`
-/// and `Option<&mut output>`) — no raw pointers cross into this function, so
-/// unlike its c2rust-translated ancestor it needs no `unsafe fn` marker;
-/// only the sync-fd fast path's raw syscalls (no safe std equivalent for
-/// append-without-a-`File`-handle) stay behind a narrow `unsafe` block.
+/// Write `msg` to the current stdout or stderr: the output-sync temp file
+/// when `out` has sync active and a descriptor for that stream, otherwise
+/// `ctx`'s stdout/stderr sink.
 fn _outputs(ctx: &ExecContext, out: Option<&mut output>, is_err: bool, msg: &::core::ffi::CStr) {
+    use std::io::{Seek, SeekFrom, Write};
     let bytes = msg.to_bytes();
-    if let Some(out) = out {
-        if out.syncout() as i32 != 0 {
-            let fd: i32 = if is_err { out.err } else { out.out };
-            if fd != OUTPUT_NONE {
-                let len: size_t = bytes.len() as size_t;
-                // SAFETY: `fd` is a valid, open descriptor the output-sync
-                // machinery owns for the run's duration.
-                unsafe {
-                    let mut r: i32;
-                    loop {
-                        r = lseek(fd, 0, 2) as i32;
-                        if !(r == -1 && *__errno_location() == EINTR) {
-                            break;
-                        }
-                    }
-                    writebuf(fd, bytes.as_ptr() as *const ::core::ffi::c_void, len);
-                }
-                return;
-            }
-        }
+    let sync_fd = out
+        .filter(|o| o.syncout() != 0)
+        .map(|o| if is_err { o.err } else { o.out })
+        .filter(|&fd| fd != OUTPUT_NONE);
+    if let Some(fd) = sync_fd {
+        // SAFETY: `fd` is an open descriptor the output-sync machinery owns
+        // for the run's duration; `ManuallyDrop` borrows it without taking
+        // ownership, so it is not closed here.
+        let mut f = ::core::mem::ManuallyDrop::new(unsafe {
+            <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd)
+        });
+        // The C `EINTRLOOP(lseek(fd, 0, SEEK_END))` then `writebuf`: retry
+        // the seek only on EINTR, and ignore both results like the C did
+        // (`write_all` already retries EINTR and short writes).
+        while matches!(f.seek(SeekFrom::End(0)), Err(e) if e.kind() == std::io::ErrorKind::Interrupted)
+        {}
+        let _ = f.write_all(bytes);
+        return;
     }
     // Every non-synced make message lands here: write it through ctx's
     // stdout/stderr sink and flush, exactly the fputs+fflush the C did.
     // Reading the sink off `ctx` (rather than a fresh `std::io::stdout()`
     // handle) is what lets a buffer-backed session's messages land in its
     // own sink instead of the process's real stdout.
-    use std::io::Write;
     if is_err {
         let mut f = ctx.stderr_lock();
         let _ = f.write_all(bytes);
@@ -758,14 +754,16 @@ fn push_program_prefix(ctx: &ExecContext, out: &mut Vec<u8>, makelevel: u32, fat
     }
 }
 
-unsafe fn push_error_prefix(
+/// Append the `file:line: ` prefix for `floc`, or the program-name prefix
+/// when there is no location (or it names no file).
+fn push_error_prefix(
     ctx: &ExecContext,
     out: &mut Vec<u8>,
-    flocp: *const Floc,
+    floc: Option<&Floc>,
     makelevel: u32,
     fatal_marker: bool,
 ) {
-    if let Some((fl, filenm)) = flocp.as_ref().and_then(|fl| fl.filenm.map(|f| (fl, f))) {
+    if let Some((fl, filenm)) = floc.and_then(|fl| fl.filenm.map(|f| (fl, f))) {
         push_cstr(out, Some(filenm));
         out.push(b':');
         out.extend_from_slice(fl.lineno.wrapping_add(fl.offset).to_string().as_bytes());
@@ -815,11 +813,11 @@ pub unsafe fn error(
 ) {
     let makelevel = ctx.makelevel();
     let mut out: Vec<u8> = Vec::new();
-    push_error_prefix(ctx, &mut out, flocp, makelevel, false);
+    push_error_prefix(ctx, &mut out, flocp.as_ref(), makelevel, false);
     vformat_into(&mut out, fmt, args);
     out.push(b'\n');
     out.push(0);
-    outputs(ctx, 1, out.as_ptr() as *const ::core::ffi::c_char);
+    outputs(ctx, 1, out.as_ptr().cast());
 }
 
 /// Like [`error`] but adds the `*** ` marker and `.  Stop.` suffix, then
@@ -861,7 +859,7 @@ pub unsafe fn fatal_err(
 ) -> crate::build_result::BuildError {
     let makelevel = ctx.makelevel();
     let mut out: Vec<u8> = Vec::new();
-    push_error_prefix(ctx, &mut out, flocp, makelevel, true);
+    push_error_prefix(ctx, &mut out, flocp.as_ref(), makelevel, true);
     vformat_into(&mut out, fmt, args);
     out.extend_from_slice(b".  Stop.\n");
     out.push(0);
@@ -1062,6 +1060,87 @@ macro_rules! fatal {
     ($ctx:expr, $loc:expr, $($arg:tt)*) => {
         $crate::output::msg::fatal($ctx, $loc, &::std::format!($($arg)*))
     };
+}
+
+#[cfg(test)]
+mod error_prefix_oracle_tests {
+    use super::*;
+
+    /// The raw-pointer `push_error_prefix` that `error`/`fatal_err` used
+    /// before it took `Option<&Floc>`, kept verbatim as a test oracle.
+    unsafe fn push_error_prefix_unsafe_oracle(
+        ctx: &ExecContext,
+        out: &mut Vec<u8>,
+        flocp: *const Floc,
+        makelevel: u32,
+        fatal_marker: bool,
+    ) {
+        if let Some((fl, filenm)) = flocp.as_ref().and_then(|fl| fl.filenm.map(|f| (fl, f))) {
+            push_cstr(out, Some(filenm));
+            out.push(b':');
+            out.extend_from_slice(fl.lineno.wrapping_add(fl.offset).to_string().as_bytes());
+            out.extend_from_slice(b": ");
+            if fatal_marker {
+                out.extend_from_slice(b"*** ");
+            }
+        } else {
+            push_program_prefix(ctx, out, makelevel, fatal_marker);
+        }
+    }
+
+    /// The safe prefix builder `error` now uses matches the preserved
+    /// raw-pointer oracle for null, file-less and file-bearing locations,
+    /// at top level and nested, with and without the fatal marker.
+    #[test]
+    fn error_prefix_matches_unsafe_oracle() {
+        let ctx = ExecContext::default();
+        let with_file = Floc {
+            filenm: Some(c"Makefile"),
+            lineno: 7,
+            offset: 3,
+        };
+        let no_file = Floc {
+            filenm: None,
+            lineno: 9,
+            offset: 0,
+        };
+        let locs: [Option<&Floc>; 3] = [None, Some(&no_file), Some(&with_file)];
+        for loc in locs {
+            for makelevel in [0, 2] {
+                for fatal_marker in [false, true] {
+                    let mut safe = Vec::new();
+                    push_error_prefix(&ctx, &mut safe, loc, makelevel, fatal_marker);
+                    let mut oracle = Vec::new();
+                    let p = loc.map_or(null::<Floc>(), ::core::ptr::from_ref);
+                    unsafe {
+                        push_error_prefix_unsafe_oracle(
+                            &ctx,
+                            &mut oracle,
+                            p,
+                            makelevel,
+                            fatal_marker,
+                        );
+                    }
+                    assert_eq!(safe, oracle);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        push_error_prefix(&ctx, &mut out, Some(&with_file), 0, true);
+        assert_eq!(out, b"Makefile:10: *** ");
+    }
+
+    /// `error` itself still runs end to end with a location and arguments.
+    #[test]
+    fn error_runs_with_location() {
+        let ctx = ExecContext::default();
+        let loc = Floc {
+            filenm: Some(c"Makefile"),
+            lineno: 1,
+            offset: 0,
+        };
+        unsafe { error(&ctx, &loc, 0, c"%s".as_ptr(), &[FmtArg::Str(c"".as_ptr())]) };
+    }
 }
 
 #[cfg(test)]
@@ -1674,6 +1753,83 @@ mod outputs_tests {
         let ctx = ExecContext::default();
         _outputs(&ctx, None, false, c"");
     }
+
+    /// The pre-cleanup sync-fd body of `_outputs`, kept verbatim as a
+    /// differential oracle (AGENTS rule 3).
+    fn outputs_unsafe_oracle(out: Option<&mut output>, is_err: bool, msg: &::core::ffi::CStr) {
+        use libc::{__errno_location, EINTR, lseek};
+        let bytes = msg.to_bytes();
+        if let Some(out) = out {
+            if out.syncout() as i32 != 0 {
+                let fd: i32 = if is_err { out.err } else { out.out };
+                if fd != OUTPUT_NONE {
+                    let len: crate::ffi_types::size_t = bytes.len() as crate::ffi_types::size_t;
+                    unsafe {
+                        let mut r: i32;
+                        loop {
+                            r = lseek(fd, 0, 2) as i32;
+                            if !(r == -1 && *__errno_location() == EINTR) {
+                                break;
+                            }
+                        }
+                        crate::misc::writebuf(
+                            fd,
+                            bytes.as_ptr() as *const ::core::ffi::c_void,
+                            len,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The safe sync-fd path appends at end-of-file exactly like the oracle,
+    /// even after the descriptor's offset was rewound, for both streams.
+    #[test]
+    fn sync_path_matches_unsafe_oracle() {
+        let ctx = ExecContext::default();
+        let msgs: [(&::core::ffi::CStr, bool); 4] = [
+            (c"first\n", false),
+            (c"err line\n", true),
+            (c"", false),
+            (c"second \xff bytes\n", true),
+        ];
+        let mut results = Vec::new();
+        for use_oracle in [false, true] {
+            let out_path = temp_path(if use_oracle { "oro" } else { "ors" });
+            let err_path = temp_path(if use_oracle { "ore" } else { "ose" });
+            let mut o = unsafe {
+                let out_fd = open_temp_fd(&out_path);
+                let err_fd = open_temp_fd(&err_path);
+                sync_output(out_fd, err_fd)
+            };
+            for (msg, is_err) in msgs {
+                if use_oracle {
+                    outputs_unsafe_oracle(Some(&mut o), is_err, msg);
+                } else {
+                    _outputs(&ctx, Some(&mut o), is_err, msg);
+                }
+                // Rewind both fds so the next write depends on the SEEK_END.
+                unsafe {
+                    libc::lseek(o.out, 0, libc::SEEK_SET);
+                    libc::lseek(o.err, 0, libc::SEEK_SET);
+                }
+            }
+            unsafe {
+                libc::close(o.out);
+                libc::close(o.err);
+            }
+            results.push((
+                std::fs::read(&out_path).unwrap(),
+                std::fs::read(&err_path).unwrap(),
+            ));
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0].0, b"first\n");
+        assert_eq!(results[0].1, b"err line\nsecond \xff bytes\n");
+    }
 }
 
 #[cfg(test)]
@@ -1817,12 +1973,12 @@ mod output_dump_unsafe_oracle {
 
     use {
         super::{
-            __errno_location, EINTR, ExecContext, Floc, OUTPUT_NONE, OUTPUT_SYNC_RECURSE, error,
-            log_working_directory, lseek, output, pump_from_tmp,
+            __errno_location, ExecContext, Floc, OUTPUT_NONE, OUTPUT_SYNC_RECURSE, error,
+            log_working_directory, output, pump_from_tmp,
         },
         crate::posixos::{osync_acquire, osync_clear, osync_release},
         ::core::ptr::null,
-        libc::{SEEK_END, SEEK_SET, ftruncate},
+        libc::{EINTR, SEEK_END, SEEK_SET, ftruncate, lseek},
         std::{
             io::{Read, Seek, SeekFrom, Write},
             os::fd::{FromRawFd, IntoRawFd},

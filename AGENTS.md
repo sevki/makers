@@ -10,7 +10,9 @@ Cleanup is graded by crate-wide counts from `cargo clippy --lib` of: `unsafe_cod
 `ptr_as_ptr`, `ptr_offset_with_cast`, `borrow_as_ptr`, `cast_possible_truncation`,
 `cast_sign_loss`, `cast_possible_wrap`. If ANY one rises, the change fails, even if
 others fall. A smaller function that adds one `as` cast or one extra `unsafe`
-block is a regression.
+block is a regression. Progress is measured on every lint except
+`undocumented_unsafe_blocks` and `missing_safety_doc`: a comment satisfies those two
+without making any code safer, so they never count as improvement, only as regressions.
 
 1. These lints are OFF by default, so a plain `cargo clippy --lib` shows none of
    them and a zero-looking baseline is meaningless. Measure with the grader's flags,
@@ -49,8 +51,12 @@ A rewrite that leaves every count equal still fails. Aim for a concrete net drop
   `ptr_offset_with_cast` and the `as` casts. Several unsafe ops in one block: fold
   them into one op or hoist the safe ones out (`multiple_unsafe_ops_per_block`).
 - `x as *const T` -> `.cast()`/`ptr::from_ref`; `as u8/usize/i32` -> `from`/`try_from`.
-- Missing/duplicate `// SAFETY:` comments are counted: put one directly above each
-  remaining `unsafe` block.
+- A `// SAFETY:` comment is not a fix and is not progress. Never add one to make a
+  lint pass: remove the `unsafe` instead (a safe wrapper, a slice, a reference, an
+  `Option`, a `Box`). Keep an existing comment accurate when you change its block. Add
+  one only to an `unsafe` block you had to introduce and could not remove, and say in
+  your final message why it could not go. A patch whose only improvement is comments
+  scores zero.
 - Do not copy a `#[allow(..)]` onto a new item (test oracle copies included); drop it
   or restructure so none is needed.
 - Stay within 3 files: do not change a shared function's signature or return type

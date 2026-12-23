@@ -263,23 +263,19 @@ pub unsafe fn hash_delete(ht: *mut HashTable, item: *const c_void) -> *mut c_voi
     let slot = hash_find_slot(ht, item)
         .as_mut()
         .expect("hash_find_slot always returns a slot");
-    hash_delete_at(ht, (&raw mut *slot).cast())
+    hash_delete_at(ht.as_mut().expect("hash table pointer is null"), slot)
 }
 
-/// Delete whatever occupies `slot` (from [`hash_find_slot`]). Returns the
-/// deleted item or null.
+/// Delete whatever occupies `slot` (from [`hash_find_slot`] on `ht`, with no
+/// intervening modification). Returns the deleted item or null.
 ///
-/// # Safety
-/// `slot` must come from `hash_find_slot` on this table with no
-/// intervening modification.
-pub unsafe fn hash_delete_at(ht: *mut HashTable, slot: *const c_void) -> *mut c_void {
-    let slot = (slot as *mut *const c_void)
-        .as_mut()
-        .expect("hash_delete_at: null slot");
-    let item = *slot as *mut c_void;
+/// The slot is replaced by the deleted-item sentinel so later probes keep
+/// walking past it; empty and already-deleted slots are left untouched.
+pub fn hash_delete_at(ht: &mut HashTable, slot: &mut *mut c_void) -> *mut c_void {
+    let item = *slot;
     if is_real_item(item) {
-        *slot = hash_deleted_item;
-        (*ht).ht_fill = (*ht).ht_fill.wrapping_sub(1);
+        *slot = hash_deleted_item.cast_mut();
+        ht.ht_fill = ht.ht_fill.wrapping_sub(1);
         item
     } else {
         null_mut()
@@ -361,16 +357,21 @@ pub unsafe fn hash_map(ht: &mut HashTable, map: unsafe fn(*const c_void)) {
 /// while mapping.
 ///
 /// # Safety
-/// `ht` must be initialized and `map` non-null.
-pub unsafe fn hash_map_arg(ht: *mut HashTable, map: hash_map_arg_func_t, arg: *mut c_void) {
-    let map = map.expect("hash_map_arg without callback");
-    (*ht).set_ht_in_map(1);
-    for &item in table_slots(ht) {
-        if is_real_item(item) {
-            map(item, arg);
-        }
+/// `ht` must be initialized, and `map` must be safe to call on every item
+/// stored in it together with `arg`.
+pub unsafe fn hash_map_arg(
+    ht: &mut HashTable,
+    map: unsafe fn(*const c_void, *mut c_void),
+    arg: *mut c_void,
+) {
+    ht.set_ht_in_map(1);
+    // The slot vector is separate from the header, so flipping `ht_in_map`
+    // afterwards does not alias the borrowed slots.
+    let slots = table_slots(ht);
+    for &item in slots.iter().filter(|&&item| is_real_item(item)) {
+        map(item, arg);
     }
-    (*ht).set_ht_in_map(0);
+    ht.set_ht_in_map(0);
 }
 
 /// Re-bucket every item, doubling the size when the table is at capacity
@@ -1205,6 +1206,53 @@ mod tests {
         }
     }
 
+    /// The pre-cleanup `hash_delete_at`, kept verbatim as a differential oracle.
+    unsafe fn hash_delete_at_unsafe_oracle(ht: *mut HashTable, slot: *const c_void) -> *mut c_void {
+        let slot = (slot as *mut *const c_void)
+            .as_mut()
+            .expect("hash_delete_at: null slot");
+        let item = *slot as *mut c_void;
+        if is_real_item(item) {
+            *slot = hash_deleted_item;
+            (*ht).ht_fill = (*ht).ht_fill.wrapping_sub(1);
+            item
+        } else {
+            null_mut()
+        }
+    }
+
+    #[test]
+    fn hash_delete_at_matches_unsafe_oracle() {
+        let keys: Vec<u64> = (0..24u64).map(|i| i * 7 + 3).collect();
+        let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+        for ht in &mut tables {
+            unsafe {
+                hash_init(ht, 16, Some(test_hash_1), Some(test_hash_2), Some(test_cmp));
+                for key in &keys[..16] {
+                    hash_insert(ht, ::core::ptr::from_ref(key).cast());
+                }
+            }
+        }
+        let [a, b] = &mut tables;
+        // Present keys (real slots), repeats (now deleted slots), and absent
+        // keys (empty slots).
+        let ops = keys[..10].iter().chain(&keys[..5]).chain(&keys[16..]);
+        for (n, key) in ops.enumerate() {
+            let p = ::core::ptr::from_ref(key).cast::<c_void>();
+            let (got, want) = unsafe {
+                let sa = hash_find_slot(a, p).as_mut().expect("slot");
+                let sb = hash_find_slot(b, p).cast_const().cast::<c_void>();
+                (hash_delete_at(a, sa), hash_delete_at_unsafe_oracle(b, sb))
+            };
+            assert_eq!(got, want, "op {n}");
+            assert_eq!(table_snapshot(a, &keys), table_snapshot(b, &keys), "op {n}");
+        }
+        assert_eq!(a.ht_fill, 6);
+        for ht in &mut tables {
+            unsafe { hash_free(ht, false) };
+        }
+    }
+
     /// The pre-cleanup `hash_load`, kept verbatim as a differential oracle.
     unsafe fn hash_load_unsafe_oracle(
         ht: *mut HashTable,
@@ -1277,6 +1325,79 @@ mod tests {
         ht.as_mut()
             .expect("hash table pointer is null")
             .set_ht_in_map(0);
+    }
+
+    /// The pre-cleanup `hash_map_arg`, kept verbatim as a differential oracle.
+    unsafe fn hash_map_arg_unsafe_oracle(
+        ht: *mut HashTable,
+        map: hash_map_arg_func_t,
+        arg: *mut c_void,
+    ) {
+        let map = map.expect("hash_map_arg without callback");
+        (*ht).set_ht_in_map(1);
+        for &item in table_slots(ht) {
+            if is_real_item(item) {
+                map(item, arg);
+            }
+        }
+        (*ht).set_ht_in_map(0);
+    }
+
+    /// Map-with-arg callback: add the item's value to the `u64` sum in `arg`
+    /// and bump the item, so both visit order-independence and per-item
+    /// visits are observable.
+    unsafe fn sum_and_bump_item(item: *const c_void, arg: *mut c_void) {
+        let item = item.cast_mut().cast::<u64>();
+        *arg.cast::<u64>() += *item;
+        *item += 1000;
+    }
+
+    #[test]
+    fn hash_map_arg_matches_unsafe_oracle() {
+        for (insert, delete) in [(0usize, 0usize), (5, 0), (5, 2), (30, 11)] {
+            let key_of = |i: usize| u64::try_from(i).unwrap() * 13 + 5;
+            let mut items: [Vec<u64>; 2] = [
+                (0..insert).map(key_of).collect(),
+                (0..insert).map(key_of).collect(),
+            ];
+            let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+            for (ht, keys) in tables.iter_mut().zip(&mut items) {
+                unsafe {
+                    hash_init(ht, 8, Some(test_hash_1), Some(test_hash_2), Some(test_cmp));
+                    for key in keys.iter_mut() {
+                        hash_insert(ht, ::core::ptr::from_mut(key).cast_const().cast());
+                    }
+                    for key in &keys[..delete] {
+                        hash_delete(ht, ::core::ptr::from_ref(key).cast());
+                    }
+                }
+            }
+            let mut sums = [0u64; 2];
+            let [a, b] = &mut tables;
+            let [sum_a, sum_b] = &mut sums;
+            unsafe {
+                hash_map_arg(a, sum_and_bump_item, ::core::ptr::from_mut(sum_a).cast());
+                hash_map_arg_unsafe_oracle(
+                    b,
+                    Some(sum_and_bump_item),
+                    ::core::ptr::from_mut(sum_b).cast(),
+                );
+            }
+            assert_eq!(a.ht_in_map(), 0);
+            assert_eq!(a.ht_in_map(), b.ht_in_map());
+            assert_eq!(sums[0], sums[1], "insert={insert} delete={delete}");
+            assert_eq!(items[0], items[1], "insert={insert} delete={delete}");
+            let want_sum: u64 = (delete..insert).map(key_of).sum();
+            assert_eq!(sums[0], want_sum);
+            for (i, &v) in items[0].iter().enumerate() {
+                let base = key_of(i);
+                let want = if i < delete { base } else { base + 1000 };
+                assert_eq!(v, want, "item {i}");
+            }
+            for ht in &mut tables {
+                unsafe { hash_free(ht, false) };
+            }
+        }
     }
 
     /// Map callback: bump the `u64` item in place so each visit is visible.
