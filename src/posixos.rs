@@ -614,31 +614,25 @@ pub unsafe fn jobserver_release(ctx: &crate::execctx::ExecContext, is_fatal: i32
 ///
 /// # Safety
 /// The jobserver must be set up; must run single-threaded.
-pub unsafe fn jobserver_acquire_all(ctx: &crate::execctx::ExecContext) -> c_uint {
-    let mut tokens: c_uint = 0;
-
-    // Close the write side so the read below sees EOF once the pipe drains.
-    let mut fds = ctx.job_fds.0.get();
+pub unsafe fn jobserver_acquire_all(ctx: &crate::execctx::ExecContext) -> u32 {
+    let [rfd, wfd] = ctx.job_fds.0.get();
     // Diagnostic already emitted by `pfatal_with_name_err`; see above for why
     // this does not exit.
-    let _blocking = set_blocking(ctx, fds[0], true);
-    close(fds[1]);
-    fds[1] = -1;
-    ctx.job_fds.0.set(fds);
+    let _blocking = set_blocking(ctx, rfd, true);
+    // Close the write side so the read below sees EOF once the pipe drains.
+    close(wfd);
+    ctx.job_fds.0.set([rfd, -1]);
 
+    // One byte per token; retry on EINTR, stop at EOF or any other error.
+    let mut tokens: u32 = 0;
+    let mut intake = [0u8; 1];
     loop {
-        let mut intake: c_char = 0;
-        let mut r: i32;
-        loop {
-            r = read(fds[0], &mut intake as *mut c_char as *mut c_void, 1) as i32;
-            if !(r == -1 && *__errno_location() == EINTR) {
-                break;
-            }
-        }
-        if r != 1 {
+        let n = read(rfd, intake.as_mut_ptr().cast(), intake.len());
+        if n == 1 {
+            tokens += 1;
+        } else if n != -1 || last_errno() != EINTR {
             break;
         }
-        tokens += 1;
     }
 
     if 0x4 & db_level(ctx) != 0 {
