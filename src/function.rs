@@ -2910,13 +2910,13 @@ mod foreach_tests {
     use {
         super::{
             ExpandedArg, File, NILF, allocated_expand_string_for_file, define_variable_in_set,
-            end_of_token, find_next_token, free, func_foreach, next_token, o_automatic,
-            pop_variable_scope, push_new_variable_scope, size_t, strlen, variable,
-            variable_buffer_output, xstrndup,
+            end_of_token, find_next_token, free, func_foreach, o_automatic, pop_variable_scope,
+            push_new_variable_scope, size_t, strlen, variable, variable_buffer_output, xstrndup,
         },
         crate::{
             entry::initialize_stopchar_map,
             expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
+            misc::next_token_tests::next_token_unsafe_oracle as next_token,
         },
         std::ffi::{CString, c_char},
     };
@@ -3131,9 +3131,10 @@ mod let_tests {
     //! variable-output buffer against the converted handler.
     use super::{
         ExpandedArg, NILF, SIZE_MAX, define_variable_in_set, expand_string_buf, find_next_token,
-        foreach_tests::emit, func_let, let_bindings, next_token, o_automatic, pop_variable_scope,
+        foreach_tests::emit, func_let, let_bindings, o_automatic, pop_variable_scope,
         push_new_variable_scope, size_t, stopchar_map, strlen,
     };
+    use crate::misc::next_token_tests::next_token_unsafe_oracle as next_token;
 
     unsafe fn func_let_unsafe_oracle(
         ctx: &crate::execctx::ExecContext,
@@ -4949,8 +4950,10 @@ unsafe fn func_file(
     let fn_0: *mut ::core::ffi::c_char = *argv.offset(0_i32 as isize);
     if *fn_0.offset(0_i32 as isize) as i32 == '>' as i32 {
         let append = *fn_0.offset(1_i32 as isize) as i32 == '>' as i32;
-        let start: *const ::core::ffi::c_char = next_token(fn_0.offset(1 + append as isize));
-        if *start.offset(0_i32 as isize) as i32 == 0 {
+        let after_op = &::core::ffi::CStr::from_ptr(fn_0).to_bytes()[1 + usize::from(append)..];
+        // The filename starts at the first non-blank after `>`/`>>`.
+        let start_bytes = &after_op[next_token(after_op)..];
+        if start_bytes.is_empty() {
             return Err(fatal_err(
                 ctx,
                 ctx.expanding_var_floc(),
@@ -4961,7 +4964,6 @@ unsafe fn func_file(
         }
         // The filename is the first token: everything up to the first
         // whitespace byte (`end_of_token` is the safe offset form).
-        let start_bytes = ::core::ffi::CStr::from_ptr(start).to_bytes();
         let name = &start_bytes[..end_of_token(start_bytes)];
         let name_c = ::std::ffi::CString::new(name)
             .expect("token bytes come from a C string and contain no NUL");
@@ -5015,8 +5017,9 @@ unsafe fn func_file(
         drop(file);
     } else if *fn_0.offset(0_i32 as isize) as i32 == '<' as i32 {
         let mut n: size_t = 0;
-        let start_0: *const ::core::ffi::c_char = next_token(fn_0.offset(1_i32 as isize));
-        if *start_0.offset(0_i32 as isize) as i32 == 0 {
+        let after_op = &::core::ffi::CStr::from_ptr(fn_0).to_bytes()[1..];
+        let start_bytes = &after_op[next_token(after_op)..];
+        if start_bytes.is_empty() {
             return Err(fatal_err(
                 ctx,
                 ctx.expanding_var_floc(),
@@ -5034,7 +5037,6 @@ unsafe fn func_file(
                 &[],
             ));
         }
-        let start_bytes = ::core::ffi::CStr::from_ptr(start_0).to_bytes();
         let name = &start_bytes[..end_of_token(start_bytes)];
         let name_c = ::std::ffi::CString::new(name)
             .expect("token bytes come from a C string and contain no NUL");
@@ -5667,13 +5669,15 @@ unsafe fn func_call(
     let flen: size_t;
     let mut i: ::core::ffi::c_uint;
     let v: *mut variable;
-    fname = next_token(*argv.offset(0_i32 as isize));
-    // Bridge to the safe `end_of_token`: terminate the function name by writing
-    // a NUL at `fname + token_len` (offset of the first whitespace/NUL).
-    let fname_eot = fname.add(end_of_token(
-        ::core::slice::from_raw_parts(fname as *const u8, strlen(fname)),
-    ));
-    *fname_eot = 0;
+    let arg0: *mut ::core::ffi::c_char = *argv;
+    // Bridge to the safe `next_token`/`end_of_token` offset forms: the name
+    // starts at the first non-blank and is terminated by writing a NUL at the
+    // offset of the first whitespace/NUL after it.
+    let arg0_bytes = ::core::ffi::CStr::from_ptr(arg0).to_bytes();
+    let name_off = next_token(arg0_bytes);
+    let name_end = name_off + end_of_token(&arg0_bytes[name_off..]);
+    fname = arg0.wrapping_add(name_off);
+    *arg0.wrapping_add(name_end) = 0;
     if *fname as i32 == 0 {
         return Ok(o);
     }
@@ -6912,7 +6916,8 @@ mod builtin_rejection_tests {
         sign: *mut i32,
         numstart: *mut *const ::core::ffi::c_char,
     ) -> Result<*const ::core::ffi::c_char, crate::build_result::BuildError> {
-        use super::{FmtArg, TextInt, classify_textint, fatal_err, next_token, size_t, strlen};
+        use super::{FmtArg, TextInt, classify_textint, fatal_err, size_t, strlen};
+        use crate::misc::next_token_tests::next_token_unsafe_oracle as next_token;
         let p: *const ::core::ffi::c_char = next_token(number);
         let t = ::core::ffi::CStr::from_ptr(p).to_bytes();
         match classify_textint(t) {
@@ -7180,6 +7185,7 @@ mod subst_family_tests {
         crate::{
             entry::initialize_stopchar_map,
             expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
+            misc::next_token_tests::next_token_unsafe_oracle as next_token,
             read::find_percent,
         },
         std::ffi::{CString, c_char},

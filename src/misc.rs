@@ -392,15 +392,16 @@ pub fn end_of_token(s: &[u8]) -> usize {
         .unwrap_or(s.len())
 }
 
-/// Return the address of the first nonwhitespace character in `s`.
-/// # Safety
-/// `s` must be a valid NUL-terminated string.
-pub unsafe fn next_token(mut s: *const c_char) -> *mut c_char {
-    assert!(!s.is_null(), "next_token: s must not be null");
-    while stop_set(*s, MAP_SPACE) {
-        s = s.add(1);
-    }
-    s as *mut c_char
+/// Return the offset within `s` of the first non-whitespace byte (make's
+/// `MAP_SPACE` class). As with [`end_of_token`], `s` is a NUL-terminated
+/// string's bytes *without* the NUL (or any bounded suffix of one); the end
+/// of the slice plays the NUL's role, so an all-blank `s` yields `s.len()`.
+/// This is the offset form of make's `next_token`, which returns the address
+/// of the first non-blank byte.
+pub fn next_token(s: &[u8]) -> usize {
+    s.iter()
+        .position(|&b| i32::from(stopchar_map()[usize::from(b)]) & MAP_SPACE == 0)
+        .unwrap_or(s.len())
 }
 
 /// `bytes` starts at the character after a `$` that introduces a variable
@@ -455,7 +456,13 @@ pub fn skip_reference(bytes: &[u8]) -> usize {
 /// valid for writes.
 pub unsafe fn find_next_token(ptr: *mut *const c_char, lengthptr: *mut size_t) -> *mut c_char {
     let cursor = &mut *ptr;
-    let p = next_token(*cursor);
+    // Skip leading blanks (make's `next_token`) without measuring the suffix.
+    let start = *cursor;
+    let p = start.wrapping_add(
+        (0..)
+            .take_while(|&i| stop_set(*start.wrapping_add(i), MAP_SPACE))
+            .count(),
+    );
     // `find_next_token` is called once per token over a whitespace-separated
     // list, so it must NOT measure the whole remaining suffix (e.g. via
     // `strlen` + `end_of_token`) per call — that would regress tokenization
@@ -472,7 +479,7 @@ pub unsafe fn find_next_token(ptr: *mut *const c_char, lengthptr: *mut size_t) -
     if let Some(lengthptr) = lengthptr.as_mut() {
         *lengthptr = len;
     }
-    p
+    p.cast_mut()
 }
 
 /// unlink(2) via `std::fs::remove_file`, with the C call sites' EINTR retry
@@ -1443,7 +1450,10 @@ mod make_toui_tests {
 #[cfg(test)]
 mod find_next_token_tests {
     use {
-        super::{MAP_NUL, MAP_SPACE, find_next_token, next_token, size_t, stop_set},
+        super::{
+            MAP_NUL, MAP_SPACE, find_next_token,
+            next_token_tests::next_token_unsafe_oracle as next_token, size_t, stop_set,
+        },
         ::core::{
             ffi::c_char,
             ptr::{from_mut, null_mut},
@@ -1785,34 +1795,62 @@ mod collapse_continuations_tests {
 }
 
 #[cfg(test)]
-mod next_token_tests {
+pub(crate) mod next_token_tests {
     use {
-        super::next_token,
+        super::{MAP_SPACE, next_token, stop_set},
         crate::entry::initialize_stopchar_map,
         std::ffi::{CStr, CString, c_char},
     };
 
-    /// `next_token` advances past leading blanks/newlines and returns the first
-    /// non-whitespace character (or the terminating NUL for all-blank input).
+    /// Verbatim pre-refactor pointer-walking `next_token`, preserved as the
+    /// behavior oracle for the safe offset rewrite (and for the other test
+    /// oracles that were written against the pointer form).
+    /// # Safety
+    /// `s` must be a valid NUL-terminated string.
+    pub(crate) unsafe fn next_token_unsafe_oracle(mut s: *const c_char) -> *mut c_char {
+        assert!(!s.is_null(), "next_token: s must not be null");
+        while stop_set(*s, MAP_SPACE) {
+            s = s.add(1);
+        }
+        s as *mut c_char
+    }
+
+    /// `next_token` advances past leading blanks/newlines and returns the offset
+    /// of the first non-whitespace byte (or the slice end for all-blank input).
     #[test]
     fn skips_leading_whitespace() {
-        unsafe {
-            initialize_stopchar_map();
+        initialize_stopchar_map();
+        assert_eq!(next_token(b"  \t foo"), 4);
+        assert_eq!(next_token(b"bar"), 0);
+        assert_eq!(next_token(b"   "), 3);
+        assert_eq!(next_token(b""), 0);
+        assert_eq!(next_token(b"\n\n x y"), 3);
+    }
 
-            // Leading spaces and a tab are skipped to the first real char.
-            let s = CString::new("  \t foo").unwrap();
-            let p = next_token(s.as_ptr());
-            assert_eq!(CStr::from_ptr(p).to_bytes(), b"foo");
-
-            // No leading whitespace: returns the start unchanged.
-            let s2 = CString::new("bar").unwrap();
-            let p2 = next_token(s2.as_ptr());
-            assert_eq!(p2 as *const c_char, s2.as_ptr());
-
-            // All whitespace: lands on the terminating NUL (empty token).
-            let s3 = CString::new("   ").unwrap();
-            let p3 = next_token(s3.as_ptr());
-            assert_eq!(*p3, 0);
+    /// The safe offset form agrees with the preserved pointer oracle.
+    #[test]
+    fn matches_unsafe_oracle() {
+        initialize_stopchar_map();
+        for s in [
+            "",
+            " ",
+            "  \t foo",
+            "bar",
+            "   ",
+            "\n\nx",
+            "\t \n a b ",
+            "\x0bv",
+            "\rr",
+        ] {
+            let c = CString::new(s).unwrap();
+            let off = next_token(c.as_bytes());
+            let p = unsafe { next_token_unsafe_oracle(c.as_ptr()) };
+            let oracle_off = p as usize - c.as_ptr() as usize;
+            assert_eq!(off, oracle_off, "input {s:?}");
+            assert_eq!(
+                unsafe { CStr::from_ptr(p) }.to_bytes(),
+                &c.as_bytes()[off..]
+            );
         }
     }
 }

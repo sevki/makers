@@ -3057,7 +3057,6 @@ unsafe fn print_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi
             b"\nendef\n",
         ]);
     } else {
-        let mut p: *mut ::core::ffi::c_char;
         let assign: &[u8] = if (*v).recursive() as i32 != 0 {
             if (*v).append() as i32 != 0 { b"+" } else { b"" }
         } else {
@@ -3069,24 +3068,20 @@ unsafe fn print_variable(item: *const ::core::ffi::c_void, arg: *mut ::core::ffi
             assign,
             b"= ",
         ]);
-        p = next_token((*v).value);
-        if p != (*v).value && *p as i32 == 0 {
-            crate::output::trace_parts(&[
-                b"$(subst ,,",
-                ::core::ffi::CStr::from_ptr((*v).value).to_bytes(),
-                b")",
-            ]);
+        // All-blank (but non-empty) values need `$(subst ,,...)` to survive.
+        let value_bytes = ::core::ffi::CStr::from_ptr((*v).value).to_bytes();
+        let tok = next_token(value_bytes);
+        if tok != 0 && tok == value_bytes.len() {
+            crate::output::trace_parts(&[b"$(subst ,,", value_bytes, b")"]);
         } else if (*v).recursive() != 0 {
-            crate::output::trace_out(::core::ffi::CStr::from_ptr((*v).value).to_bytes());
+            crate::output::trace_out(value_bytes);
         } else {
             let mut escaped: Vec<u8> = Vec::new();
-            p = (*v).value;
-            while *p as i32 != 0 {
-                if *p as i32 == '$' as i32 {
+            for &b in value_bytes {
+                if b == b'$' {
                     escaped.push(b'$');
                 }
-                escaped.push(*p as u8);
-                p = p.offset(1_i32 as isize);
+                escaped.push(b);
             }
             crate::output::trace_out(&escaped);
         }

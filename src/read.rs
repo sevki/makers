@@ -1692,7 +1692,10 @@ pub unsafe fn eval(
                                         p2 = expand_string_buf(ctx, p2, lb_next, wlen)?;
                                     }
                                 }
-                                p2 = next_token(ctx.variable_buffer.ptr());
+                                let vbuf = ctx.variable_buffer.ptr();
+                                p2 = vbuf.wrapping_add(next_token(
+                                    ::std::ffi::CStr::from_ptr(vbuf).to_bytes(),
+                                ));
                                 if wtype as ::core::ffi::c_uint
                                     == w_eol as i32 as ::core::ffi::c_uint
                                 {
@@ -1713,7 +1716,9 @@ pub unsafe fn eval(
                                             &[],
                                         ));
                                     }
-                                    p2 = next_token(line);
+                                    p2 = line.wrapping_add(next_token(
+                                        ::std::ffi::CStr::from_ptr(line).to_bytes(),
+                                    ));
                                     // The more specific "ifeq/ifneq must be
                                     // followed by whitespace" diagnostic is a
                                     // pure byte classification on the token —
@@ -2163,12 +2168,13 @@ unsafe fn do_define(
         line = (*ebuf).buffer;
         collapse_continuations(ctx, line);
         if *line.offset(0_i32 as isize) as i32 != crate::entry::opt_cmd_prefix(ctx) as i32 {
-            p = next_token(line);
+            let line_bytes = ::std::ffi::CStr::from_ptr(line).to_bytes();
+            let tok = next_token(line_bytes);
+            p = line.wrapping_add(tok);
             // Classify the leading `define`/`endef` keyword through the typed
             // AST layer (token delimited by a blank or NUL, matching make's
             // define-body scan), replacing the manual pointer walk.
-            let (keyword, word_end) =
-                crate::parser::define_keyword(::std::ffi::CStr::from_ptr(p).to_bytes());
+            let (keyword, word_end) = crate::parser::define_keyword(&line_bytes[tok..]);
             match keyword {
                 Some(crate::parser::DefineKeyword::Define) => {
                     nlevels += 1;
