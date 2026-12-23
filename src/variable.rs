@@ -1274,35 +1274,144 @@ pub unsafe fn push_new_variable_scope(ctx: &crate::execctx::ExecContext) -> *mut
     }
     ctx.variable_globals.current_variable_set_list.get()
 }
+/// Tear down the innermost variable scope pushed by
+/// [`push_new_variable_scope`] (or installed from [`create_new_variable_set`]),
+/// freeing its set list node and every variable in its set.
+///
+/// When the current scope is the global set list itself, the pushed scope's
+/// set was swapped into it on push, so the parent node's set is swapped back
+/// and the parent node is the one released.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `ctx`'s current variable set list must be a live, xmalloc-owned scope
+/// chain whose head has a non-null `next`, and no other borrow of the nodes
+/// or sets involved may be live for the call.
 pub unsafe fn pop_variable_scope(ctx: &crate::execctx::ExecContext) {
-    let setlist: *mut variable_set_list;
-    let set: *mut variable_set;
-    let global_setlist_ptr = ctx.variable_globals.global_setlist.as_ptr();
-    let cur = ctx.variable_globals.current_variable_set_list.get();
-    if !(*cur).next.is_null() {} else {
-        panic!("assertion failed: current_variable_set_list->next != NULL");
-    };
-    if cur != global_setlist_ptr {
-        setlist = cur;
-        set = (*setlist).set;
-        ctx.variable_globals
-            .current_variable_set_list
-            .set((*setlist).next);
+    let globals = &ctx.variable_globals;
+    let global_setlist_ptr = globals.global_setlist.as_ptr();
+    let cur_ptr = globals.current_variable_set_list.get();
+    let cur = &mut *cur_ptr;
+    assert!(
+        !cur.next.is_null(),
+        "assertion failed: current_variable_set_list->next != NULL"
+    );
+    let (setlist, set) = if cur_ptr == global_setlist_ptr {
+        // The global node holds the pushed set; hand it back and drop the
+        // parent node instead, so `global_setlist`'s address stays fixed.
+        let parent = &mut *cur.next;
+        let set = ::core::mem::replace(&mut cur.set, parent.set);
+        cur.next = parent.next;
+        cur.next_is_parent = parent.next_is_parent;
+        (::core::ptr::from_mut(parent), set)
     } else {
-        setlist = (*global_setlist_ptr).next;
-        set = (*global_setlist_ptr).set;
-        (*global_setlist_ptr).set = (*setlist).set;
-        (*global_setlist_ptr).next = (*setlist).next;
-        (*global_setlist_ptr).next_is_parent = (*setlist).next_is_parent;
+        globals.current_variable_set_list.set(cur.next);
+        (cur_ptr, cur.set)
+    };
+    free(setlist.cast());
+    let table = &mut (*set).table;
+    hash_map(table, free_variable_name_and_value);
+    hash_free(table, true);
+    free(set.cast());
+}
+
+#[cfg(test)]
+mod pop_variable_scope_tests {
+    use super::*;
+    use crate::execctx::{Config, ExecContext};
+
+    /// The c2rust translation of `pop_variable_scope`, kept verbatim as a
+    /// differential oracle for the cleaned-up version.
+    unsafe fn pop_variable_scope_unsafe_oracle(ctx: &ExecContext) {
+        let setlist: *mut variable_set_list;
+        let set: *mut variable_set;
+        let global_setlist_ptr = ctx.variable_globals.global_setlist.as_ptr();
+        let cur = ctx.variable_globals.current_variable_set_list.get();
+        if !(*cur).next.is_null() {} else {
+            panic!("assertion failed: current_variable_set_list->next != NULL");
+        };
+        if cur != global_setlist_ptr {
+            setlist = cur;
+            set = (*setlist).set;
+            ctx.variable_globals
+                .current_variable_set_list
+                .set((*setlist).next);
+        } else {
+            setlist = (*global_setlist_ptr).next;
+            set = (*global_setlist_ptr).set;
+            (*global_setlist_ptr).set = (*setlist).set;
+            (*global_setlist_ptr).next = (*setlist).next;
+            (*global_setlist_ptr).next_is_parent = (*setlist).next_is_parent;
+        }
+        free(setlist as *mut ::core::ffi::c_void);
+        hash_map(&mut (*set).table, free_variable_name_and_value);
+        hash_free(&mut (*set).table, true);
+        free(set as *mut ::core::ffi::c_void);
     }
-    free(setlist as *mut ::core::ffi::c_void);
-    hash_map(&mut (*set).table, free_variable_name_and_value);
-    hash_free(&mut (*set).table, true);
-    free(set as *mut ::core::ffi::c_void);
+
+    fn fresh_ctx() -> ExecContext {
+        ExecContext::new(Config {
+            makelevel: 0,
+            ..Default::default()
+        })
+    }
+
+    /// Observable scope-chain state: the current list, plus the global node's
+    /// set/next/next_is_parent (compared relative to each context's own
+    /// global records so two contexts can be checked against each other).
+    fn snapshot(ctx: &ExecContext) -> (bool, bool, bool, bool) {
+        let g = ctx.variable_globals.global_setlist.as_ptr();
+        // SAFETY: `g` is the context's own boxed global set list.
+        let gl = unsafe { &*g };
+        (
+            ctx.variable_globals.current_variable_set_list.get() == g,
+            gl.set == ctx.variable_globals.global_variable_set.as_ptr(),
+            gl.next.is_null(),
+            gl.next_is_parent != 0,
+        )
+    }
+
+    fn drive(pop: unsafe fn(&ExecContext)) -> Vec<(bool, bool, bool, bool)> {
+        let ctx = fresh_ctx();
+        let mut states = vec![snapshot(&ctx)];
+        // SAFETY: every scope is created by the crate's own allocators and
+        // popped exactly once, innermost first.
+        unsafe {
+            // Global-node branch: push swaps the new set into the global node.
+            push_new_variable_scope(&ctx);
+            states.push(snapshot(&ctx));
+            pop(&ctx);
+            states.push(snapshot(&ctx));
+            // Non-global branch: a throwaway scope installed on top.
+            let scope = create_new_variable_set(&ctx);
+            ctx.variable_globals.current_variable_set_list.set(scope);
+            states.push(snapshot(&ctx));
+            pop(&ctx);
+            states.push(snapshot(&ctx));
+            // Nested: non-global scope above a pushed one.
+            push_new_variable_scope(&ctx);
+            let scope = create_new_variable_set(&ctx);
+            ctx.variable_globals.current_variable_set_list.set(scope);
+            pop(&ctx);
+            states.push(snapshot(&ctx));
+            pop(&ctx);
+            states.push(snapshot(&ctx));
+        }
+        states
+    }
+
+    #[test]
+    fn pop_variable_scope_matches_oracle() {
+        let new = drive(pop_variable_scope);
+        let old = drive(pop_variable_scope_unsafe_oracle);
+        assert_eq!(new, old);
+        // After every pop the chain is back at the pristine global state.
+        let pristine = new[0];
+        assert!(pristine.0 && pristine.1);
+        assert_eq!(new[2], pristine);
+        assert_eq!(new[4], pristine);
+        assert_eq!(new[6], pristine);
+    }
 }
 /// # Safety
 ///
