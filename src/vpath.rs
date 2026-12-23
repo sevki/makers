@@ -103,11 +103,23 @@ pub unsafe fn build_vpath_lists(
 
 /// Reverse the directive-built chain so vpaths are searched in the order their
 /// directives appeared in the makefile.
-///
-/// # Safety
-/// The chain links must be valid and the caller single-threaded with respect
-/// to them.
-unsafe fn reverse_vpath_chain(ctx: &crate::execctx::ExecContext) {
+fn reverse_vpath_chain(ctx: &crate::execctx::ExecContext) {
+    let mut reversed: *mut Vpath = null_mut();
+    let mut old = ctx.vpaths.0.get();
+    // SAFETY: every link in `ctx.vpaths` is null or a live, uniquely owned
+    // `Vpath` allocated by `construct_vpath_list`; each node is borrowed only
+    // for one iteration while its `next` link is swapped.
+    while let Some(node) = unsafe { old.as_mut() } {
+        old = ::core::mem::replace(&mut node.next, reversed);
+        reversed = node;
+    }
+    ctx.vpaths.0.set(reversed);
+}
+
+/// The original c2rust `reverse_vpath_chain`, kept verbatim as a test oracle
+/// for the safe-borrow version above.
+#[cfg(test)]
+unsafe fn reverse_vpath_chain_unsafe_oracle(ctx: &crate::execctx::ExecContext) {
     let mut reversed: *mut Vpath = null_mut();
     let mut old = ctx.vpaths.0.get();
     while !old.is_null() {
@@ -117,6 +129,57 @@ unsafe fn reverse_vpath_chain(ctx: &crate::execctx::ExecContext) {
         old = next;
     }
     ctx.vpaths.0.set(reversed);
+}
+
+#[cfg(test)]
+mod reverse_vpath_chain_tests {
+    use super::*;
+
+    /// Build a chain of `n` bare nodes, tagged by `patlen`, head first.
+    fn chain(ctx: &crate::execctx::ExecContext, n: usize) {
+        let mut head: *mut Vpath = null_mut();
+        for tag in (0..n).rev() {
+            head = Box::into_raw(Box::new(Vpath {
+                next: head,
+                pattern: null(),
+                percent: null(),
+                patlen: tag,
+                searchpath: null_mut(),
+                npaths: 0,
+                maxlen: 0,
+            }));
+        }
+        ctx.vpaths.0.set(head);
+    }
+
+    /// Drain the chain, freeing its nodes, and return the tags in order.
+    fn drain(ctx: &crate::execctx::ExecContext) -> Vec<usize> {
+        let mut tags = Vec::new();
+        let mut p = ctx.vpaths.0.replace(null_mut());
+        while !p.is_null() {
+            // SAFETY: every node was created by `Box::into_raw` in `chain`.
+            let node = unsafe { Box::from_raw(p) };
+            tags.push(node.patlen);
+            p = node.next;
+        }
+        tags
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        for n in [0, 1, 2, 5] {
+            let safe = crate::execctx::ExecContext::default();
+            chain(&safe, n);
+            reverse_vpath_chain(&safe);
+            let oracle = crate::execctx::ExecContext::default();
+            chain(&oracle, n);
+            // SAFETY: the chain was just built from live boxed nodes.
+            unsafe { reverse_vpath_chain_unsafe_oracle(&oracle) };
+            let got = drain(&safe);
+            assert_eq!(got, drain(&oracle));
+            assert_eq!(got, (0..n).rev().collect::<Vec<_>>());
+        }
+    }
 }
 
 /// Build the `VPATH`/`GPATH` chains from the variables of those names. Split
