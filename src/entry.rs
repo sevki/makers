@@ -2958,14 +2958,8 @@ pub unsafe fn main_0(
         let has_mutex = options.sync_mutex.borrow().is_some();
         if !has_mutex {
             osync_setup(&ctx);
-            let m = osync_get_mutex(&ctx);
-            if !m.is_null() {
-                *options.sync_mutex.borrow_mut() = Some(
-                    ::core::ffi::CStr::from_ptr(m)
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-                free(m as *mut ::core::ffi::c_void);
+            if let Some(m) = osync_get_mutex(&ctx) {
+                *options.sync_mutex.borrow_mut() = Some(m);
             }
         } else {
             let mtx = options.sync_mutex.borrow().clone().unwrap();

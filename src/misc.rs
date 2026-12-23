@@ -299,11 +299,16 @@ pub fn make_pid() -> pid_t {
 }
 
 /// Like `malloc` but abort via `out_of_memory` instead of returning null.
-/// # Safety
-/// The caller owns the returned allocation and must free it with `free`.
-pub unsafe fn xmalloc(size: size_t) -> *mut c_void {
+///
+/// The caller owns the returned (uninitialized) allocation and must release
+/// it with `free`; producing the pointer is safe, using it is not.
+pub fn xmalloc(size: size_t) -> *mut c_void {
     // malloc(0) is unpredictable; avoid it.
-    let result = malloc(if size != 0 { size } else { 1 });
+    let size = if size != 0 { size } else { 1 };
+    // SAFETY: `malloc` has no preconditions; a null result is handled below.
+    // This is the FFI allocation itself, so the block cannot be removed while
+    // callers still hand the memory to `free`.
+    let result = unsafe { malloc(size) };
     if result.is_null() {
         out_of_memory();
     }

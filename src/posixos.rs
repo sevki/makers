@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use libc::{
     __errno_location, EAGAIN, EBADF, EINTR, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, FD_SET,
     O_APPEND, O_EXCL, O_NONBLOCK, O_WRONLY, SEEK_SET, close, fcntl, free, open, read, sigset_t,
-    sprintf, strcmp, strerror, timespec, write,
+    strcmp, strerror, timespec, write,
 };
 // `flock`/`mkfifo`/`pipe`/`pselect`/`sigemptyset` and the `F_SETLKW`/
 // `F_UNLCK`/`F_WRLCK`/`O_TMPFILE` constants are part of the jobserver/
@@ -34,7 +34,7 @@ use crate::{
     commands::handling_fatal_signal,
     entry::db_level,
     floc::Floc,
-    misc::{get_tmpdir, make_pid, open_named_tmpfd, xmalloc},
+    misc::{get_tmpdir, make_pid, open_named_tmpfd},
     output::{FmtArg, fatal_err, perror_with_name, pfatal_with_name, pfatal_with_name_err},
 };
 
@@ -826,23 +826,19 @@ pub unsafe fn osync_setup(ctx: &crate::execctx::ExecContext) {
     ctx.sync_root.0.store(true, Ordering::Relaxed);
 }
 
-/// Return an `xmalloc`'d `--sync-mutex` value (`fnm:<path>`) or null when
-/// output sync is off.
-///
-/// # Safety
-/// Must run single-threaded.
-pub unsafe fn osync_get_mutex(ctx: &crate::execctx::ExecContext) -> *mut c_char {
+/// Return the `--sync-mutex` value (`fnm:<path>`, lossily decoded as the
+/// option string stores it) or `None` when output sync is off.
+pub fn osync_get_mutex(ctx: &crate::execctx::ExecContext) -> Option<String> {
     if osync_enabled(ctx) == 0 {
-        return null_mut();
+        return None;
     }
     let osync_tmpfile = ctx
         .osync_tmpfile
         .get()
         .expect("an enabled output sync mutex always has a recorded path");
-    let mutex =
-        xmalloc(osync_tmpfile.count_bytes() + MUTEX_PREFIX.to_bytes().len() + 1) as *mut c_char;
-    sprintf(mutex, c"fnm:%s".as_ptr(), osync_tmpfile.as_ptr());
-    mutex
+    let mut mutex = MUTEX_PREFIX.to_bytes().to_vec();
+    mutex.extend_from_slice(osync_tmpfile.to_bytes());
+    Some(String::from_utf8_lossy(&mutex).into_owned())
 }
 
 /// Adopt the output-sync mutex described by an inherited `--sync-mutex`
@@ -1165,8 +1161,25 @@ fn anon_unlinked_tmp() -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::misc::xmalloc;
     use crate::output::{INTSTR_LENGTH, error};
-    use libc::{O_RDONLY, O_RDWR, perror, sscanf, strncmp};
+    use libc::{O_RDONLY, O_RDWR, perror, sprintf, sscanf, strncmp};
+
+    /// The preserved c2rust `osync_get_mutex`: an `xmalloc`'d, `sprintf`-built
+    /// `fnm:<path>` or null when output sync is off.
+    unsafe fn osync_get_mutex_unsafe_oracle(ctx: &crate::execctx::ExecContext) -> *mut c_char {
+        if osync_enabled(ctx) == 0 {
+            return null_mut();
+        }
+        let osync_tmpfile = ctx
+            .osync_tmpfile
+            .get()
+            .expect("an enabled output sync mutex always has a recorded path");
+        let mutex =
+            xmalloc(osync_tmpfile.count_bytes() + MUTEX_PREFIX.to_bytes().len() + 1) as *mut c_char;
+        sprintf(mutex, c"fnm:%s".as_ptr(), osync_tmpfile.as_ptr());
+        mutex
+    }
 
     /// The c2rust `fcntl_retry`, kept verbatim as a differential oracle.
     unsafe fn fcntl_retry_unsafe_oracle(fd: i32, cmd: i32) -> i32 {
@@ -2639,15 +2652,20 @@ mod tests {
         assert!(path.exists(), "setup creates the lock file");
         assert_ne!(osync_enabled(ctx), 0);
 
-        // SAFETY: `osync_get_mutex` returns an `xmalloc`'d NUL-terminated
-        // string, read once and freed.
-        let reported = unsafe {
-            let mutex = osync_get_mutex(ctx);
-            let bytes = CStr::from_ptr(mutex).to_bytes().to_vec();
+        // The oracle returns an `xmalloc`'d NUL-terminated string, read once
+        // and freed.
+        let oracle = unsafe {
+            let mutex = osync_get_mutex_unsafe_oracle(ctx);
+            let bytes = CStr::from_ptr(mutex).to_string_lossy().into_owned();
             free(mutex.cast());
             bytes
         };
-        assert_eq!(reported, [b"fnm:".as_slice(), name.to_bytes()].concat());
+        let reported = osync_get_mutex(ctx).expect("output sync is enabled");
+        assert_eq!(reported, oracle);
+        assert_eq!(
+            reported.as_bytes(),
+            [b"fnm:".as_slice(), name.to_bytes()].concat()
+        );
 
         unsafe { osync_clear() };
         assert!(!path.exists(), "clear removes the lock file");
