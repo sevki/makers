@@ -15,8 +15,8 @@ use ::core::{
 use libc::{getpid, mkstemp, umask};
 
 use libc::{
-    __errno_location, EINTR, calloc, free, malloc, realloc, sleep, sprintf, strdup, strerror,
-    strlen, strndup,
+    __errno_location, EINTR, calloc, free, malloc, realloc, sprintf, strdup, strerror, strlen,
+    strndup,
 };
 
 use crate::{
@@ -26,13 +26,7 @@ use crate::{
     floc::Floc,
     output::{FmtArg, error, out_of_memory},
     posixos::os_anontmp,
-    stdio::FILE,
 };
-
-extern "C" {
-    static mut stderr: *mut FILE;
-    fn fprintf(stream: *mut FILE, format: *const c_char, ...) -> i32;
-}
 
 /// Character-class bits in `stopchar_map` (see `makeint.h`).
 const MAP_NUL: i32 = 0x0001;
@@ -540,21 +534,76 @@ pub unsafe fn free_ns_chain(mut ns: *mut nameseq) {
     }
 }
 
-/// Debugging aid: while a file `.make-spin-<type>` exists, sleep in a loop.
-/// Lets a developer attach a debugger to this process.
-///
-/// # Safety
-/// `type_0` must be a valid NUL-terminated string.
-pub unsafe fn spin(type_0: *const c_char) {
-    let mut filenm: [c_char; 256] = [0; 256];
+/// The name of the marker file that makes [`spin`] wait: `.make-spin-<kind>`.
+fn spin_file_name(kind: &str) -> String {
+    format!(".make-spin-{kind}")
+}
 
-    sprintf(filenm.as_mut_ptr(), c".make-spin-%s".as_ptr(), type_0);
-    let spinfile = crate::fs::path_from_c(filenm.as_ptr());
+/// Debugging aid: while a file `.make-spin-<kind>` exists, sleep in a loop.
+/// Lets a developer attach a debugger to this process.
+pub fn spin(kind: &str) {
+    let name = spin_file_name(kind);
+    let spinfile = std::path::Path::new(&name);
     if crate::fs::exists(spinfile) {
-        fprintf(stderr, c"SPIN on %s\n".as_ptr(), filenm.as_ptr());
+        eprintln!("SPIN on {name}");
         while crate::fs::exists(spinfile) {
-            sleep(1);
+            std::thread::sleep(std::time::Duration::from_secs(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod spin_tests {
+    use super::{spin, spin_file_name};
+    use ::core::ffi::{CStr, c_char};
+    use libc::{sleep, sprintf};
+
+    use crate::stdio::FILE;
+
+    extern "C" {
+        static mut stderr: *mut FILE;
+        fn fprintf(stream: *mut FILE, format: *const c_char, ...) -> i32;
+    }
+
+    /// The original c2rust `spin`, kept verbatim as a differential oracle.
+    unsafe fn spin_unsafe_oracle(type_0: *const c_char) {
+        let mut filenm: [c_char; 256] = [0; 256];
+
+        sprintf(filenm.as_mut_ptr(), c".make-spin-%s".as_ptr(), type_0);
+        let spinfile = crate::fs::path_from_c(filenm.as_ptr());
+        if crate::fs::exists(spinfile) {
+            fprintf(stderr, c"SPIN on %s\n".as_ptr(), filenm.as_ptr());
+            while crate::fs::exists(spinfile) {
+                sleep(1);
+            }
+        }
+    }
+
+    #[test]
+    fn file_name_matches_oracle_sprintf() {
+        for kind in [c"main-entry", c"", c"x y", c"a/b"] {
+            let mut buf: [c_char; 256] = [0; 256];
+            // SAFETY: `buf` is large enough for every short `kind` above, and
+            // `kind` is NUL-terminated.
+            unsafe { sprintf(buf.as_mut_ptr(), c".make-spin-%s".as_ptr(), kind.as_ptr()) };
+            // SAFETY: `sprintf` NUL-terminated `buf`.
+            let want = unsafe { CStr::from_ptr(buf.as_ptr()) };
+            assert_eq!(
+                spin_file_name(kind.to_str().unwrap()).as_bytes(),
+                want.to_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn returns_immediately_without_marker_file() {
+        let kind = c"unit-test-no-such-marker";
+        assert!(!crate::fs::exists(std::path::Path::new(&spin_file_name(
+            kind.to_str().unwrap(),
+        ))));
+        spin(kind.to_str().unwrap());
+        // SAFETY: `kind` is NUL-terminated; the marker is absent so it returns.
+        unsafe { spin_unsafe_oracle(kind.as_ptr()) };
     }
 }
 

@@ -2124,7 +2124,7 @@ pub unsafe fn main_0(
     // stable across the build-phase rebuild below, so this install stays valid.
     CTX_PTR.with(|p| p.set(&ctx as *const crate::execctx::ExecContext));
     initialize_variable_output(&ctx);
-    spin(b"main-entry\0" as *const u8 as *const ::core::ffi::c_char);
+    spin("main-entry");
     if check_io_state(&ctx) & 0x8 as ::core::ffi::c_uint != 0 {
         atexit(Some(close_stdout));
     }
