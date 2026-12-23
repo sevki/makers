@@ -899,7 +899,9 @@ pub unsafe fn undefine_variable_in_set(
         origin: 0,
         export: 0,
     };
-    let var_slot = hash_find_slot(&raw mut set.table, (&raw const var_key).cast());
+    let var_slot = hash_find_slot(&raw mut set.table, (&raw const var_key).cast())
+        .as_mut()
+        .expect("hash_find_slot always returns a slot");
     let v = *var_slot;
     if !is_real_item(v) {
         return Ok(());
@@ -912,7 +914,7 @@ pub unsafe fn undefine_variable_in_set(
         existing.set_origin(o_env_override);
     }
     if origin >= existing.origin() {
-        hash_delete_at(&raw mut set.table, var_slot.cast_const().cast());
+        hash_delete_at(&mut set.table, var_slot);
         free_variable_name_and_value(v);
         free(v);
         if ::core::ptr::eq(set_ptr, global) {

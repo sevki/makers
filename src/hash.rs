@@ -263,23 +263,19 @@ pub unsafe fn hash_delete(ht: *mut HashTable, item: *const c_void) -> *mut c_voi
     let slot = hash_find_slot(ht, item)
         .as_mut()
         .expect("hash_find_slot always returns a slot");
-    hash_delete_at(ht, (&raw mut *slot).cast())
+    hash_delete_at(ht.as_mut().expect("hash table pointer is null"), slot)
 }
 
-/// Delete whatever occupies `slot` (from [`hash_find_slot`]). Returns the
-/// deleted item or null.
+/// Delete whatever occupies `slot` (from [`hash_find_slot`] on `ht`, with no
+/// intervening modification). Returns the deleted item or null.
 ///
-/// # Safety
-/// `slot` must come from `hash_find_slot` on this table with no
-/// intervening modification.
-pub unsafe fn hash_delete_at(ht: *mut HashTable, slot: *const c_void) -> *mut c_void {
-    let slot = (slot as *mut *const c_void)
-        .as_mut()
-        .expect("hash_delete_at: null slot");
-    let item = *slot as *mut c_void;
+/// The slot is replaced by the deleted-item sentinel so later probes keep
+/// walking past it; empty and already-deleted slots are left untouched.
+pub fn hash_delete_at(ht: &mut HashTable, slot: &mut *mut c_void) -> *mut c_void {
+    let item = *slot;
     if is_real_item(item) {
-        *slot = hash_deleted_item;
-        (*ht).ht_fill = (*ht).ht_fill.wrapping_sub(1);
+        *slot = hash_deleted_item.cast_mut();
+        ht.ht_fill = ht.ht_fill.wrapping_sub(1);
         item
     } else {
         null_mut()
@@ -1200,6 +1196,53 @@ mod tests {
             assert_eq!(table_snapshot(a, &all), table_snapshot(b, &all), "op {n}");
         }
         assert!(a.ht_rehashes > 0, "test must exercise the rehash path");
+        for ht in &mut tables {
+            unsafe { hash_free(ht, false) };
+        }
+    }
+
+    /// The pre-cleanup `hash_delete_at`, kept verbatim as a differential oracle.
+    unsafe fn hash_delete_at_unsafe_oracle(ht: *mut HashTable, slot: *const c_void) -> *mut c_void {
+        let slot = (slot as *mut *const c_void)
+            .as_mut()
+            .expect("hash_delete_at: null slot");
+        let item = *slot as *mut c_void;
+        if is_real_item(item) {
+            *slot = hash_deleted_item;
+            (*ht).ht_fill = (*ht).ht_fill.wrapping_sub(1);
+            item
+        } else {
+            null_mut()
+        }
+    }
+
+    #[test]
+    fn hash_delete_at_matches_unsafe_oracle() {
+        let keys: Vec<u64> = (0..24u64).map(|i| i * 7 + 3).collect();
+        let mut tables: [HashTable; 2] = unsafe { ::core::mem::zeroed() };
+        for ht in &mut tables {
+            unsafe {
+                hash_init(ht, 16, Some(test_hash_1), Some(test_hash_2), Some(test_cmp));
+                for key in &keys[..16] {
+                    hash_insert(ht, ::core::ptr::from_ref(key).cast());
+                }
+            }
+        }
+        let [a, b] = &mut tables;
+        // Present keys (real slots), repeats (now deleted slots), and absent
+        // keys (empty slots).
+        let ops = keys[..10].iter().chain(&keys[..5]).chain(&keys[16..]);
+        for (n, key) in ops.enumerate() {
+            let p = ::core::ptr::from_ref(key).cast::<c_void>();
+            let (got, want) = unsafe {
+                let sa = hash_find_slot(a, p).as_mut().expect("slot");
+                let sb = hash_find_slot(b, p).cast_const().cast::<c_void>();
+                (hash_delete_at(a, sa), hash_delete_at_unsafe_oracle(b, sb))
+            };
+            assert_eq!(got, want, "op {n}");
+            assert_eq!(table_snapshot(a, &keys), table_snapshot(b, &keys), "op {n}");
+        }
+        assert_eq!(a.ht_fill, 6);
         for ht in &mut tables {
             unsafe { hash_free(ht, false) };
         }
