@@ -4247,15 +4247,103 @@ unsafe fn func_value(
     argv: *mut *mut ::core::ffi::c_char,
     mut _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let v: *mut variable = lookup_variable(
-        ctx,
-        *argv.offset(0_i32 as isize),
-        strlen(*argv.offset(0_i32 as isize)) as size_t,
-    )?;
-    if !v.is_null() {
-        o = variable_buffer_output(ctx, o, (*v).value, strlen((*v).value) as size_t);
+    let name = ::core::ffi::CStr::from_ptr(*argv);
+    // A miss expands to nothing; a hit copies the raw (unexpanded) value.
+    if let Some(v) = lookup_variable(ctx, name.as_ptr(), name.count_bytes())?.as_ref() {
+        let value = ::core::ffi::CStr::from_ptr(v.value).to_bytes();
+        o = variable_buffer_output(ctx, o, value.as_ptr().cast(), value.len());
     }
     Ok(o)
+}
+
+#[cfg(test)]
+mod func_value_tests {
+    use {
+        super::{
+            define_variable_in_set, lookup_variable, o_file, size_t, strlen, variable,
+            variable_buffer_output,
+        },
+        crate::expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
+        std::ffi::{CString, c_char},
+    };
+
+    /// AGENTS.md rule #3: the pre-conversion body of `func_value`, verbatim.
+    unsafe fn func_value_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut o: *mut c_char,
+        argv: *mut *mut c_char,
+        mut _funcname: *const c_char,
+    ) -> Result<*mut c_char, crate::build_result::BuildError> {
+        let v: *mut variable = lookup_variable(
+            ctx,
+            *argv.offset(0_i32 as isize),
+            strlen(*argv.offset(0_i32 as isize)) as size_t,
+        )?;
+        if !v.is_null() {
+            o = variable_buffer_output(ctx, o, (*v).value, strlen((*v).value) as size_t);
+        }
+        Ok(o)
+    }
+
+    type Handler = unsafe fn(
+        &crate::execctx::ExecContext,
+        *mut c_char,
+        *mut *mut c_char,
+        *const c_char,
+    ) -> Result<*mut c_char, crate::build_result::BuildError>;
+
+    /// Optionally define `name = value`, run `handler` with `argv = [name]`
+    /// on a fresh output buffer, and return the bytes it wrote.
+    unsafe fn emit(handler: Handler, name: &str, value: Option<&str>) -> Vec<u8> {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ctx = crate::execctx::ExecContext::default();
+        crate::variable::init_hash_global_variable_set(&ctx);
+        let cname = CString::new(name).unwrap();
+        if let Some(value) = value {
+            let cvalue = CString::new(value).unwrap();
+            define_variable_in_set(
+                &ctx,
+                cname.as_ptr(),
+                name.len(),
+                cvalue.as_ptr(),
+                o_file,
+                1,
+                ::core::ptr::null_mut(),
+                ::core::ptr::null(),
+            ).expect("test fixture defines a well-formed name");
+        }
+        let mut argv: [*mut c_char; 2] = [cname.as_ptr().cast_mut(), ::core::ptr::null_mut()];
+        let fname = CString::new("value").unwrap();
+        let start = initialize_variable_output(&ctx);
+        let end = handler(&ctx, start, argv.as_mut_ptr(), fname.as_ptr())
+            .expect("well-formed name never errors");
+        // The buffer may have moved; measure from the current base.
+        let base = ctx.variable_buffer.ptr();
+        let len = usize::try_from(end.offset_from(base)).expect("cursor before buffer");
+        ::core::slice::from_raw_parts(base.cast::<u8>(), len).to_vec()
+    }
+
+    #[test]
+    fn func_value_matches_unsafe_oracle() {
+        let cases: [(&str, Option<&str>); 4] = [
+            ("FV_UNDEFINED", None),
+            ("FV_EMPTY", Some("")),
+            ("FV_PLAIN", Some("hello world")),
+            ("FV_REF", Some("$(FV_PLAIN) $$x")),
+        ];
+        for (name, value) in cases {
+            let got = unsafe { emit(super::func_value, name, value) };
+            let want = unsafe { emit(func_value_unsafe_oracle, name, value) };
+            assert_eq!(got, want, "diverged for {name}");
+            assert_eq!(
+                got,
+                value.unwrap_or("").as_bytes(),
+                "wrong output for {name}"
+            );
+        }
+    }
 }
 /// Fold the first `buf.len()` bytes in place: each `\n` becomes a single space
 /// and the `\r` of a `\r\n` pair is dropped. The write cursor never overtakes
