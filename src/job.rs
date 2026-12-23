@@ -1203,26 +1203,41 @@ pub unsafe fn free_childbase(child: &mut ChildBase) {
     }
     free(child.cmd_name.cast());
 }
+/// Tear down a finished child: close its output, give back its jobserver
+/// token, and — unless a fatal signal is being handled — free it.
+///
+/// The child is only actually released on the success path; on a jobserver
+/// error or during fatal-signal handling it is deliberately leaked, exactly as
+/// the C original skips the `free`.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `child` must come from `Box::into_raw` (as `new_job` allocates every
+/// child), must already be unlinked from every chain, and must not be used
+/// again after this call. Its `cmd_name`/`environment` must satisfy
+/// [`free_childbase`]'s contract, and its `file` must be live.
 pub unsafe fn free_child(
     ctx: &crate::execctx::ExecContext,
     child: *mut Child,
 ) -> Result<(), crate::build_result::BuildError> {
-    crate::output::output_close(ctx, &raw mut (*child).output);
-    release_jobserver_token(ctx, child)?;
+    // Take ownership up front; `ManuallyDrop` keeps the leak-on-early-return
+    // behaviour of the C code, and the box is dropped only at the very end.
+    let mut child = ::core::mem::ManuallyDrop::new(Box::from_raw(child));
+    crate::output::output_close(ctx, &raw mut child.output);
+    release_jobserver_token(ctx, ::core::ptr::from_mut::<Child>(&mut child))?;
     if handling_fatal_signal(ctx) {
         return Ok(());
     }
-    // Free the c2rust-allocated `ChildBase` members (cmd_name/environment) the
-    // same way as before; the owned `command_lines`/`line_flags`/`command_buf`
-    // Vecs are released when the `Box` is dropped below.
-    free_childbase(&mut *child.cast::<ChildBase>());
-    // The child was allocated with `Box::into_raw`; reclaim it so its owned
-    // fields drop. Takes the place of the former `free(child)`.
-    drop(Box::from_raw(child));
+    // `free_childbase` only reads `cmd_name`/`environment`, so hand it a
+    // `ChildBase` view built from those fields rather than prefix-casting the
+    // whole child. The owned `command_lines`/`line_flags`/`command_buf` Vecs
+    // are released when the box is dropped below.
+    free_childbase(&mut ChildBase {
+        cmd_name: child.cmd_name,
+        environment: child.environment,
+        output: child.output,
+    });
+    drop(::core::mem::ManuallyDrop::into_inner(child));
     Ok(())
 }
 
@@ -4634,5 +4649,111 @@ mod free_childbase_tests {
                 assert_eq!(old.cmd_name.is_null(), new.cmd_name.is_null());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod free_child_tests {
+    //! `free_child` now takes ownership of the boxed child once (via
+    //! `ManuallyDrop`) and hands `free_childbase` a `ChildBase` built from the
+    //! child's fields instead of prefix-casting the child pointer. The
+    //! pre-cleanup body is kept below as an oracle (AGENTS.md); both are driven
+    //! over the same children and must leave the context in the same state.
+
+    use {
+        super::{Child, ChildBase, free_child, free_childbase, release_jobserver_token},
+        crate::{
+            build_result::BuildError,
+            execctx::{Config, ExecContext},
+            file::{FileId, FileNode},
+            misc::xstrdup,
+            output::output,
+        },
+        std::sync::atomic::Ordering,
+    };
+
+    /// The pre-cleanup c2rust-derived body of `free_child`, verbatim.
+    unsafe fn free_child_unsafe_oracle(
+        ctx: &ExecContext,
+        child: *mut Child,
+    ) -> Result<(), BuildError> {
+        crate::output::output_close(ctx, &raw mut (*child).output);
+        release_jobserver_token(ctx, child)?;
+        if super::handling_fatal_signal(ctx) {
+            return Ok(());
+        }
+        free_childbase(&mut *child.cast::<ChildBase>());
+        drop(Box::from_raw(child));
+        Ok(())
+    }
+
+    fn test_ctx() -> ExecContext {
+        ExecContext::new(Config {
+            makelevel: 0,
+            ..Default::default()
+        })
+    }
+
+    /// A boxed child owning a `malloc`ed `cmd_name` and some recipe lines,
+    /// with no output fds (so `output_close` closes nothing real).
+    fn boxed_child(file: FileId) -> *mut Child {
+        // SAFETY: `xstrdup` is handed a NUL-terminated literal.
+        let cmd_name = unsafe { xstrdup(c"sh".as_ptr()) };
+        Box::into_raw(Box::new(Child {
+            cmd_name,
+            environment: ::core::ptr::null_mut(),
+            output: output {
+                out: -1,
+                err: -1,
+                syncout: 0,
+            },
+            next: ::core::ptr::null_mut(),
+            file,
+            entry: 0,
+            sh_batch_file: ::core::ptr::null_mut(),
+            command_lines: vec![b"true".to_vec()],
+            line_flags: Vec::new(),
+            command_line: 0,
+            command_buf: Vec::new(),
+            command_ptr: ::core::ptr::null_mut(),
+            pid: 0,
+            remote: 0,
+            noerror: 0,
+            good_stdin: 0,
+            deleted: 0,
+            recursive: 0,
+            jobslot: 0,
+            dontcare: 0,
+        }))
+    }
+
+    /// Run `free_child` (or the oracle) on a fresh context holding `tokens`
+    /// jobserver tokens; report success and the tokens left afterwards.
+    fn run(tokens: u32, oracle: bool) -> (bool, u32) {
+        let ctx = test_ctx();
+        ctx.jobserver_tokens.0.store(tokens, Ordering::Relaxed);
+        let file = ctx.filenodes.intern(FileNode::new(b"target\0".to_vec()));
+        let c = boxed_child(file);
+        // SAFETY: `c` is a fresh `Box::into_raw` child on no chain, owned by
+        // this test and not touched again after the call.
+        let res = unsafe {
+            if oracle {
+                free_child_unsafe_oracle(&ctx, c)
+            } else {
+                free_child(&ctx, c)
+            }
+        };
+        (res.is_ok(), ctx.jobserver_tokens.0.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn safe_and_oracle_agree() {
+        // 1 token: plain release; 3: still no jobserver, so only the local
+        // count drops; 0: the "no tokens left" internal error (child leaked).
+        for tokens in [1, 3, 0] {
+            assert_eq!(run(tokens, false), run(tokens, true), "tokens={tokens}");
+        }
+        assert_eq!(run(1, false), (true, 0));
+        assert!(!run(0, false).0);
     }
 }

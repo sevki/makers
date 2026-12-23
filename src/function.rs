@@ -9,7 +9,7 @@ use libc::pipe;
 use {
     crate::{
         file::{File, VariableSet, VariableSetList},
-        misc::{alpha_cmp, end_of_token, find_next_token, make_lltoa, next_token, xmalloc, xstrndup},
+        misc::{alpha_cmp, end_of_token, find_next_token, next_token, xmalloc, xstrndup},
         output::FmtArg,
         stdio::FILE,
         strcache::strcache_add,
@@ -2215,79 +2215,58 @@ fn func_wordlist(
     argv: *mut *mut ::core::ffi::c_char,
     _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut buf: [::core::ffi::c_char; 23] = [0; 23];
-    let badfirst = c"invalid first argument to 'wordlist' function";
-    let badsecond = c"invalid second argument to 'wordlist' function";
-    // SAFETY: `argv[0..=2]` are NUL-terminated C strings from the dispatcher;
-    // `parse_numeric`/`fatal`/`make_lltoa`/`strlen` are the c2rust FFI helpers.
-    let start = unsafe {
-        parse_numeric_err(
-            ctx,
-            ::core::ffi::CStr::from_ptr(*argv.offset(0_i32 as isize)),
-            badfirst,
+    use ::core::ffi::CStr;
+
+    // SAFETY: the dispatcher passes an `argv` of at least `maximum_args`
+    // NUL-terminated C strings (`wordlist` has min = max = 3), so
+    // `argv[0..3]` are valid for the duration of this call.
+    let (first, second, list) = unsafe {
+        let args = ::core::slice::from_raw_parts(argv.cast_const(), 3);
+        (
+            CStr::from_ptr(args[0]),
+            CStr::from_ptr(args[1]),
+            CStr::from_ptr(args[2]),
         )
-    }?;
-    if start < 1 {
-        unsafe {
-            return Err(fatal_err(
+    };
+    // Parse `arg` as an integer of at least `min`, reporting the same
+    // `MSG: 'N'` fatal error C make emits when it is below the bound.
+    let bounded = |arg: &CStr, min: i64, msg: &CStr| {
+        // SAFETY: `arg` and `msg` are valid `CStr`s; `parse_numeric_err` only
+        // reads them.
+        let n = unsafe { parse_numeric_err(ctx, arg, msg) }?;
+        if n >= min {
+            return Ok(n);
+        }
+        let text = format!("{}: '{n}'", msg.to_string_lossy());
+        let text = ::std::ffi::CString::new(text).expect("no interior NUL in message");
+        // SAFETY: `text` is a NUL-terminated string that outlives the call
+        // and the `%s` format consumes exactly that one string argument.
+        Err(unsafe {
+            fatal_err(
                 ctx,
                 ctx.expanding_var_floc(),
-                (badfirst.to_bytes().len() as size_t).wrapping_add(strlen(
-                    make_lltoa(start, &raw mut buf as *mut ::core::ffi::c_char),
-                ) as size_t),
-                c"%s: '%s'".as_ptr(),
-                &[
-                    FmtArg::Str((badfirst.as_ptr()) as *const ::core::ffi::c_char),
-                    FmtArg::Str(
-                        (make_lltoa(start, &raw mut buf as *mut ::core::ffi::c_char))
-                            as *const ::core::ffi::c_char,
-                    ),
-                ],
-            ));
-        }
-    }
-    let stop = unsafe {
-        parse_numeric_err(
-            ctx,
-            ::core::ffi::CStr::from_ptr(*argv.offset(1_i32 as isize)),
-            badsecond,
-        )
-    }?;
-    if stop < 0 {
-        unsafe {
-            return Err(fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                (badsecond.to_bytes().len() as size_t).wrapping_add(strlen(
-                    make_lltoa(stop, &raw mut buf as *mut ::core::ffi::c_char),
-                ) as size_t),
-                c"%s: '%s'".as_ptr(),
-                &[
-                    FmtArg::Str((badsecond.as_ptr()) as *const ::core::ffi::c_char),
-                    FmtArg::Str(
-                        (make_lltoa(stop, &raw mut buf as *mut ::core::ffi::c_char))
-                            as *const ::core::ffi::c_char,
-                    ),
-                ],
-            ));
-        }
-    }
-    let bytes = unsafe { ::core::ffi::CStr::from_ptr(*argv.offset(2_i32 as isize)).to_bytes() };
+                text.as_bytes().len(),
+                c"%s".as_ptr(),
+                &[FmtArg::Str(text.as_ptr())],
+            )
+        })
+    };
+    let start = bounded(first, 1, c"invalid first argument to 'wordlist' function")?;
+    let stop = bounded(second, 0, c"invalid second argument to 'wordlist' function")?;
     // `start >= 1` and `stop >= 0` here. An index beyond `usize` (only
     // reachable on 32-bit) falls off the end; `word_span` returns `None` when
     // `stop < start`, matching the original `count > 0` guard.
-    let span = usize::try_from(start)
-        .ok()
-        .and_then(|start| word_span(bytes, start, usize::try_from(stop).unwrap_or(usize::MAX)));
+    let span = usize::try_from(start).ok().and_then(|start| {
+        word_span(
+            list.to_bytes(),
+            start,
+            usize::try_from(stop).unwrap_or(usize::MAX),
+        )
+    });
     if let Some(span) = span {
-        o = unsafe {
-            variable_buffer_output(
-                ctx,
-                o,
-                span.as_ptr() as *const ::core::ffi::c_char,
-                span.len() as size_t,
-            )
-        };
+        // SAFETY: `o` is the caller's variable-buffer output cursor and
+        // `span` is a valid byte slice of the given length.
+        o = unsafe { variable_buffer_output(ctx, o, span.as_ptr().cast(), span.len()) };
     }
     Ok(o)
 }
@@ -2632,12 +2611,13 @@ mod selection_tests {
     //! the oracle writes into the buffer.
     use {
         super::{
-            FmtArg, func_findstring, func_word, func_wordlist, make_lltoa, parse_numeric, size_t,
-            strlen, tokens, variable_buffer_output, word_span,
+            FmtArg, func_findstring, func_word, func_wordlist, parse_numeric, size_t, strlen,
+            tokens, variable_buffer_output, word_span,
         },
         crate::{
             entry::initialize_stopchar_map,
             expand::{VARIABLE_BUFFER_TEST_LOCK, initialize_variable_output},
+            misc::make_lltoa,
             output::fatal,
         },
         libc::strstr,
@@ -5241,31 +5221,30 @@ unsafe fn output_owned_result(
     let owned = ExpandedArg::from_raw(p);
     variable_buffer_output(ctx, o, owned.as_ptr(), strlen(owned.as_ptr()) as size_t)
 }
+/// Dispatch a builtin `$(function ...)` call: check its arity, then run the
+/// table entry's handler on the `argc` NUL-terminated strings in `argv` and
+/// append its output at `o`.
+///
+/// # Safety
+///
+/// `o` must be a live position in the variable buffer, and `argv` must point
+/// to at least `argc` valid NUL-terminated strings (null-terminated array).
 unsafe fn expand_builtin_function(
     ctx: &crate::execctx::ExecContext,
-    mut o: *mut ::core::ffi::c_char,
-    argc: ::core::ffi::c_uint,
+    o: *mut ::core::ffi::c_char,
+    argc: u32,
     argv: *mut *mut ::core::ffi::c_char,
-    entry_p: *const FunctionTableEntry,
+    entry: &FunctionTableEntry,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let p: *mut ::core::ffi::c_char;
-    // SAFETY: `entry_p` is a function-table entry resolved by the caller and is
-    // valid for the duration of the call. Bind a checked reference so the field
-    // accesses below go through a provably-valid reference, not raw derefs.
-    let entry = entry_p
-        .as_ref()
-        .expect("FunctionTableEntry pointer is non-null");
-    if argc < entry.minimum_args as ::core::ffi::c_uint {
+    // Every table entry's `name` is a static NUL-terminated literal.
+    let name = ::core::ffi::CStr::from_ptr(entry.name);
+    if argc < u32::from(entry.minimum_args) {
         return Err(fatal_err(
             ctx,
             ctx.expanding_var_floc(),
-            strlen(entry.name) as size_t,
-            b"insufficient number of arguments (%u) to function '%s'\0"
-                as *const u8 as *const ::core::ffi::c_char,
-            &[
-                FmtArg::Uint((argc) as u32 as u64),
-                FmtArg::Str((entry.name) as *const ::core::ffi::c_char),
-            ],
+            name.to_bytes().len(),
+            c"insufficient number of arguments (%u) to function '%s'".as_ptr(),
+            &[FmtArg::Uint(u64::from(argc)), FmtArg::Str(entry.name)],
         ));
     }
     if argc == 0 && entry.alloc_fn() == 0 {
@@ -5275,45 +5254,46 @@ unsafe fn expand_builtin_function(
         return Err(fatal_err(
             ctx,
             ctx.expanding_var_floc(),
-            strlen(entry.name) as size_t,
-            b"unimplemented on this platform: function '%s'\0"
-                as *const u8 as *const ::core::ffi::c_char,
-            &[FmtArg::Str((entry.name) as *const ::core::ffi::c_char)],
+            name.to_bytes().len(),
+            c"unimplemented on this platform: function '%s'".as_ptr(),
+            &[FmtArg::Str(entry.name)],
         ));
     }
     if entry.adds_command() != 0 {
         crate::entry::bump_command_count(ctx);
     }
     if entry.safe_fn() != 0 {
-        // Safe handler: marshal the C `argv`/name into borrowed byte slices at
-        // this FFI edge, call the pure `SafeFunc`, then append its owned result.
+        // Safe handler: marshal the C `argv` into borrowed byte slices at this
+        // FFI edge, call the pure `SafeFunc`, then append its owned result.
         // The handler itself never touches a raw pointer.
-        let name = ::core::ffi::CStr::from_ptr(entry.name).to_bytes();
-        let args: Vec<&[u8]> = (0..argc as usize)
-            .map(|i| ::core::ffi::CStr::from_ptr(*argv.add(i)).to_bytes())
+        let raw_args = ::core::slice::from_raw_parts(argv, argc as usize);
+        let args: Vec<&[u8]> = raw_args
+            .iter()
+            .map(|&arg| ::core::ffi::CStr::from_ptr(arg).to_bytes())
             .collect();
-        let result = entry.fptr.safe_func_ptr.expect("non-null function pointer")(name, &args);
-        if !result.is_empty() {
-            o = variable_buffer_output(
-                ctx,
-                o,
-                result.as_ptr() as *const ::core::ffi::c_char,
-                result.len() as size_t,
-            );
+        let result =
+            entry.fptr.safe_func_ptr.expect("non-null function pointer")(name.to_bytes(), &args);
+        if result.is_empty() {
+            return Ok(o);
         }
-        return Ok(o);
+        return Ok(variable_buffer_output(
+            ctx,
+            o,
+            result.as_ptr().cast(),
+            result.len(),
+        ));
     }
     if entry.alloc_fn() == 0 {
         return entry.fptr.func_ptr.expect("non-null function pointer")(ctx, o, argv, entry.name);
     }
-    p = entry
+    let p = entry
         .fptr
         .alloc_func_ptr
         .expect("non-null function pointer")(entry.name, argc, argv);
-    if !p.is_null() {
-        o = output_owned_result(ctx, o, p);
+    if p.is_null() {
+        return Ok(o);
     }
-    Ok(o)
+    Ok(output_owned_result(ctx, o, p))
 }
 /// Build the owned, NUL-terminated working buffer that `handle_function` uses
 /// to split a non-`expand_args` function's argument list in place.
@@ -5492,7 +5472,7 @@ pub unsafe fn handle_function(
     // entries are `malloc`ed and must be released on the error path too, so the
     // free loop below has to run before the `BuildError` leaves this frame
     // (the cleanup-paths-report contract established in #561).
-    let expanded = expand_builtin_function(ctx, *op, nargs, argv, entry_p);
+    let expanded = expand_builtin_function(ctx, *op, nargs, argv, entry);
     if entry.expand_args() != 0 {
         argvp = argv;
         while !(*argvp).is_null() {
@@ -5525,13 +5505,12 @@ unsafe fn func_call(
     if *fname as i32 == 0 {
         return Ok(o);
     }
-    let entry_p = lookup_function(ctx, fname);
-    if !entry_p.is_null() {
+    if let Some(entry) = lookup_function(ctx, fname).as_ref() {
         i = 0;
         while !(*argv.offset(i.wrapping_add(1) as isize)).is_null() {
             i = i.wrapping_add(1);
         }
-        return expand_builtin_function(ctx, o, i, argv.offset(1_i32 as isize), entry_p);
+        return expand_builtin_function(ctx, o, i, argv.offset(1_i32 as isize), entry);
     }
     flen = strlen(fname) as size_t;
     v = lookup_variable(ctx, fname, flen)?;
@@ -5719,13 +5698,7 @@ pub unsafe fn hash_init_function_table(ctx: &crate::execctx::ExecContext) {
         Some(function_table_entry_hash_2),
         Some(function_table_entry_hash_cmp),
     );
-    hash_load(
-        ctx.function_table.0.as_ptr(),
-        function_table_init.as_ptr() as *const ::core::ffi::c_void,
-        (::core::mem::size_of::<[FunctionTableEntry; 38]>() as u64)
-            .wrapping_div(::core::mem::size_of::<FunctionTableEntry>() as u64),
-        ::core::mem::size_of::<FunctionTableEntry>() as u64,
-    );
+    hash_load(ctx.function_table.0.as_ptr(), &function_table_init);
 }
 
 #[cfg(test)]
@@ -6881,6 +6854,42 @@ mod builtin_rejection_tests {
             got.is_err(),
             "one argument is below `word`'s minimum of two"
         );
+    }
+
+    #[test]
+    fn dispatcher_runs_safe_handler_and_appends_output() {
+        // The `safe_fn` arm: argv is marshalled into slices, the pure handler
+        // runs, and its result lands in the variable buffer. An empty result
+        // leaves the cursor where it was.
+        let entry = function_table_init
+            .iter()
+            .find(|e| unsafe { ::core::ffi::CStr::from_ptr(e.name) }.to_bytes() == b"subst")
+            .expect("`subst` is in the builtin table");
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let cargs: Vec<CString> = ["a", "b", "banana"]
+            .iter()
+            .map(|a| CString::new(*a).unwrap())
+            .collect();
+        let mut argv: Vec<*mut c_char> = cargs.iter().map(|c| c.as_ptr().cast_mut()).collect();
+        argv.push(::core::ptr::null_mut());
+        let start = initialize_variable_output(&ctx);
+        let end = unsafe { expand_builtin_function(&ctx, start, 3, argv.as_mut_ptr(), entry) }
+            .expect("subst with three arguments succeeds");
+        let base = ctx.variable_buffer.ptr();
+        let len = usize::try_from(unsafe { end.offset_from(base) }).unwrap();
+        let out = unsafe { ::core::slice::from_raw_parts(base.cast::<u8>(), len) };
+        assert_eq!(out, b"bbnbnb");
+
+        // `$(subst a,b,)` produces nothing: the cursor must not move.
+        let empty = CString::new("").unwrap();
+        argv[2] = empty.as_ptr().cast_mut();
+        let again = unsafe { expand_builtin_function(&ctx, end, 3, argv.as_mut_ptr(), entry) }
+            .expect("subst on an empty text succeeds");
+        assert_eq!(again, end);
     }
 }
 

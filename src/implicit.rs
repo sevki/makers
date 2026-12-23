@@ -170,8 +170,8 @@ fn vpath_lookup(
             ctx,
             buf.as_ptr().cast(),
             ::core::ptr::null_mut(),
-            ::core::ptr::null_mut(),
-            ::core::ptr::null_mut(),
+            None,
+            None,
         )
     }?;
     Ok(found.map(|name| name.to_bytes().to_vec()))
@@ -1193,8 +1193,8 @@ mod vpath_lookup_unsafe_oracle {
                 ctx,
                 buf.as_ptr().cast(),
                 ::core::ptr::null_mut::<uintmax_t>(),
-                ::core::ptr::null_mut::<::core::ffi::c_uint>(),
-                ::core::ptr::null_mut::<::core::ffi::c_uint>(),
+                None,
+                None,
             )
         }?
         .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);

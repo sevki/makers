@@ -612,7 +612,7 @@ enum TmpdirCandidate {
 
 /// The bare `strerror` text for an I/O error, without std's
 /// ` (os error N)` suffix, so messages match the C `strerror(errno)` output.
-fn strerror_text(e: &::std::io::Error) -> String {
+pub(crate) fn strerror_text(e: &::std::io::Error) -> String {
     let text = e.to_string();
     e.raw_os_error()
         .and_then(|code| text.strip_suffix(&format!(" (os error {code})")))
@@ -787,25 +787,36 @@ pub unsafe fn open_anon_tmpfd(ctx: &crate::execctx::ExecContext) -> i32 {
         // `open_named_tmpfd` already reported the error and freed the name.
         return -1;
     }
+    // Take an owned copy of the `xmalloc`'d name and release the original
+    // right away, so no raw char pointer outlives this point.
+    let name = ::core::ffi::CStr::from_ptr(tmpnm).to_owned();
+    free(tmpnm.cast());
 
     // Unlink immediately so the file has no name; `umask` only affects the
     // already-completed creation, so restoring it before the unlink (as
     // `open_named_tmpfd` does) is equivalent to the original's order.
-    let r = unlink_c(tmpnm);
-    if r < 0 {
+    if let Err(e) = remove_file_retrying(&name) {
+        let reason = ::std::ffi::CString::new(strerror_text(&e)).unwrap_or_default();
         error(
             ctx,
             null::<Floc>(),
             0,
             c"cannot unlink temporary file %s: %s".as_ptr(),
-            &[
-                FmtArg::Str(tmpnm),
-                FmtArg::Str(strerror(*__errno_location())),
-            ],
+            &[FmtArg::Str(name.as_ptr()), FmtArg::Str(reason.as_ptr())],
         );
     }
-    free(tmpnm as *mut c_void);
     fd
+}
+
+/// `unlink(2)` of `name`, retrying on `EINTR` like the C call sites.
+fn remove_file_retrying(name: &::core::ffi::CStr) -> ::std::io::Result<()> {
+    let path = crate::fs::path(name.to_bytes());
+    loop {
+        match ::std::fs::remove_file(path) {
+            Err(e) if e.kind() == ::std::io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
 }
 
 /// Create a read-write temporary file (the former `fopen "wb+"`); `*name`
@@ -1033,6 +1044,30 @@ mod tmpfile_tests {
             let fd = open_anon_tmpfd(&ctx);
             assert!(fd >= 0, "anonymous open_anon_tmpfd failed: {fd}");
             libc::close(fd);
+        }
+    }
+
+    // `remove_file_retrying` unlinks an existing file and, on a missing one,
+    // reports the same error text the old `unlink_c` + `strerror(errno)`
+    // pair produced.
+    #[test]
+    fn remove_file_retrying_matches_unlink_c() {
+        let ctx = crate::execctx::ExecContext::default();
+        unsafe {
+            let (fd, tmpnm) = open_named_tmpfd(&ctx);
+            assert!(fd >= 0);
+            let name = ::core::ffi::CStr::from_ptr(tmpnm).to_owned();
+            libc::free(tmpnm.cast());
+            libc::close(fd);
+
+            assert!(super::remove_file_retrying(&name).is_ok());
+            assert!(!crate::fs::exists(crate::fs::path(name.to_bytes())));
+
+            // Second removal fails: compare with the C-shaped path.
+            let err = super::remove_file_retrying(&name).expect_err("already unlinked");
+            assert_eq!(super::unlink_c(name.as_ptr()), -1);
+            let c_text = ::core::ffi::CStr::from_ptr(libc::strerror(*libc::__errno_location()));
+            assert_eq!(super::strerror_text(&err).as_bytes(), c_text.to_bytes());
         }
     }
 

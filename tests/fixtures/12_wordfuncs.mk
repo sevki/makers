@@ -13,3 +13,11 @@ badzero:
 
 badnan:
 	@echo $(word x,a b c)
+
+# $(wordlist) bounds: start < 1 and stop < 0 each have their own
+# "MSG: 'N'" fatal diagnostic.
+badwlstart:
+	@echo $(wordlist 0,2,a b c)
+
+badwlstop:
+	@echo $(wordlist 1,-3,a b c)

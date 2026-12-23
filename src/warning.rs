@@ -210,6 +210,36 @@ fn report_error(ctx: &crate::execctx::ExecContext, flocp: Option<&Floc>, message
     }
 }
 
+impl Data {
+    /// The ` --warn[=...]` command-line text that reproduces these flag-level
+    /// overrides, or `None` when no override is set.
+    fn flag_text(&self) -> Option<String> {
+        let mut per_warning = Type::ALL
+            .into_iter()
+            .map(|t| (t, self.actions[t as usize]))
+            .filter(|&(_, act)| act != Action::Unset)
+            .peekable();
+        let any_per_warning = per_warning.peek().is_some();
+        if !any_per_warning && self.global == Action::Unset {
+            return None;
+        }
+
+        let mut out = String::from(" --warn");
+        if !any_per_warning && self.global == Action::Warn {
+            return Some(out);
+        }
+
+        let mut items: Vec<String> = self.global.name().map(String::from).into_iter().collect();
+        items.extend(per_warning.map(|(t, act)| match act {
+            Action::Warn => t.name().to_string(),
+            _ => format!("{}:{}", t.name(), act.name().unwrap_or_default()),
+        }));
+        out.push('=');
+        out.push_str(&items.join(","));
+        Some(out)
+    }
+}
+
 /// Render the current `--warn` flag value into the variable buffer at `fp`,
 /// returning the new buffer end pointer. Returns `fp` unchanged if no
 /// flag-level overrides are active.
@@ -219,61 +249,12 @@ fn report_error(ctx: &crate::execctx::ExecContext, flocp: Option<&Floc>, message
 /// buffer is grown as needed by `variable_buffer_output`.
 pub unsafe fn encode_flag(
     ctx: &crate::execctx::ExecContext,
-    mut fp: *mut ::core::ffi::c_char,
-) -> *mut ::core::ffi::c_char {
-    let flag = ctx.warning_state.get().flag;
-    let any_per_warning = flag.actions.iter().any(|a| *a != Action::Unset);
-    if !any_per_warning && flag.global == Action::Unset {
-        return fp;
-    }
-
-    fp = append(ctx, fp, " --warn");
-
-    if !any_per_warning && flag.global == Action::Warn {
-        return fp;
-    }
-
-    let mut sep = '=';
-    if let Some(name) = flag.global.name() {
-        fp = append_char(ctx, fp, sep);
-        sep = ',';
-        fp = append(ctx, fp, name);
-    }
-
-    if any_per_warning {
-        for t in Type::ALL {
-            let act = flag.actions[t as usize];
-            if act == Action::Unset {
-                continue;
-            }
-            fp = append_char(ctx, fp, sep);
-            sep = ',';
-            fp = append(ctx, fp, t.name());
-            if act != Action::Warn {
-                let action_name = act.name().unwrap();
-                fp = append(ctx, fp, ":");
-                fp = append(ctx, fp, action_name);
-            }
-        }
-    }
-    fp
-}
-
-unsafe fn append(
-    ctx: &crate::execctx::ExecContext,
     fp: *mut ::core::ffi::c_char,
-    s: &str,
 ) -> *mut ::core::ffi::c_char {
-    variable_buffer_output(ctx, fp, s.as_ptr() as *const ::core::ffi::c_char, s.len())
-}
-
-unsafe fn append_char(
-    ctx: &crate::execctx::ExecContext,
-    fp: *mut ::core::ffi::c_char,
-    c: char,
-) -> *mut ::core::ffi::c_char {
-    let byte = c as u8;
-    variable_buffer_output(ctx, fp, &byte as *const u8 as *const ::core::ffi::c_char, 1)
+    match ctx.warning_state.get().flag.flag_text() {
+        None => fp,
+        Some(text) => variable_buffer_output(ctx, fp, text.as_ptr().cast(), text.len()),
+    }
 }
 
 #[cfg(test)]
@@ -364,6 +345,122 @@ mod tests {
             let rendered = ::core::ffi::CStr::from_ptr(fp).to_str().unwrap();
             assert_eq!(rendered, " --warn=error,circular-dep:ignore");
             assert_eq!(out, fp.add(rendered.len()));
+        }
+    }
+
+    /// The pre-cleanup `encode_flag`, preserved verbatim as a differential
+    /// oracle for the safe `Data::flag_text` rewrite.
+    unsafe fn encode_flag_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        mut fp: *mut ::core::ffi::c_char,
+    ) -> *mut ::core::ffi::c_char {
+        let flag = ctx.warning_state.get().flag;
+        let any_per_warning = flag.actions.iter().any(|a| *a != Action::Unset);
+        if !any_per_warning && flag.global == Action::Unset {
+            return fp;
+        }
+
+        fp = append(ctx, fp, " --warn");
+
+        if !any_per_warning && flag.global == Action::Warn {
+            return fp;
+        }
+
+        let mut sep = '=';
+        if let Some(name) = flag.global.name() {
+            fp = append_char(ctx, fp, sep);
+            sep = ',';
+            fp = append(ctx, fp, name);
+        }
+
+        if any_per_warning {
+            for t in Type::ALL {
+                let act = flag.actions[t as usize];
+                if act == Action::Unset {
+                    continue;
+                }
+                fp = append_char(ctx, fp, sep);
+                sep = ',';
+                fp = append(ctx, fp, t.name());
+                if act != Action::Warn {
+                    let action_name = act.name().unwrap();
+                    fp = append(ctx, fp, ":");
+                    fp = append(ctx, fp, action_name);
+                }
+            }
+        }
+        fp
+    }
+
+    unsafe fn append(
+        ctx: &crate::execctx::ExecContext,
+        fp: *mut ::core::ffi::c_char,
+        s: &str,
+    ) -> *mut ::core::ffi::c_char {
+        variable_buffer_output(ctx, fp, s.as_ptr() as *const ::core::ffi::c_char, s.len())
+    }
+
+    unsafe fn append_char(
+        ctx: &crate::execctx::ExecContext,
+        fp: *mut ::core::ffi::c_char,
+        c: char,
+    ) -> *mut ::core::ffi::c_char {
+        let byte = c as u8;
+        variable_buffer_output(ctx, fp, &byte as *const u8 as *const ::core::ffi::c_char, 1)
+    }
+
+    /// Render the flag through `f` into a fresh variable buffer and return
+    /// the text plus the number of bytes the returned cursor advanced.
+    fn render(
+        ctx: &crate::execctx::ExecContext,
+        f: unsafe fn(
+            &crate::execctx::ExecContext,
+            *mut ::core::ffi::c_char,
+        ) -> *mut ::core::ffi::c_char,
+    ) -> (String, usize) {
+        unsafe {
+            let fp = crate::expand::initialize_variable_output(ctx);
+            let out = f(ctx, fp);
+            // The buffer may have been reallocated; re-read its start.
+            let start = ctx.variable_buffer.ptr();
+            let advanced = out.addr() - start.addr();
+            let text = ::core::ffi::CStr::from_ptr(start)
+                .to_str()
+                .unwrap()
+                .to_owned();
+            (text, advanced)
+        }
+    }
+
+    #[test]
+    fn encode_flag_matches_unsafe_oracle() {
+        let _g = crate::expand::VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cases: &[&[&str]] = &[
+            &[],
+            &["warn"],
+            &["ignore"],
+            &["error"],
+            &["undefined-var"],
+            &["warn", "invalid-var:error"],
+            &["ignore", "circular-dep", "undefined-var:ignore"],
+            &[
+                "circular-dep:error",
+                "invalid-ref:ignore",
+                "invalid-var",
+                "undefined-var:warn",
+            ],
+            &["error", "circular-dep:ignore"],
+        ];
+        for values in cases {
+            let ctx = crate::execctx::ExecContext::default();
+            for v in *values {
+                decode_actions(&ctx, v, None);
+            }
+            let new = render(&ctx, encode_flag);
+            let old = render(&ctx, encode_flag_unsafe_oracle);
+            assert_eq!(new, old, "--warn values {values:?}");
         }
     }
 }

@@ -2471,22 +2471,14 @@ pub unsafe fn print_file_data_base(ctx: &crate::execctx::ExecContext) {
         b" files in the file table.\n",
     ]);
 }
-/// # Safety
-///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
-pub unsafe fn print_target(item: *const ::core::ffi::c_void) {
-    let f: *const file = item as *const file;
-    if (*f).is_target() == 0 || (*f).suffix() as i32 != 0 {
-        return;
-    }
-    // Skip built-in special targets, whose names are a dot followed by one
-    // or more all-uppercase letters (e.g. `.SUFFIXES`, `.PHONY`).
-    let name = ::core::ffi::CStr::from_ptr((*f).name).to_bytes();
-    if name.len() >= 2 && name[0] == b'.' && name[1..].iter().all(u8::is_ascii_uppercase) {
-        return;
-    }
-    crate::output::trace_parts(&[name, b"\n"]);
+/// Whether a file belongs in the `--print-targets` listing: it must be an
+/// explicit target, not a suffix-rule file, and not a built-in special target
+/// (a dot followed by one or more all-uppercase letters, e.g. `.SUFFIXES`,
+/// `.PHONY`).
+fn is_listed_target(is_target: bool, suffix: bool, name: &[u8]) -> bool {
+    let special =
+        matches!(name, [b'.', rest @ ..] if !rest.is_empty() && rest.iter().all(u8::is_ascii_uppercase));
+    is_target && !suffix && !special
 }
 /// # Safety
 ///
@@ -2494,8 +2486,7 @@ pub unsafe fn print_target(item: *const ::core::ffi::c_void) {
 /// translation; all pointer arguments must be valid for the call.
 pub unsafe fn print_targets(ctx: &crate::execctx::ExecContext) {
     // Snapshot the nodes from the arena, then print each over its `FileNode`
-    // fields (the c2rust `print_target` walker is dead once the store is the
-    // arena). Lock the map, grab the `Arc` handles, release the map lock, then
+    // fields. Lock the map, grab the `Arc` handles, release the map lock, then
     // read `is_target`/`suffix`/`name` under each node's own lock.
     let nodes: Vec<::std::sync::Arc<::std::sync::Mutex<FileNode>>> = ctx
         .filenodes
@@ -2509,21 +2500,15 @@ pub unsafe fn print_targets(ctx: &crate::execctx::ExecContext) {
 }
 
 /// Print a single target's name for `print_targets` (the `make -p` `# Files`
-/// stanza's target list). Skips non-targets, suffix-rule files, and the
-/// built-in special targets (a dot followed by all-uppercase letters).
+/// stanza's target list); see [`is_listed_target`] for what is skipped.
 fn print_one_target(node: &::std::sync::Mutex<FileNode>) {
     let name = {
         let n = node.lock().expect("file node lock poisoned");
-        if !n.is_target || n.suffix {
+        if !is_listed_target(n.is_target, n.suffix, &n.name) {
             return;
         }
         n.name.clone()
     };
-    // Skip built-in special targets, whose names are a dot followed by one
-    // or more all-uppercase letters (e.g. `.SUFFIXES`, `.PHONY`).
-    if name.len() >= 2 && name[0] == b'.' && name[1..].iter().all(u8::is_ascii_uppercase) {
-        return;
-    }
     crate::output::trace_parts(&[&name, b"\n"]);
 }
 /// # Safety
@@ -3729,6 +3714,63 @@ mod tests {
         let after = FileId::from(&c);
         assert_ne!(before, after);
         assert_eq!(c.id(), FileId::from_bytes(b"c.o"));
+    }
+
+    /// The c2rust `print_target` hash-walker callback, preserved as the
+    /// differential oracle for [`is_listed_target`] (AGENTS.md "preserve the
+    /// original as a test oracle"). The body is verbatim except that the
+    /// final `trace_parts(&[name, b"\n"])` returns those bytes instead, so the
+    /// test can observe what the original would have printed.
+    unsafe fn print_target_unsafe_oracle(item: *const ::core::ffi::c_void) -> Option<Vec<u8>> {
+        let f: *const file = item as *const file;
+        if (*f).is_target() == 0 || (*f).suffix() as i32 != 0 {
+            return None;
+        }
+        // Skip built-in special targets, whose names are a dot followed by one
+        // or more all-uppercase letters (e.g. `.SUFFIXES`, `.PHONY`).
+        let name = ::core::ffi::CStr::from_ptr((*f).name).to_bytes();
+        if name.len() >= 2 && name[0] == b'.' && name[1..].iter().all(u8::is_ascii_uppercase) {
+            return None;
+        }
+        Some([name, b"\n"].concat())
+    }
+
+    #[test]
+    fn is_listed_target_matches_print_target_oracle() {
+        let names: [&::core::ffi::CStr; 12] = [
+            c"all",
+            c"foo.o",
+            c".",
+            c".P",
+            c".PHONY",
+            c".SUFFIXES",
+            c".Phony",
+            c".c.o",
+            c"..",
+            c".PHONY2",
+            c"ALL",
+            c"",
+        ];
+        for name in names {
+            for is_target in [false, true] {
+                for suffix in [false, true] {
+                    let mut f = File::new_named(name.as_ptr());
+                    f.set_is_target(is_target.into());
+                    f.set_suffix(suffix.into());
+                    // SAFETY: `f` is a live local `File` whose `name` points at
+                    // a `'static` C string literal.
+                    let oracle =
+                        unsafe { print_target_unsafe_oracle(::core::ptr::from_ref(&f).cast()) };
+                    let bytes = name.to_bytes();
+                    let new =
+                        is_listed_target(is_target, suffix, bytes).then(|| [bytes, b"\n"].concat());
+                    assert_eq!(
+                        new, oracle,
+                        "name={name:?} is_target={is_target} suffix={suffix}"
+                    );
+                }
+            }
+        }
     }
 }
 

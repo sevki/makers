@@ -974,7 +974,7 @@ pub struct IoStateCell(pub ::core::sync::atomic::AtomicU32);
 impl Default for IoStateCell {
     fn default() -> Self {
         Self(::core::sync::atomic::AtomicU32::new(
-            crate::posixos::IO_UNKNOWN as u32,
+            crate::posixos::IO_UNKNOWN,
         ))
     }
 }

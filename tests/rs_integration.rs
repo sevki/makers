@@ -2033,6 +2033,19 @@ fn func_word_nonnumeric_index_errors() {
 }
 
 #[test]
+fn func_wordlist_bad_start_errors() {
+    // A start index below 1 trips func_wordlist's first bound check; the
+    // "MSG: 'N'" fatal text must match the C oracle byte-for-byte.
+    check("wordlist-bad-start", "12_wordfuncs.mk", "badwlstart", &[]);
+}
+
+#[test]
+fn func_wordlist_bad_stop_errors() {
+    // A negative stop index trips func_wordlist's second bound check.
+    check("wordlist-bad-stop", "12_wordfuncs.mk", "badwlstop", &[]);
+}
+
+#[test]
 fn wait_special_target_warns() {
     // `.WAIT` declared as a target with prerequisites and commands trips both
     // one-shot warnings in check_special_file (now AtomicBool guards). The

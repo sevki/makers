@@ -7,7 +7,7 @@ use libc::fnmatch;
 pub use crate::ffi_types::{__time_t, intmax_t, size_t, time_t, uintmax_t};
 use crate::{
     file::{Dep, File, SeqNode},
-    strcache::strcache_add,
+    strcache::strcache_intern,
 };
 pub type file = File;
 pub type cmd_state = ::core::ffi::c_uint;
@@ -30,22 +30,22 @@ use crate::{
     arscan::{ArMember, ar_member_touch, ar_name_equal, ar_scan},
     dir::file_exists_p,
     file::{enter_file, lookup_file},
-    misc::{alpha_cmp, concat, cstr_bytes_or_empty},
+    misc::alpha_cmp,
     output::{error, fatal_err, out_of_memory, perror_with_name},
     remake::f_mtime,
 };
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct ArGlobState<T: SeqNode> {
-    /// The session context, for interning matched member names. Raw pointer
-    /// because this state crosses the C-shaped `ar_scan` callback protocol;
-    /// it points at `ar_glob`'s caller-borrowed context and never outlives
-    /// the `ar_scan` call.
-    pub ctx: *const crate::execctx::ExecContext,
-    pub arname: *const ::core::ffi::c_char,
-    pub pattern: *const ::core::ffi::c_char,
-    pub chain: *mut T,
-    pub n: ::core::ffi::c_uint,
+/// State of an [`ar_glob`] run, handed to [`ar_glob_match`] through
+/// `ar_scan`'s opaque callback argument. Lives on `ar_glob`'s stack and never
+/// outlives the `ar_scan` call.
+struct ArGlobState<'a> {
+    /// The session context, for interning matched member names.
+    ctx: &'a crate::execctx::ExecContext,
+    /// The archive being scanned.
+    arname: &'a ::core::ffi::CStr,
+    /// The `fnmatch` pattern member names are tested against.
+    pattern: &'a ::core::ffi::CStr,
+    /// Interned `archive(member)` names of the matching members, in scan order.
+    names: Vec<&'static ::core::ffi::CStr>,
 }
 pub const CHAR_BIT: i32 = __CHAR_BIT__;
 pub const NULL: *mut ::core::ffi::c_void = ::core::ptr::null_mut::<::core::ffi::c_void>();
@@ -123,16 +123,30 @@ pub fn ar_name_err(
     }
 }
 
+/// [`ar_scan`] callback for [`ar_member_date`]: the date of the member whose
+/// name matches `name`, or `0` to keep scanning.
+///
+/// # Safety
+///
+/// `name` must point at a NUL-terminated member name that outlives the call.
+/// The raw-pointer signature is dictated by [`ar_member_func_t`].
 unsafe fn ar_member_date_1(member: &ArMember<'_>, name: *const ::core::ffi::c_void) -> intmax_t {
-    if ar_name_equal(
-        ::core::ffi::CStr::from_ptr(name as *const ::core::ffi::c_char),
-        member.name,
-        member.truncated,
-    ) {
+    let name = ::core::ffi::CStr::from_ptr(name.cast());
+    if ar_name_equal(name, member.name, member.truncated) {
         member.date
     } else {
-        0 as intmax_t
+        0
     }
+}
+
+/// Map an [`ar_scan`] result onto a member date: only a positive value that
+/// fits in `time_t` is a real date; anything else (no such archive or member,
+/// an I/O error, an out-of-range date) is the `-1` "no date" sentinel.
+fn member_date_from_scan(val: intmax_t) -> time_t {
+    time_t::try_from(val)
+        .ok()
+        .filter(|&date| date > 0)
+        .unwrap_or(-1)
 }
 /// Owns a parsed `archive(member)` name split into two NUL-terminated C
 /// strings inside a single buffer.
@@ -207,10 +221,17 @@ impl ParsedArName {
     }
 }
 
+/// The modification date recorded for the archive member named by `name`, an
+/// `archive(member)` reference (as accepted by [`ar_name_err`]), or `-1` when
+/// the archive or member does not exist or has no usable date.
+///
+/// The archive itself is entered into the file store (when it exists) and its
+/// own mtime resolved first, as make does; an `Err` only carries a fatal
+/// condition raised while doing so.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers; all pointer arguments must be
-/// valid (NUL-terminated where strings are expected) for the call.
+/// `name` must point at a valid NUL-terminated string.
 pub unsafe fn ar_member_date(
     ctx: &crate::execctx::ExecContext,
     name: *const ::core::ffi::c_char,
@@ -218,41 +239,23 @@ pub unsafe fn ar_member_date(
     // `name` is `archive(member)`; own the split buffer here so it drops on
     // return (replacing the old `ar_parse_name` xstrdup + `free`).
     let parsed = ParsedArName::parse(::core::ffi::CStr::from_ptr(name));
-    let arname = parsed.arname();
-    let memname = parsed.memname();
-    let val: intmax_t;
-    let arname_bytes = ::core::ffi::CStr::from_ptr(arname).to_bytes();
-    let mut arfile = lookup_file(ctx, arname_bytes);
-    if arfile.is_none() && file_exists_p(ctx, arname)? != 0 {
-        arfile = Some(enter_file(ctx, arname_bytes));
-    }
+    let arname = parsed.archive();
+    let arname_bytes = arname.to_bytes();
+    let arfile = match lookup_file(ctx, arname_bytes) {
+        Some(fid) => Some(fid),
+        None if file_exists_p(ctx, arname.as_ptr())? != 0 => Some(enter_file(ctx, arname_bytes)),
+        None => None,
+    };
     if let Some(fid) = arfile {
         f_mtime(ctx, fid, false)?;
     }
-    val = ar_scan(
+    let val = ar_scan(
         ctx,
-        arname,
+        arname.as_ptr(),
         Some(ar_member_date_1),
-        memname as *const ::core::ffi::c_void,
+        parsed.member().as_ptr().cast(),
     );
-    if (0 as intmax_t) < val
-        && val
-            <= (if (0_i32 as time_t) < -1_i32 as time_t {
-                -1_i32 as time_t
-            } else {
-                (((1_i32 as time_t)
-                    << (::core::mem::size_of::<time_t>() as usize)
-                        .wrapping_mul(CHAR_BIT as usize)
-                        .wrapping_sub(2_usize))
-                    - 1 as time_t)
-                    * 2 as time_t
-                    + 1 as time_t
-            }) as intmax_t
-    {
-        Ok(val as time_t)
-    } else {
-        Ok(-1_i32 as time_t)
-    }
+    Ok(member_date_from_scan(val))
 }
 /// Update the date of the archive member named by `name`, an
 /// `archive(member)` reference (as accepted by [`ar_name_err`]).
@@ -311,37 +314,25 @@ pub unsafe fn ar_touch(
     error(ctx, ::core::ptr::null(), len, fmt.as_ptr(), &args);
     Ok(false)
 }
-unsafe fn ar_glob_match<T: SeqNode>(
-    member: &ArMember<'_>,
-    arg: *const ::core::ffi::c_void,
-) -> intmax_t {
-    let state: *mut ArGlobState<T> = arg as *mut ArGlobState<T>;
-    // SAFETY: set by `ar_glob` from its borrowed context; live for the scan.
-    let ctx = &*(*state).ctx;
+/// `ar_scan` callback for [`ar_glob`]: record `archive(member)` for every
+/// member whose name matches the glob pattern.
+///
+/// # Safety
+///
+/// `arg` must be the `&raw mut` address of a live [`ArGlobState`] that nothing
+/// else accesses for the duration of the call (as [`ar_glob`] passes it).
+unsafe fn ar_glob_match(member: &ArMember<'_>, arg: *const ::core::ffi::c_void) -> intmax_t {
+    let state = &mut *arg.cast_mut().cast::<ArGlobState<'_>>();
     if fnmatch(
-        (*state).pattern,
+        state.pattern.as_ptr(),
         member.name.as_ptr(),
         FNM_PATHNAME | FNM_PERIOD,
     ) == 0
     {
-        let new: *mut T = T::alloc();
-        T::set_name(
-            new,
-            strcache_add(
-                ctx,
-                concat(&[
-                    cstr_bytes_or_empty((*state).arname),
-                    b"(",
-                    member.name.to_bytes(),
-                    b")",
-                ]).as_ptr() as *const ::core::ffi::c_char,
-            ),
-        );
-        T::set_next(new, (*state).chain);
-        (*state).chain = new;
-        (*state).n = (*state).n.wrapping_add(1);
+        let name = [state.arname.to_bytes(), b"(", member.name.to_bytes(), b")"].concat();
+        state.names.push(strcache_intern(state.ctx, &name));
     }
-    0 as intmax_t
+    0
 }
 /// Does `pattern` contain shell glob metacharacters (`?`, `*`, or a balanced
 /// `[`…`]`)? When `quote` is set, a backslash escapes the following byte, so it
@@ -438,61 +429,249 @@ mod ar_glob_pattern_p_tests {
         assert!(!ar_glob_pattern_p(b"foo\\", true));
     }
 }
+/// Expand the archive-member glob `member_pattern` against the members of the
+/// archive `arname`, returning a newly allocated chain of `archive(member)`
+/// names sorted in make's `alpha_compare` order. Returns null when
+/// `member_pattern` has no glob metacharacters or nothing matches.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers; all pointer arguments must be
-/// valid (NUL-terminated where strings are expected) for the call.
+/// `arname` and `member_pattern` must point to valid NUL-terminated C strings
+/// for the duration of the call. The returned chain is owned by the caller and
+/// must be released with [`free_seq_chain`](crate::file::free_seq_chain).
 pub unsafe fn ar_glob<T: SeqNode>(
     ctx: &crate::execctx::ExecContext,
     arname: *const ::core::ffi::c_char,
     member_pattern: *const ::core::ffi::c_char,
 ) -> *mut T {
-    let mut state: ArGlobState<T> = ArGlobState {
-        ctx,
-        arname: ::core::ptr::null::<::core::ffi::c_char>(),
-        pattern: ::core::ptr::null::<::core::ffi::c_char>(),
-        chain: ::core::ptr::null_mut::<T>(),
-        n: 0,
-    };
-    if !ar_glob_pattern_p(::core::ffi::CStr::from_ptr(member_pattern).to_bytes(), true) {
-        return ::core::ptr::null_mut::<T>();
+    let pattern = ::core::ffi::CStr::from_ptr(member_pattern);
+    if !ar_glob_pattern_p(pattern.to_bytes(), true) {
+        return ::core::ptr::null_mut();
     }
-    state.arname = arname;
-    state.pattern = member_pattern;
-    state.chain = ::core::ptr::null_mut::<T>();
-    state.n = 0;
+    let mut state = ArGlobState {
+        ctx,
+        arname: ::core::ffi::CStr::from_ptr(arname),
+        pattern,
+        names: Vec::new(),
+    };
     ar_scan(
         ctx,
         arname,
-        Some(ar_glob_match::<T>),
-        &raw mut state as *const ::core::ffi::c_void,
+        Some(ar_glob_match),
+        (&raw mut state).cast_const().cast(),
     );
-    if state.chain.is_null() {
-        return ::core::ptr::null_mut::<T>();
+    // `alpha_cmp` is a total order that is `Equal` only for identical bytes,
+    // and identical names intern to the same pointer, so sorting in scan order
+    // yields exactly the chain the C `qsort` produced.
+    state
+        .names
+        .sort_by(|a, b| alpha_cmp(a.to_bytes(), b.to_bytes()));
+    // Prepend from the back so the chain reads in sorted order.
+    let mut chain = ::core::ptr::null_mut::<T>();
+    for name in state.names.iter().rev() {
+        let new = T::alloc();
+        T::set_name(new, name.as_ptr());
+        T::set_next(new, chain);
+        chain = new;
     }
-    // Gather the member-name pointers from the chain, sort them with make's
-    // `alpha_compare` ordering (now the safe `alpha_cmp` over the C strings'
-    // bytes), then write the sorted names back into the chain in order. This
-    // replaces a hand-rolled `*mut *const c_char` scratch buffer and a libc
-    // `qsort` with an idiomatic `Vec` + `slice::sort_by`.
-    let mut names: Vec<*const ::core::ffi::c_char> = Vec::with_capacity(state.n as usize);
-    let mut n = state.chain;
-    while !n.is_null() {
-        names.push(T::name(n));
-        n = T::next(n);
+    chain
+}
+
+/// The pre-cleanup `ar_glob` and its callback, kept verbatim as a test oracle
+/// (AGENTS.md rule 3) and driven against the safe version on real archives.
+#[cfg(test)]
+mod ar_glob_oracle_tests {
+    use super::*;
+    use crate::{
+        file::NameSeq,
+        misc::{concat, cstr_bytes_or_empty},
+        strcache::strcache_add,
+    };
+
+    #[derive(Copy, Clone)]
+    #[repr(C)]
+    pub struct ArGlobStateOracle<T: SeqNode> {
+        pub ctx: *const crate::execctx::ExecContext,
+        pub arname: *const ::core::ffi::c_char,
+        pub pattern: *const ::core::ffi::c_char,
+        pub chain: *mut T,
+        pub n: ::core::ffi::c_uint,
     }
-    names.sort_by(|&a, &b| {
-        alpha_cmp(
-            ::core::ffi::CStr::from_ptr(a).to_bytes(),
-            ::core::ffi::CStr::from_ptr(b).to_bytes(),
-        )
-    });
-    let mut n = state.chain;
-    for &name in &names {
-        T::set_name(n, name);
-        n = T::next(n);
+
+    unsafe fn ar_glob_match_unsafe_oracle<T: SeqNode>(
+        member: &ArMember<'_>,
+        arg: *const ::core::ffi::c_void,
+    ) -> intmax_t {
+        let state: *mut ArGlobStateOracle<T> = arg as *mut ArGlobStateOracle<T>;
+        // SAFETY: set by `ar_glob` from its borrowed context; live for the scan.
+        let ctx = &*(*state).ctx;
+        if fnmatch(
+            (*state).pattern,
+            member.name.as_ptr(),
+            FNM_PATHNAME | FNM_PERIOD,
+        ) == 0
+        {
+            let new: *mut T = T::alloc();
+            T::set_name(
+                new,
+                strcache_add(
+                    ctx,
+                    concat(&[
+                        cstr_bytes_or_empty((*state).arname),
+                        b"(",
+                        member.name.to_bytes(),
+                        b")",
+                    ]).as_ptr() as *const ::core::ffi::c_char,
+                ),
+            );
+            T::set_next(new, (*state).chain);
+            (*state).chain = new;
+            (*state).n = (*state).n.wrapping_add(1);
+        }
+        0 as intmax_t
     }
-    state.chain
+
+    unsafe fn ar_glob_unsafe_oracle<T: SeqNode>(
+        ctx: &crate::execctx::ExecContext,
+        arname: *const ::core::ffi::c_char,
+        member_pattern: *const ::core::ffi::c_char,
+    ) -> *mut T {
+        let mut state: ArGlobStateOracle<T> = ArGlobStateOracle {
+            ctx,
+            arname: ::core::ptr::null::<::core::ffi::c_char>(),
+            pattern: ::core::ptr::null::<::core::ffi::c_char>(),
+            chain: ::core::ptr::null_mut::<T>(),
+            n: 0,
+        };
+        if !ar_glob_pattern_p(::core::ffi::CStr::from_ptr(member_pattern).to_bytes(), true) {
+            return ::core::ptr::null_mut::<T>();
+        }
+        state.arname = arname;
+        state.pattern = member_pattern;
+        state.chain = ::core::ptr::null_mut::<T>();
+        state.n = 0;
+        ar_scan(
+            ctx,
+            arname,
+            Some(ar_glob_match_unsafe_oracle::<T>),
+            &raw mut state as *const ::core::ffi::c_void,
+        );
+        if state.chain.is_null() {
+            return ::core::ptr::null_mut::<T>();
+        }
+        let mut names: Vec<*const ::core::ffi::c_char> = Vec::with_capacity(state.n as usize);
+        let mut n = state.chain;
+        while !n.is_null() {
+            names.push(T::name(n));
+            n = T::next(n);
+        }
+        names.sort_by(|&a, &b| {
+            alpha_cmp(
+                ::core::ffi::CStr::from_ptr(a).to_bytes(),
+                ::core::ffi::CStr::from_ptr(b).to_bytes(),
+            )
+        });
+        let mut n = state.chain;
+        for &name in &names {
+            T::set_name(n, name);
+            n = T::next(n);
+        }
+        state.chain
+    }
+
+    /// Write a GNU-format `ar` archive holding `members` (each with a
+    /// one-byte body) and return its path as a C string.
+    fn write_archive(dir: &std::path::Path, file: &str, members: &[&str]) -> std::ffi::CString {
+        let mut buf = b"!<arch>\n".to_vec();
+        for m in members {
+            let name = format!("{m}/");
+            buf.extend_from_slice(
+                format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", 0, 0, 0, 644, 2).as_bytes(),
+            );
+            buf.extend_from_slice(b"x\n");
+        }
+        let path = dir.join(file);
+        std::fs::write(&path, buf).unwrap();
+        std::ffi::CString::new(path.to_str().unwrap()).unwrap()
+    }
+
+    /// Collect a chain's names (and pointers, to prove identical interning),
+    /// then free it.
+    unsafe fn drain(chain: *mut NameSeq) -> Vec<(*const ::core::ffi::c_char, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut n = chain;
+        while let Some(node) = n.as_ref() {
+            out.push((
+                node.name,
+                ::core::ffi::CStr::from_ptr(node.name).to_bytes().to_vec(),
+            ));
+            n = node.next;
+        }
+        crate::file::free_seq_chain(chain);
+        out
+    }
+
+    #[test]
+    fn safe_ar_glob_matches_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        let dir = std::env::temp_dir().join(format!("ar_glob_oracle_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = write_archive(
+            &dir,
+            "lib.a",
+            &[
+                "zeta.o",
+                "Alpha.o",
+                "beta.o",
+                "beta.o",
+                "b.c",
+                ".hidden.o",
+                "alpha.o",
+            ],
+        );
+        let empty = write_archive(&dir, "empty.a", &[]);
+        let missing = std::ffi::CString::new(dir.join("nope.a").to_str().unwrap()).unwrap();
+        let patterns: [&::core::ffi::CStr; 7] = [
+            c"*.o",
+            c"*",
+            c"b*",
+            c"[ab]*.o",
+            c"?.c",
+            c"nomatch*",
+            c"beta.o",
+        ];
+        for ar in [&archive, &empty, &missing] {
+            for pat in patterns {
+                // SAFETY: both strings are valid, NUL-terminated `CStr`s.
+                let (safe, oracle) = unsafe {
+                    (
+                        drain(ar_glob::<NameSeq>(&ctx, ar.as_ptr(), pat.as_ptr())),
+                        drain(
+                            ar_glob_unsafe_oracle::<NameSeq>(&ctx, ar.as_ptr(), pat.as_ptr()),
+                        ),
+                    )
+                };
+                assert_eq!(safe, oracle, "archive {ar:?}, pattern {pat:?}");
+            }
+        }
+        // Sanity: the archive actually yielded sorted matches.
+        // SAFETY: as above.
+        let names: Vec<Vec<u8>> =
+            unsafe { drain(ar_glob::<NameSeq>(&ctx, archive.as_ptr(), c"*.o".as_ptr())) }
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect();
+        let prefix = archive.to_bytes();
+        let members: Vec<&[u8]> = names
+            .iter()
+            .map(|n| &n[prefix.len() + 1..n.len() - 1])
+            .collect();
+        assert_eq!(
+            members,
+            [&b"Alpha.o"[..], b"alpha.o", b"beta.o", b"beta.o", b"zeta.o"]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 pub const __CHAR_BIT__: i32 = 8;
 
@@ -702,6 +881,75 @@ mod ar_date_touch_rejection_tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         assert!(touched, "an existing member is touched");
         assert_ne!(&date[..], format!("{:<12}", 0).as_bytes(), "date rewritten");
+    }
+
+    /// A present member reports its header date once it is nonzero; a member
+    /// missing from the same archive has none.
+    #[test]
+    fn present_member_has_a_date_missing_member_has_none() {
+        let ctx = fresh_ctx();
+        let path = one_member_archive("date");
+        let present = CString::new(format!("{}(a.o)", path.display())).unwrap();
+        let missing = CString::new(format!("{}(b.o)", path.display())).unwrap();
+        // SAFETY: NUL-terminated `archive(member)` names; fresh context.
+        let zero = unsafe { ar_member_date(&ctx, present.as_ptr()) }.unwrap();
+        // SAFETY: `ar_touch` has no caller obligations; fresh context.
+        let touched = unsafe { ar_touch(&ctx, &present) }.unwrap();
+        // SAFETY: as above.
+        let date = unsafe { ar_member_date(&ctx, present.as_ptr()) }.unwrap();
+        // SAFETY: as above.
+        let absent = unsafe { ar_member_date(&ctx, missing.as_ptr()) }.unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(zero, -1, "a zero header date is no date");
+        assert!(touched);
+        assert!(date > 0, "a touched member has a real date, got {date}");
+        assert_eq!(absent, -1, "an absent member has no date");
+    }
+
+    /// The original c2rust range check on `ar_scan`'s result, kept verbatim
+    /// as an oracle for [`super::member_date_from_scan`].
+    fn member_date_from_scan_unsafe_oracle(val: super::intmax_t) -> super::time_t {
+        use super::{CHAR_BIT, intmax_t, time_t};
+        if (0 as intmax_t) < val
+            && val
+                <= (if (0_i32 as time_t) < -1_i32 as time_t {
+                    -1_i32 as time_t
+                } else {
+                    (((1_i32 as time_t)
+                        << (::core::mem::size_of::<time_t>() as usize)
+                            .wrapping_mul(CHAR_BIT as usize)
+                            .wrapping_sub(2_usize))
+                        - 1 as time_t)
+                        * 2 as time_t
+                        + 1 as time_t
+                }) as intmax_t
+        {
+            val as time_t
+        } else {
+            -1_i32 as time_t
+        }
+    }
+
+    #[test]
+    fn member_date_from_scan_matches_oracle() {
+        for val in [
+            super::intmax_t::MIN,
+            -2,
+            -1,
+            0,
+            1,
+            1_700_000_000,
+            i64::from(i32::MAX),
+            i64::from(i32::MAX) + 1,
+            super::intmax_t::MAX - 1,
+            super::intmax_t::MAX,
+        ] {
+            assert_eq!(
+                super::member_date_from_scan(val),
+                member_date_from_scan_unsafe_oracle(val),
+                "scan result {val}"
+            );
+        }
     }
 
     /// A member missing from a valid archive is reported, not touched.

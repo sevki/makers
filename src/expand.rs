@@ -297,7 +297,7 @@ pub unsafe fn recursively_expand_for_file(
     // now runs after that context is installed, and its own reference check
     // can be rejected.
     let value = append_override_parent(ctx, v, nl).and_then(|parent| {
-        if let Some(pref) = parent.as_ref() {
+        if let Some(pref) = parent {
             if (*v).origin() == o_override {
                 allocated_variable_append(ctx, v)
             } else {
@@ -322,30 +322,34 @@ pub unsafe fn recursively_expand_for_file(
     value
 }
 /// Find the `override` definition of `v` that a pending `+=` should append to,
-/// walking the current variable set list outward. Returns null when `v` is not
-/// an append or no override is in scope.
+/// walking the current variable set list outward. Returns `None` when `v` is
+/// not an append or no override is in scope.
 ///
 /// # Safety
 ///
-/// `v` must point to a live `variable` whose name is `nl` bytes long.
+/// `v` must point to a live `variable` whose name is `nl` bytes long, and the
+/// variable set list reachable from `ctx` must be well formed; the returned
+/// variable stays owned by its set for as long as `ctx` is borrowed.
 unsafe fn append_override_parent(
     ctx: &crate::execctx::ExecContext,
     v: *mut variable,
     nl: size_t,
-) -> Result<*mut variable, crate::build_result::BuildError> {
-    let mut parent = ::core::ptr::null_mut::<variable>();
-    if (*v).append() == 0 {
-        return Ok(parent);
+) -> Result<Option<&variable>, crate::build_result::BuildError> {
+    let var = &*v;
+    if var.append() == 0 {
+        return Ok(None);
     }
     let mut sl = ctx.variable_globals.current_variable_set_list.get();
-    while !sl.is_null() && parent.is_null() {
-        let vp: *mut variable = lookup_variable_in_set(ctx, (*v).name, nl, (*sl).set)?;
-        if !vp.is_null() && vp != v && (*vp).origin() as i32 == o_override as i32 {
-            parent = vp;
+    while let Some(list) = sl.as_ref() {
+        let found = lookup_variable_in_set(ctx, var.name, nl, list.set)?.as_ref();
+        if let Some(parent) =
+            found.filter(|p| !::core::ptr::eq(*p, var) && p.origin() == o_override)
+        {
+            return Ok(Some(parent));
         }
-        sl = (*sl).next;
+        sl = list.next;
     }
-    Ok(parent)
+    Ok(None)
 }
 /// Resolve `name` the way variable output needs it: the variable if one is
 /// defined, null otherwise, having first announced an undefined reference
@@ -692,10 +696,16 @@ pub unsafe fn expand_string_buf(
     }
     Ok(ctx.variable_buffer.ptr().add(line_offset))
 }
+/// Expand the argument text `[str, end)` in the global context.
+///
+/// Returns a freshly `malloc`ed, NUL-terminated string the caller owns and
+/// must `free`. A null `end`, or one sitting on the terminating NUL, means
+/// "to the end of `str`", so the text is expanded in place without a copy.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `str` must point to a NUL-terminated string, and `end` must be null or
+/// point into that same string at or after `str`.
 pub unsafe fn expand_argument(
     ctx: &crate::execctx::ExecContext,
     str: *const ::core::ffi::c_char,
@@ -704,19 +714,25 @@ pub unsafe fn expand_argument(
     if str == end {
         return Ok(xstrdup(c"".as_ptr()));
     }
-    if end.is_null() || *end.as_ref().unwrap() == 0 {
-        return allocated_expand_string_for_file(ctx, str, ::core::ptr::null_mut::<file>());
-    }
-    // Copy the [str, end) slice into an owned, NUL-terminated buffer (the C
-    // code chose alloca vs xmalloc by length; an owned Vec covers both).
-    let len = end.offset_from(str) as usize;
-    let mut tmp_buf = ::core::slice::from_raw_parts(str as *const u8, len).to_vec();
-    tmp_buf.push(0);
-    allocated_expand_string_for_file(
-        ctx,
-        tmp_buf.as_ptr() as *const ::core::ffi::c_char,
-        ::core::ptr::null_mut::<file>(),
-    )
+    // Owned, NUL-terminated copy of `[str, end)` when `end` stops short of
+    // the NUL (the C code chose alloca vs xmalloc by length; a Vec covers
+    // both). It must outlive the expansion that reads it.
+    let tmp_buf: Vec<u8>;
+    let source = match end.as_ref() {
+        None | Some(&0) => str,
+        Some(_) => {
+            // `end` lies at or after `str` in the same string, so the address
+            // difference is the span length.
+            let len = end.addr() - str.addr();
+            tmp_buf = ::core::slice::from_raw_parts(str.cast::<u8>(), len)
+                .iter()
+                .copied()
+                .chain(::core::iter::once(0))
+                .collect();
+            tmp_buf.as_ptr().cast()
+        }
+    };
+    allocated_expand_string_for_file(ctx, source, ::core::ptr::null_mut())
 }
 /// # Safety
 ///
@@ -1719,6 +1735,77 @@ mod expander_cleanup_path_tests {
         }
     }
 
+    /// The pre-cleanup `expand_argument`, kept verbatim as a differential
+    /// oracle for the restructured version.
+    unsafe fn expand_argument_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        str: *const ::core::ffi::c_char,
+        end: *const ::core::ffi::c_char,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        use super::{file, xstrdup};
+        if str == end {
+            return Ok(xstrdup(c"".as_ptr()));
+        }
+        if end.is_null() || *end.as_ref().unwrap() == 0 {
+            return allocated_expand_string_for_file(ctx, str, ::core::ptr::null_mut::<file>());
+        }
+        let len = end.offset_from(str) as usize;
+        let mut tmp_buf = ::core::slice::from_raw_parts(str as *const u8, len).to_vec();
+        tmp_buf.push(0);
+        allocated_expand_string_for_file(
+            ctx,
+            tmp_buf.as_ptr() as *const ::core::ffi::c_char,
+            ::core::ptr::null_mut::<file>(),
+        )
+    }
+
+    /// Drive every route of `expand_argument` — `str == end`, null `end`,
+    /// `end` on the NUL, and a proper sub-span — through both the cleaned-up
+    /// function and the oracle, and require identical expansions.
+    #[test]
+    fn expand_argument_matches_unsafe_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ctx = fresh_ctx();
+        let take = |r: Result<*mut ::core::ffi::c_char, BuildError>| -> Vec<u8> {
+            let p = r.expect("well-formed source");
+            // SAFETY: `p` is a fresh NUL-terminated malloc'd buffer we own.
+            unsafe {
+                let out = ::std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
+                libc::free(p.cast::<::core::ffi::c_void>());
+                out
+            }
+        };
+        let src = CString::new("$(subst a,b,banana) tail").unwrap();
+        let beg = src.as_ptr();
+        let total = src.as_bytes().len();
+        for (start, stop) in [
+            (0, None),
+            (0, Some(total)),
+            (0, Some(19)),
+            (3, Some(10)),
+            (5, Some(5)),
+            (20, Some(24)),
+        ] {
+            // SAFETY: `start`/`stop` index within `src` (including its NUL).
+            let (s, e) = unsafe {
+                (
+                    beg.add(start),
+                    stop.map_or(::core::ptr::null(), |n| beg.add(n)),
+                )
+            };
+            // SAFETY: `s` is NUL-terminated and `e` is null or points into it.
+            let (got, want) = unsafe {
+                (
+                    expand_argument(&ctx, s, e),
+                    expand_argument_unsafe_oracle(&ctx, s, e),
+                )
+            };
+            assert_eq!(take(got), take(want), "span {start}..{stop:?}");
+        }
+    }
+
     /// Expand `src` in a fresh global context and return the bytes.
     unsafe fn expand(ctx: &crate::execctx::ExecContext, src: &str) -> Vec<u8> {
         let c = CString::new(src).unwrap();
@@ -2134,6 +2221,112 @@ mod lookup_for_output_oracle {
             }
             assert!(!lookup_for_output(&ctx, b"DEFINED").unwrap().is_null());
             assert!(lookup_for_output(&ctx, b"UNDEFINED").unwrap().is_null());
+        }
+    }
+}
+
+#[cfg(test)]
+mod append_override_parent_oracle {
+    //! The pre-cleanup `append_override_parent`, kept verbatim as a
+    //! differential oracle for the `Option<&variable>`-returning version.
+
+    use {
+        super::append_override_parent,
+        crate::{
+            build_result::BuildError,
+            ffi_types::size_t,
+            variable::{
+                define_variable_in_set, lookup_variable_in_set, o_file, o_override,
+                push_new_variable_scope, variable,
+            },
+        },
+        std::ffi::CString,
+    };
+
+    unsafe fn append_override_parent_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        v: *mut variable,
+        nl: size_t,
+    ) -> Result<*mut variable, BuildError> {
+        let mut parent = ::core::ptr::null_mut::<variable>();
+        if (*v).append() == 0 {
+            return Ok(parent);
+        }
+        let mut sl = ctx.variable_globals.current_variable_set_list.get();
+        while !sl.is_null() && parent.is_null() {
+            let vp: *mut variable = lookup_variable_in_set(ctx, (*v).name, nl, (*sl).set)?;
+            if !vp.is_null() && vp != v && (*vp).origin() as i32 == o_override as i32 {
+                parent = vp;
+            }
+            sl = (*sl).next;
+        }
+        Ok(parent)
+    }
+
+    /// Define `outer` (origin, if any) as `NAME` in the global set, push a
+    /// scope, define `NAME` there with the `append` flag set to `append`, and
+    /// report what the new and the oracle search each found (as addresses).
+    fn run(outer: Option<u32>, append: bool) -> (Option<*const variable>, *const variable) {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let name = CString::new("NAME").unwrap();
+        let value = CString::new("v").unwrap();
+        // SAFETY: fresh context on this thread; every string handed across is
+        // a NUL-terminated `CString` that outlives the calls, and each set
+        // pointer comes from the context's own live set list.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            if let Some(origin) = outer {
+                define_variable_in_set(
+                    &ctx,
+                    name.as_ptr(),
+                    4,
+                    value.as_ptr(),
+                    origin,
+                    0,
+                    ctx.variable_globals.global_variable_set.as_ptr(),
+                    ::core::ptr::null::<crate::floc::Floc>(),
+                ).expect("well-formed name");
+            }
+            push_new_variable_scope(&ctx);
+            let inner_set = (*ctx.variable_globals.current_variable_set_list.get()).set;
+            let v = define_variable_in_set(
+                &ctx,
+                name.as_ptr(),
+                4,
+                value.as_ptr(),
+                o_file,
+                0,
+                inner_set,
+                ::core::ptr::null::<crate::floc::Floc>(),
+            ).expect("well-formed name");
+            (*v).set_append(u32::from(append));
+            let new = append_override_parent(&ctx, v, 4)
+                .expect("no rejection")
+                .map(::core::ptr::from_ref);
+            let old = append_override_parent_unsafe_oracle(&ctx, v, 4).expect("no rejection");
+            (new, old.cast_const())
+        }
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        for outer in [None, Some(o_file), Some(o_override)] {
+            for append in [false, true] {
+                let (new, old) = run(outer, append);
+                assert_eq!(
+                    new.unwrap_or(::core::ptr::null()),
+                    old,
+                    "outer = {outer:?}, append = {append}"
+                );
+                let expect_found = append && outer == Some(o_override);
+                assert_eq!(
+                    new.is_some(),
+                    expect_found,
+                    "outer = {outer:?}, append = {append}"
+                );
+            }
         }
     }
 }

@@ -11,7 +11,7 @@ use {
     std::sync::atomic::Ordering,
 };
 
-use libc::{__errno_location, EINTR, SEEK_END, SEEK_SET, close, ftruncate, lseek, strerror};
+use libc::{__errno_location, EINTR, close, lseek, strerror};
 
 use crate::{
     execctx::ExecContext,
@@ -426,57 +426,73 @@ pub unsafe fn setup_tmpfile(ctx: &ExecContext, out: *mut output) {
 /// # Safety
 /// `out` must point to a valid `output`; must run single-threaded.
 pub unsafe fn output_dump(ctx: &ExecContext, out: *mut output) {
-    let outfd_not_empty: i32 =
-        ((*out).out != OUTPUT_NONE && lseek((*out).out, 0, SEEK_END) > 0) as i32;
-    let errfd_not_empty: i32 =
-        ((*out).err != OUTPUT_NONE && lseek((*out).err, 0, SEEK_END) > 0) as i32;
-    if outfd_not_empty != 0 || errfd_not_empty != 0 {
-        let mut traced: i32 = 0;
-        if osync_acquire(ctx) == 0 {
-            error(
-                ctx,
-                null::<Floc>(),
-                0,
-                c"warning: cannot acquire output lock: disabling output sync".as_ptr(),
-                &[],
-            );
-            osync_clear();
-        }
-        if crate::entry::opt_output_sync(ctx) != OUTPUT_SYNC_RECURSE
-            && crate::entry::should_print_dir_mirror(ctx) != 0
-        {
-            traced = log_working_directory(ctx, 1);
-        }
-        if outfd_not_empty != 0 {
-            pump_from_tmp(ctx, (*out).out, false);
-        }
-        if errfd_not_empty != 0 && (*out).err != (*out).out {
-            pump_from_tmp(ctx, (*out).err, true);
-        }
-        if traced != 0 {
-            log_working_directory(ctx, 0);
-        }
-        osync_release(ctx);
-        if (*out).out != OUTPUT_NONE {
-            let mut e: i32;
-            lseek((*out).out, 0, SEEK_SET);
-            loop {
-                e = ftruncate((*out).out, 0);
-                if !(e == -1 && *__errno_location() == EINTR) {
-                    break;
-                }
-            }
-        }
-        if (*out).err != OUTPUT_NONE && (*out).err != (*out).out {
-            let mut e_0: i32;
-            lseek((*out).err, 0, SEEK_SET);
-            loop {
-                e_0 = ftruncate((*out).err, 0);
-                if !(e_0 == -1 && *__errno_location() == EINTR) {
-                    break;
-                }
-            }
-        }
+    use {
+        ::core::mem::ManuallyDrop,
+        std::{
+            fs::File,
+            io::{Seek, SeekFrom},
+            os::fd::FromRawFd,
+        },
+    };
+    // Snapshot the descriptors once: nothing below reassigns them, and the
+    // diagnostics printed here re-enter `_outputs` through `output_context`
+    // (which may borrow this very `output`), so `*out` is not held borrowed.
+    let output {
+        out: out_fd,
+        err: err_fd,
+        ..
+    } = *out;
+    // The temp file behind `fd`, borrowed as a `File` without taking
+    // ownership (`ManuallyDrop` keeps it from being closed here).
+    let tmp_file = |fd: i32| (fd != OUTPUT_NONE).then(|| ManuallyDrop::new(File::from_raw_fd(fd)));
+    let mut out_file = tmp_file(out_fd);
+    // A stderr that shares stdout's descriptor is dumped and truncated with
+    // stdout, so it has no file of its own here.
+    let mut err_file = if err_fd == out_fd {
+        None
+    } else {
+        tmp_file(err_fd)
+    };
+    // Seeking to the end reports the captured length (an error counts as
+    // empty, like the C `lseek(...) > 0` test).
+    let not_empty = |f: &mut Option<ManuallyDrop<File>>| {
+        f.as_mut()
+            .is_some_and(|f| f.seek(SeekFrom::End(0)).is_ok_and(|len| len > 0))
+    };
+    let out_not_empty = not_empty(&mut out_file);
+    let err_not_empty = not_empty(&mut err_file);
+    if !out_not_empty && !err_not_empty {
+        return;
+    }
+    if osync_acquire(ctx) == 0 {
+        msg::error(
+            ctx,
+            None,
+            "warning: cannot acquire output lock: disabling output sync",
+        );
+        osync_clear();
+    }
+    let traced = crate::entry::opt_output_sync(ctx) != OUTPUT_SYNC_RECURSE
+        && crate::entry::should_print_dir_mirror(ctx) != 0;
+    if traced {
+        log_working_directory(ctx, 1);
+    }
+    if out_not_empty {
+        pump_from_tmp(ctx, out_fd, false);
+    }
+    if err_not_empty {
+        pump_from_tmp(ctx, err_fd, true);
+    }
+    if traced {
+        log_working_directory(ctx, 0);
+    }
+    osync_release(ctx);
+    // Rewind and empty the temp files for reuse; `set_len` retries
+    // `ftruncate` on EINTR just as the C loop did. Failures are ignored, as
+    // in the C original.
+    for f in [out_file, err_file].iter_mut().flatten() {
+        let _ = f.rewind();
+        let _ = f.set_len(0);
     }
 }
 /// Initialize `out` (or, when null, switch stdout/stderr to append mode).
@@ -1744,6 +1760,174 @@ mod output_close_unsafe_oracle {
             let oracle = run(shape, output_close_unsafe_oracle);
             assert_eq!(safe, oracle, "mismatch for shape {shape:?}");
             assert_eq!((safe.0, safe.1), (OUTPUT_NONE, OUTPUT_NONE));
+        }
+    }
+}
+
+#[cfg(test)]
+mod output_dump_unsafe_oracle {
+    //! `output_dump` now snapshots the descriptors once and rewinds/truncates
+    //! the temp files through borrowed `File`s instead of raw
+    //! `lseek`/`ftruncate`/errno loops. This keeps the verbatim c2rust body
+    //! as a differential oracle (AGENTS rule 3).
+
+    use {
+        super::{
+            __errno_location, EINTR, ExecContext, Floc, OUTPUT_NONE, OUTPUT_SYNC_RECURSE, error,
+            log_working_directory, lseek, output, pump_from_tmp,
+        },
+        crate::posixos::{osync_acquire, osync_clear, osync_release},
+        ::core::ptr::null,
+        libc::{SEEK_END, SEEK_SET, ftruncate},
+        std::{
+            io::{Read, Seek, SeekFrom, Write},
+            os::fd::{FromRawFd, IntoRawFd},
+        },
+    };
+
+    /// Original c2rust `output_dump`, preserved verbatim.
+    unsafe fn output_dump_unsafe_oracle(ctx: &ExecContext, out: *mut output) {
+        let outfd_not_empty: i32 =
+            ((*out).out != OUTPUT_NONE && lseek((*out).out, 0, SEEK_END) > 0) as i32;
+        let errfd_not_empty: i32 =
+            ((*out).err != OUTPUT_NONE && lseek((*out).err, 0, SEEK_END) > 0) as i32;
+        if outfd_not_empty != 0 || errfd_not_empty != 0 {
+            let mut traced: i32 = 0;
+            if osync_acquire(ctx) == 0 {
+                error(
+                    ctx,
+                    null::<Floc>(),
+                    0,
+                    c"warning: cannot acquire output lock: disabling output sync".as_ptr(),
+                    &[],
+                );
+                osync_clear();
+            }
+            if crate::entry::opt_output_sync(ctx) != OUTPUT_SYNC_RECURSE
+                && crate::entry::should_print_dir_mirror(ctx) != 0
+            {
+                traced = log_working_directory(ctx, 1);
+            }
+            if outfd_not_empty != 0 {
+                pump_from_tmp(ctx, (*out).out, false);
+            }
+            if errfd_not_empty != 0 && (*out).err != (*out).out {
+                pump_from_tmp(ctx, (*out).err, true);
+            }
+            if traced != 0 {
+                log_working_directory(ctx, 0);
+            }
+            osync_release(ctx);
+            if (*out).out != OUTPUT_NONE {
+                let mut e: i32;
+                lseek((*out).out, 0, SEEK_SET);
+                loop {
+                    e = ftruncate((*out).out, 0);
+                    if !(e == -1 && *__errno_location() == EINTR) {
+                        break;
+                    }
+                }
+            }
+            if (*out).err != OUTPUT_NONE && (*out).err != (*out).out {
+                let mut e_0: i32;
+                lseek((*out).err, 0, SEEK_SET);
+                loop {
+                    e_0 = ftruncate((*out).err, 0);
+                    if !(e_0 == -1 && *__errno_location() == EINTR) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// An unlinked temp file holding `content`, opened append-mode like the
+    /// real output-sync temp files.
+    fn tmp_fd(content: &[u8]) -> i32 {
+        let path = std::env::temp_dir().join(format!(
+            "output-dump-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create temp file");
+        let _ = std::fs::remove_file(&path);
+        f.write_all(content).expect("seed temp file");
+        f.into_raw_fd()
+    }
+
+    /// (length, offset, remaining bytes) of `fd`, which this takes over.
+    fn finish(fd: i32) -> (u64, u64, Vec<u8>) {
+        // SAFETY: `fd` is an open descriptor created by `tmp_fd` and owned
+        // by the test from here on.
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+        let len = f.metadata().expect("stat").len();
+        let pos = f.stream_position().expect("tell");
+        let mut rest = Vec::new();
+        f.seek(SeekFrom::Start(0)).expect("rewind");
+        f.read_to_end(&mut rest).expect("read back");
+        (len, pos, rest)
+    }
+
+    type Snapshot = (i32, i32, Option<(u64, u64, Vec<u8>)>, Option<(u64, u64, Vec<u8>)>);
+
+    /// Run one dumper on a fresh `output` built from `shape` (out content,
+    /// err content, err shares out's fd) and report descriptors plus the
+    /// resulting state of each temp file.
+    fn run(
+        shape: (Option<&[u8]>, Option<&[u8]>, bool),
+        dump: unsafe fn(&ExecContext, *mut output),
+    ) -> Snapshot {
+        let (out_content, err_content, shared) = shape;
+        let ctx = ExecContext::default();
+        let out_fd = out_content.map_or(OUTPUT_NONE, tmp_fd);
+        let err_fd = if shared {
+            out_fd
+        } else {
+            err_content.map_or(OUTPUT_NONE, tmp_fd)
+        };
+        // SAFETY: an all-zero `output` is a valid value of this plain struct.
+        let mut o: output = unsafe { ::core::mem::zeroed() };
+        o.out = out_fd;
+        o.err = err_fd;
+        o.set_syncout(1);
+        // SAFETY: `o` is a live, exclusively borrowed `output` whose fds are
+        // open temp files (or `OUTPUT_NONE`).
+        unsafe { dump(&ctx, &raw mut o) };
+        let (o_out, o_err) = (o.out, o.err);
+        let out_state = (o_out != OUTPUT_NONE).then(|| finish(o_out));
+        let err_state = (o_err != OUTPUT_NONE && o_err != o_out).then(|| finish(o_err));
+        (o_out, o_err, out_state, err_state)
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let shapes: [(Option<&[u8]>, Option<&[u8]>, bool); 7] = [
+            (None, None, false),
+            (Some(b""), None, false),
+            (None, Some(b""), false),
+            (Some(b""), Some(b""), false),
+            (Some(b"dump-out\n"), None, false),
+            (Some(b""), Some(b"dump-err\n"), false),
+            (Some(b"dump-shared\n"), None, true),
+        ];
+        for shape in shapes {
+            let safe = run(shape, super::output_dump);
+            let oracle = run(shape, output_dump_unsafe_oracle);
+            assert_eq!(safe.0 == OUTPUT_NONE, oracle.0 == OUTPUT_NONE);
+            assert_eq!(safe.1 == OUTPUT_NONE, oracle.1 == OUTPUT_NONE);
+            assert_eq!(
+                (safe.2, safe.3),
+                (oracle.2, oracle.3),
+                "mismatch for {shape:?}"
+            );
         }
     }
 }

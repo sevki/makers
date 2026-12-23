@@ -226,26 +226,39 @@ fn dep_chain_running(ctx: &crate::execctx::ExecContext, id: FileId) -> bool {
 /// peer ids; the guard is dropped before `name_mtime` (which re-enters the
 /// arena) and before each peer is locked.
 pub fn check_also_make(ctx: &crate::execctx::ExecContext, file: FileId) {
-    let (mut mtime, mtime_before_update, name, recipe_floc, peers): (
-        uintmax_t,
-        uintmax_t,
-        Vec<u8>,
-        Option<Floc>,
-        Vec<(Vec<u8>, FileId)>,
-    ) = {
-        let Some(node) = ctx.filenodes.get(file) else {
-            return;
-        };
+    let (recipe_floc, peers) = unupdated_peers(ctx, file);
+    for peer in peers {
+        crate::error!(
+            ctx,
+            recipe_floc.as_ref(),
+            "warning: pattern recipe did not update peer target '{peer}'"
+        );
+    }
+}
+
+/// Decision half of [`check_also_make`]: the recipe location to report
+/// against, and the names of the grouped-target peers that should be warned
+/// about (empty unless the head was actually updated by its recipe).
+fn unupdated_peers(ctx: &crate::execctx::ExecContext, file: FileId) -> (Option<Floc>, Vec<String>) {
+    // The mtime sentinels are small non-negative `i32`s; widen them losslessly.
+    let unknown = uintmax_t::from(UNKNOWN_MTIME.unsigned_abs());
+    let nonexistent = uintmax_t::from(NONEXISTENT_MTIME.unsigned_abs());
+    let ordinary_min = uintmax_t::from(ORDINARY_MTIME_MIN.unsigned_abs());
+
+    let Some(node) = ctx.filenodes.get(file) else {
+        return (None, Vec::new());
+    };
+    let (mut mtime, mtime_before_update, name, recipe_floc, peers) = {
         let n = node.lock().expect("file node lock poisoned");
         let floc = n.recipe.as_ref().map(|r| Floc {
             filenm: None,
             lineno: r.defined_lineno,
             offset: 0,
         });
-        let peers = n
+        let peers: Vec<(String, FileId)> = n
             .also_make
             .iter()
-            .filter_map(|d| d.file.map(|f| (d.name.clone().into_bytes(), f)))
+            .filter_map(|d| d.file.map(|f| (d.name.clone(), f)))
             .collect();
         (
             n.last_mtime,
@@ -256,41 +269,26 @@ pub fn check_also_make(ctx: &crate::execctx::ExecContext, file: FileId) {
         )
     };
     // lock: guard dropped before name_mtime / peer locks.
-    if mtime == UNKNOWN_MTIME as uintmax_t {
+    if mtime == unknown {
         let cn = cname(&name);
-        mtime = unsafe { name_mtime(ctx, cn.as_ptr() as *const ::core::ffi::c_char) };
+        // SAFETY: `cn` is a NUL-terminated copy of the name that outlives the call.
+        mtime = unsafe { name_mtime(ctx, cn.as_ptr().cast()) };
     }
-    if mtime >= ORDINARY_MTIME_MIN as uintmax_t
-        && mtime <= ordinary_mtime_max()
-        && mtime > mtime_before_update
-    {
-        for (peer_name, peer_id) in peers {
-            let peer_mtime = {
-                let Some(node) = ctx.filenodes.get(peer_id) else {
-                    continue;
-                };
-                let n = node.lock().expect("file node lock poisoned");
-                n.last_mtime
-            };
-            if peer_mtime == NONEXISTENT_MTIME as uintmax_t {
-                let mut floc = recipe_floc.clone();
-                let floc_ptr = floc
-                    .as_mut()
-                    .map_or(::core::ptr::null_mut::<Floc>(), |f| f as *mut Floc);
-                let pcn = cname(&peer_name);
-                unsafe {
-                    error(
-                        ctx,
-                        floc_ptr,
-                        0,
-                        b"warning: pattern recipe did not update peer target '%s'\0"
-                            as *const u8 as *const ::core::ffi::c_char,
-                        &[FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char)],
-                    );
-                }
-            }
-        }
+    let updated =
+        (ordinary_min..=ordinary_mtime_max()).contains(&mtime) && mtime > mtime_before_update;
+    if !updated {
+        return (recipe_floc, Vec::new());
     }
+    let missing = peers
+        .into_iter()
+        .filter(|&(_, peer_id)| {
+            ctx.filenodes.get(peer_id).is_some_and(|node| {
+                node.lock().expect("file node lock poisoned").last_mtime == nonexistent
+            })
+        })
+        .map(|(peer_name, _)| peer_name)
+        .collect();
+    (recipe_floc, missing)
 }
 
 /// FileId port of `update_goal_chain`. Takes the goal chain as an owned, mutable
@@ -2164,16 +2162,9 @@ pub fn f_mtime(
     } else {
         mtime = unsafe { name_mtime(ctx, name_ptr) };
         if mtime == NONEXISTENT_MTIME as uintmax_t && search && !ignore_vpath {
-            let mut name_0: *const ::core::ffi::c_char = unsafe {
-                vpath_search(
-                    ctx,
-                    name_ptr,
-                    &raw mut mtime,
-                    ::core::ptr::null_mut::<::core::ffi::c_uint>(),
-                    ::core::ptr::null_mut::<::core::ffi::c_uint>(),
-                )
-            }?
-            .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
+            let mut name_0: *const ::core::ffi::c_char =
+                unsafe { vpath_search(ctx, name_ptr, &raw mut mtime, None, None) }?
+                    .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
             let is_lib = name.len() >= 2 && name[0] == b'-' && name[1] == b'l';
             if !name_0.is_null()
                 || is_lib && {
@@ -2313,21 +2304,25 @@ pub fn f_mtime(
     Ok(mtime)
 }
 
-/// # Safety
+/// Return the packed modification timestamp of the file `name`, or
+/// `NONEXISTENT_MTIME` when it does not exist (or cannot be `stat`ed, which is
+/// reported). With `-L`, symlinks along the chain contribute their own mtimes.
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// # Safety
+/// `name` must be a valid NUL-terminated C string; it is only read for the
+/// duration of the call (and handed to the C-style diagnostics).
 pub unsafe fn name_mtime(
     ctx: &crate::execctx::ExecContext,
     name: *const ::core::ffi::c_char,
 ) -> uintmax_t {
+    let nonexistent = uintmax_t::from(NONEXISTENT_MTIME.unsigned_abs());
     let path = crate::fs::path_from_c(name);
-    let mut mtime: uintmax_t = match crate::fs::metadata(path) {
+    let mtime = match crate::fs::metadata(path) {
         Ok(m) => match m.modified() {
             Some(t) => file_timestamp_cons(ctx, name, system_time_from_unix(t.secs, t.nanos)),
             // The file is there but carries no timestamp; treat it as
             // existing-but-unknown rather than missing.
-            None => UNKNOWN_MTIME as uintmax_t,
+            None => uintmax_t::from(UNKNOWN_MTIME.unsigned_abs()),
         },
         // Simply not there: the ordinary case for a target yet to be built,
         // and not something to report. `NotADirectory` covers a path whose
@@ -2338,21 +2333,21 @@ pub unsafe fn name_mtime(
                 ::std::io::ErrorKind::NotFound | ::std::io::ErrorKind::NotADirectory
             ) =>
         {
-            NONEXISTENT_MTIME as uintmax_t
+            nonexistent
         }
         Err(_) => {
-            perror_with_name(
-                ctx,
-                b"stat: \0" as *const u8 as *const ::core::ffi::c_char,
-                name,
-            );
-            return NONEXISTENT_MTIME as uintmax_t;
+            perror_with_name(ctx, c"stat: ".as_ptr(), name);
+            return nonexistent;
         }
     };
-    if crate::entry::opt_check_symlink(ctx) && strlen(name) <= GET_PATH_MAX as size_t {
-        mtime = follow_symlink_mtime(ctx, path, mtime);
+    // `path` borrows exactly the bytes of `name`, so its length is `strlen(name)`.
+    let within_path_max =
+        usize::try_from(GET_PATH_MAX).is_ok_and(|max| path.as_os_str().len() <= max);
+    if crate::entry::opt_check_symlink(ctx) && within_path_max {
+        follow_symlink_mtime(ctx, path, mtime)
+    } else {
+        mtime
     }
-    mtime
 }
 
 /// `-L`/`--check-symlink-times` support for [`name_mtime`]: walk the symlink
@@ -2509,8 +2504,8 @@ unsafe fn library_search(
                     } else {
                         ::core::ptr::null_mut::<uintmax_t>()
                     },
-                    &raw mut vpath_index,
-                    &raw mut path_index,
+                    Some(&mut vpath_index),
+                    Some(&mut path_index),
                 )?
                 .map_or(::core::ptr::null(), ::core::ffi::CStr::as_ptr);
                 if !f.is_null()
@@ -2671,6 +2666,34 @@ mod f_mtime_tests {
             mtime, NONEXISTENT_MTIME as uintmax_t,
             "a missing file with no search reports nonexistent"
         );
+    }
+
+    /// `name_mtime` directly: an existing file gets an ordinary timestamp, while
+    /// a missing name and a name "inside" a regular file (`ENOTDIR`) are both
+    /// silently nonexistent.
+    #[test]
+    fn name_mtime_existing_missing_and_notdir() {
+        let (path, name) = make_temp_file();
+        let ctx = crate::execctx::ExecContext::default();
+        let existing = std::ffi::CString::new(name.clone()).unwrap();
+        // SAFETY: `existing` is a live NUL-terminated string.
+        let mtime = unsafe { name_mtime(&ctx, existing.as_ptr()) };
+        assert!(mtime > ORDINARY_MTIME_MIN as uintmax_t);
+
+        let mut missing = name.clone();
+        missing.extend_from_slice(b".does-not-exist");
+        let missing = std::ffi::CString::new(missing).unwrap();
+        // SAFETY: `missing` is a live NUL-terminated string.
+        let mtime = unsafe { name_mtime(&ctx, missing.as_ptr()) };
+        assert_eq!(mtime, NONEXISTENT_MTIME as uintmax_t);
+
+        let mut notdir = name;
+        notdir.extend_from_slice(b"/child");
+        let notdir = std::ffi::CString::new(notdir).unwrap();
+        // SAFETY: `notdir` is a live NUL-terminated string.
+        let mtime = unsafe { name_mtime(&ctx, notdir.as_ptr()) };
+        assert_eq!(mtime, NONEXISTENT_MTIME as uintmax_t);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Same plain-file path but with `updated` unset, so `f_mtime` runs the
@@ -3078,5 +3101,191 @@ mod touch_file_tests {
         assert_eq!(status, UpdateStatus::Success);
         assert!(path.exists(), "the target is created");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod check_also_make_unsafe_oracle {
+    //! The pre-cleanup `check_also_make`, kept verbatim as a differential
+    //! oracle for the safe rewrite (`unupdated_peers` + `error!`).
+
+    use {
+        super::{
+            FileId, Floc, FmtArg, NONEXISTENT_MTIME, ORDINARY_MTIME_MIN, UNKNOWN_MTIME, cname,
+            error, name_mtime, ordinary_mtime_max, uintmax_t, unupdated_peers,
+        },
+        crate::{dep::DepNode, file::enter_file},
+    };
+
+    pub fn check_also_make_unsafe_oracle(ctx: &crate::execctx::ExecContext, file: FileId) {
+        let (mut mtime, mtime_before_update, name, recipe_floc, peers): (
+            uintmax_t,
+            uintmax_t,
+            Vec<u8>,
+            Option<Floc>,
+            Vec<(Vec<u8>, FileId)>,
+        ) = {
+            let Some(node) = ctx.filenodes.get(file) else {
+                return;
+            };
+            let n = node.lock().expect("file node lock poisoned");
+            let floc = n.recipe.as_ref().map(|r| Floc {
+                filenm: None,
+                lineno: r.defined_lineno,
+                offset: 0,
+            });
+            let peers = n
+                .also_make
+                .iter()
+                .filter_map(|d| d.file.map(|f| (d.name.clone().into_bytes(), f)))
+                .collect();
+            (
+                n.last_mtime,
+                n.mtime_before_update,
+                n.name.clone(),
+                floc,
+                peers,
+            )
+        };
+        // lock: guard dropped before name_mtime / peer locks.
+        if mtime == UNKNOWN_MTIME as uintmax_t {
+            let cn = cname(&name);
+            mtime = unsafe { name_mtime(ctx, cn.as_ptr() as *const ::core::ffi::c_char) };
+        }
+        if mtime >= ORDINARY_MTIME_MIN as uintmax_t
+            && mtime <= ordinary_mtime_max()
+            && mtime > mtime_before_update
+        {
+            for (peer_name, peer_id) in peers {
+                let peer_mtime = {
+                    let Some(node) = ctx.filenodes.get(peer_id) else {
+                        continue;
+                    };
+                    let n = node.lock().expect("file node lock poisoned");
+                    n.last_mtime
+                };
+                if peer_mtime == NONEXISTENT_MTIME as uintmax_t {
+                    let mut floc = recipe_floc.clone();
+                    let floc_ptr = floc
+                        .as_mut()
+                        .map_or(::core::ptr::null_mut::<Floc>(), |f| f as *mut Floc);
+                    let pcn = cname(&peer_name);
+                    unsafe {
+                        error(
+                            ctx,
+                            floc_ptr,
+                            0,
+                            b"warning: pattern recipe did not update peer target '%s'\0"
+                                as *const u8 as *const ::core::ffi::c_char,
+                            &[FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char)],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The oracle's warning decision over the same inputs it reads (head
+    /// mtime known, so `name_mtime` is not consulted), for a peer-for-peer
+    /// comparison with the safe decision.
+    fn oracle_decision(ctx: &crate::execctx::ExecContext, file: FileId) -> Vec<String> {
+        let node = ctx.filenodes.get(file).unwrap();
+        let n = node.lock().unwrap();
+        let mtime = n.last_mtime;
+        if !(mtime >= ORDINARY_MTIME_MIN as uintmax_t
+            && mtime <= ordinary_mtime_max()
+            && mtime > n.mtime_before_update)
+        {
+            return Vec::new();
+        }
+        n.also_make
+            .iter()
+            .filter_map(|d| d.file.map(|f| (d.name.clone(), f)))
+            .filter(|&(_, f)| {
+                ctx.filenodes.get(f).unwrap().lock().unwrap().last_mtime
+                    == NONEXISTENT_MTIME as uintmax_t
+            })
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    fn scenario(head_mtime: u64, before_update: u64) -> (crate::execctx::ExecContext, FileId) {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        let head = enter_file(&ctx, b"cam-head");
+        let missing = enter_file(&ctx, b"cam-missing");
+        let present = enter_file(&ctx, b"cam-present");
+        ctx.filenodes
+            .get(missing)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .last_mtime = NONEXISTENT_MTIME as uintmax_t;
+        ctx.filenodes
+            .get(present)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .last_mtime = 1000;
+        {
+            let node = ctx.filenodes.get(head).unwrap();
+            let mut n = node.lock().unwrap();
+            n.last_mtime = head_mtime;
+            n.mtime_before_update = before_update;
+            for (name, id) in [("cam-missing", missing), ("cam-present", present)] {
+                n.also_make.push(DepNode {
+                    name: name.to_owned(),
+                    file: Some(id),
+                    ..DepNode::default()
+                });
+            }
+            // A peer with no file entry is skipped by both versions.
+            n.also_make.push(DepNode {
+                name: "cam-unentered".to_owned(),
+                ..DepNode::default()
+            });
+        }
+        (ctx, head)
+    }
+
+    #[test]
+    fn safe_decision_matches_oracle() {
+        for (head_mtime, before) in [(1000, 500), (1000, 1000), (500, 1000), (2, 0)] {
+            let (ctx, head) = scenario(head_mtime, before);
+            let (floc, peers) = unupdated_peers(&ctx, head);
+            assert!(floc.is_none(), "no recipe, no location");
+            assert_eq!(
+                peers,
+                oracle_decision(&ctx, head),
+                "mtimes {head_mtime}/{before}"
+            );
+            // Both emitters run to completion on the same state.
+            check_also_make_unsafe_oracle(&ctx, head);
+            super::check_also_make(&ctx, head);
+        }
+        let (ctx, head) = scenario(1000, 500);
+        assert_eq!(
+            unupdated_peers(&ctx, head).1,
+            vec!["cam-missing".to_owned()]
+        );
+    }
+
+    /// The safe `error!` message body is byte-identical to the oracle's
+    /// printf-subset formatting of the same peer name.
+    #[test]
+    fn warning_text_matches_oracle_format() {
+        let peer = "cam-missing";
+        let pcn = cname(peer.as_bytes());
+        let mut old = Vec::new();
+        unsafe {
+            crate::output::vformat_into(
+                &mut old,
+                b"warning: pattern recipe did not update peer target '%s'\0"
+                    as *const u8 as *const ::core::ffi::c_char,
+                &[FmtArg::Str(pcn.as_ptr() as *const ::core::ffi::c_char)],
+            );
+        }
+        let new = format!("warning: pattern recipe did not update peer target '{peer}'");
+        assert_eq!(old, new.as_bytes());
     }
 }

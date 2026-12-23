@@ -179,12 +179,14 @@ pub fn strcache_iscached(str: *const c_char) -> i32 {
 }
 
 /// Print cache statistics, prefixed with `prefix`. Used by `make -p`.
-///
-/// # Safety
-///
-/// `prefix` must point to a valid NUL-terminated C string.
-pub unsafe fn strcache_print_stats(prefix: *const c_char) {
-    let prefix = CStr::from_ptr(prefix).to_string_lossy();
+pub fn strcache_print_stats(prefix: &str) {
+    // Route through the flushed Rust stdout sink so the stats interleave
+    // correctly with the surrounding `make -p` dump.
+    crate::output::trace_out(strcache_stats_report(prefix).as_bytes());
+}
+
+/// The two-line statistics report [`strcache_print_stats`] emits.
+fn strcache_stats_report(prefix: &str) -> String {
     let utf8 = utf8().lock().unwrap_or_else(|e| e.into_inner());
     let non_utf8 = non_utf8().lock().unwrap_or_else(|e| e.into_inner());
     let strings = (utf8.len() + non_utf8.len()) as u64;
@@ -200,13 +202,10 @@ pub unsafe fn strcache_print_stats(prefix: *const c_char) {
     } else {
         0
     };
-    // Route through the flushed Rust stdout sink so the stats interleave
-    // correctly with the surrounding `make -p` dump.
-    let out = format!(
+    format!(
         "\n{prefix} strcache: strings = {strings} / nul-buf = {bytes} B / avg = {avg} B\n\
          {prefix} strcache performance: lookups = {adds} / hit rate = {hit_rate}%\n",
-    );
-    crate::output::trace_out(out.as_bytes());
+    )
 }
 
 #[cfg(test)]
@@ -221,6 +220,32 @@ mod tests {
             HashSet::new(),
             HashSet::new(),
         )
+    }
+
+    /// The prefix decoding the old `*const c_char` signature performed,
+    /// preserved verbatim as an oracle for the `&str` parameter.
+    unsafe fn strcache_print_stats_prefix_unsafe_oracle(prefix: *const c_char) -> String {
+        CStr::from_ptr(prefix).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn stats_report_uses_prefix_on_both_lines() {
+        // SAFETY: `c"#"` is a valid NUL-terminated string literal.
+        let oracle_prefix = unsafe { strcache_print_stats_prefix_unsafe_oracle(c"#".as_ptr()) };
+        assert_eq!(oracle_prefix, "#");
+        let report = strcache_stats_report("#");
+        let mut lines = report.split('\n');
+        assert_eq!(lines.next(), Some(""));
+        assert!(
+            lines
+                .next()
+                .is_some_and(|l| l.starts_with("# strcache: strings = "))
+        );
+        assert!(lines.next().is_some_and(|l| {
+            l.starts_with("# strcache performance: lookups = ") && l.ends_with('%')
+        }));
+        assert_eq!(lines.next(), Some(""));
+        assert_eq!(lines.next(), None);
     }
 
     #[test]

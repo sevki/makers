@@ -14,7 +14,6 @@ use crate::{
     ffi_types::size_t,
     file::{enter_file, enter_prereqs},
     floc::Floc,
-    read::{MAP_NUL, PARSEFS_NONE, parse_file_seq},
     recipe::Recipe,
     rule::install_pattern_rule,
     variable::{define_variable_in_set, o_default, undefine_variable_in_set},
@@ -25,12 +24,10 @@ const RECIPEPREFIX_DEFAULT: c_char = b'\t' as c_char;
 /// The default `.SUFFIXES` list, in the order in which the corresponding
 /// suffix rules are tried.
 ///
-/// A plain `const`, not a `static mut`: `parse_file_seq` parses (and may
-/// de-escape) its input in place, so [`install_builtin_suffixes`] takes a
-/// fresh stack copy on each call instead of sharing one mutable buffer across
-/// calls/sessions.
-const DEFAULT_SUFFIXES: [u8; 147] =
-    *b".out .a .ln .o .c .cc .C .cpp .p .f .F .m .r .y .l .ym .yl .s .S .mod .sym .def .h .info .dvi .tex .texinfo .texi .txinfo .w .ch .web .sh .elc .el\0";
+/// It is both the `SUFFIXES` variable's value and the word list that
+/// [`install_builtin_suffixes`] enters as `.SUFFIXES` prerequisites.
+const DEFAULT_SUFFIXES: &CStr =
+    c".out .a .ln .o .c .cc .C .cpp .p .f .F .m .r .y .l .ym .yl .s .S .mod .sym .def .h .info .dvi .tex .texinfo .texi .txinfo .w .ch .web .sh .elc .el";
 
 /// Default non-terminal pattern rules: (target, deps, recipe).
 const DEFAULT_PATTERN_RULES: &[(&CStr, &CStr, &CStr)] = &[
@@ -302,25 +299,7 @@ unsafe fn install_builtin_suffixes(
     ctx: &crate::execctx::ExecContext,
     suffix_file: crate::file::FileId,
 ) -> Result<(), crate::build_result::BuildError> {
-    let mut default_suffixes = DEFAULT_SUFFIXES;
-    let mut p = default_suffixes.as_mut_ptr() as *mut c_char;
-    let parsed = parse_file_seq(
-        ctx,
-        &mut p,
-        MAP_NUL as size_t,
-        MAP_NUL,
-        null(),
-        PARSEFS_NONE,
-    )?;
-    let deps: Vec<DepNode> = parsed
-        .into_iter()
-        .map(|pn| {
-            let mut d = dep_with_name(pn.name);
-            d.wait_here = pn.wait;
-            d
-        })
-        .collect();
-    let deps = enter_prereqs(ctx, deps, None);
+    let deps = enter_prereqs(ctx, builtin_suffix_deps(), None);
     deps.iter()
         .filter_map(|d| d.file)
         .filter_map(|fid| ctx.filenodes.get(fid))
@@ -333,13 +312,27 @@ unsafe fn install_builtin_suffixes(
         ctx,
         c"SUFFIXES".as_ptr(),
         8,
-        default_suffixes.as_ptr() as *const c_char,
+        DEFAULT_SUFFIXES.as_ptr(),
         o_default,
         0,
         (*ctx.variable_globals.current_variable_set_list.get()).set,
         null::<Floc>(),
     )?;
     Ok(())
+}
+
+/// The built-in suffixes as unresolved prerequisite nodes, in list order.
+///
+/// The list is plain blank-separated words with no `.WAIT`, archive
+/// members, `./` prefixes or glob metacharacters, so a whitespace split
+/// yields exactly what `parse_file_seq` would.
+fn builtin_suffix_deps() -> Vec<DepNode> {
+    DEFAULT_SUFFIXES
+        .to_bytes()
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty())
+        .map(|word| dep_with_name(word.to_vec()))
+        .collect()
 }
 
 /// Build a fresh [`DepNode`] carrying just a name (no resolved file yet) — the
@@ -490,4 +483,53 @@ pub unsafe fn undefine_default_variables(
             ::core::ptr::null_mut(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::read::{MAP_NUL, PARSEFS_NONE, parse_file_seq};
+
+    /// The pre-cleanup prerequisite walk of `install_builtin_suffixes`, kept
+    /// verbatim (bar the table's new `&CStr` type) as an oracle.
+    unsafe fn builtin_suffix_deps_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+    ) -> Result<Vec<DepNode>, crate::build_result::BuildError> {
+        let mut default_suffixes = DEFAULT_SUFFIXES.to_bytes_with_nul().to_vec();
+        let mut p = default_suffixes.as_mut_ptr() as *mut c_char;
+        let parsed = parse_file_seq(
+            ctx,
+            &mut p,
+            MAP_NUL as size_t,
+            MAP_NUL,
+            null(),
+            PARSEFS_NONE,
+        )?;
+        Ok(
+            parsed
+                .into_iter()
+                .map(|pn| {
+                    let mut d = dep_with_name(pn.name);
+                    d.wait_here = pn.wait;
+                    d
+                })
+                .collect(),
+        )
+    }
+
+    fn summary(deps: &[DepNode]) -> Vec<(String, bool)> {
+        deps.iter().map(|d| (d.name.clone(), d.wait_here)).collect()
+    }
+
+    #[test]
+    fn builtin_suffix_deps_matches_parse_file_seq_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: single-threaded test with a fresh, exclusively owned context.
+        let oracle = unsafe { builtin_suffix_deps_unsafe_oracle(&ctx) }.expect("oracle parse");
+        let safe = builtin_suffix_deps();
+        assert_eq!(summary(&safe), summary(&oracle));
+        assert_eq!(safe.len(), 35);
+        assert_eq!(safe.first().map(|d| d.name.as_str()), Some(".out"));
+        assert_eq!(safe.last().map(|d| d.name.as_str()), Some(".el"));
+    }
 }

@@ -807,32 +807,35 @@ fn vpath_pattern_token(token: &[u8]) -> Vec<u8> {
 /// name in `list`, defining any name that does not exist yet so the flag has
 /// somewhere to live.
 ///
+///
+/// Names are the maximal runs of bytes outside make's `MAP_SPACE` class, the
+/// same tokens `find_next_token` yields.
+///
 /// # Safety
 ///
-/// `list` must be a NUL-terminated buffer that stays live for the call, and
-/// `fstart` must point to the location definitions made here should record.
+/// `fstart` must be null or point to the location definitions made here
+/// should record, and the global variable set in `ctx` must be initialized.
 unsafe fn mark_exported_names(
     ctx: &crate::execctx::ExecContext,
-    list: *const ::core::ffi::c_char,
-    exporting: i32,
+    list: &CStr,
+    exporting: bool,
     fstart: *const Floc,
 ) -> Result<(), crate::build_result::BuildError> {
-    let mut cp: *const ::core::ffi::c_char = list;
-    let mut l: size_t = 0;
-    let mut p = find_next_token(&raw mut cp, &raw mut l);
-    let flag = (if exporting != 0 {
-        v_export as i32
-    } else {
-        v_noexport as i32
-    }) as variable_export;
-    while !p.is_null() {
-        let mut v: *mut variable = lookup_variable(ctx, p, l)?;
+    let is_space = |b: &u8| {
+        i32::from(crate::entry::stopchar_map()[usize::from(*b)])
+            & (crate::entry::MAP_BLANK | crate::entry::MAP_NEWLINE)
+            != 0
+    };
+    let flag = if exporting { v_export } else { v_noexport };
+    for name in list.to_bytes().split(is_space).filter(|w| !w.is_empty()) {
+        let name_ptr = name.as_ptr().cast::<::core::ffi::c_char>();
+        let mut v: *mut variable = lookup_variable(ctx, name_ptr, name.len())?;
         if v.is_null() {
             v = define_variable_in_set(
                 ctx,
-                p,
-                l,
-                b"\0" as *const u8 as *const ::core::ffi::c_char,
+                name_ptr,
+                name.len(),
+                c"".as_ptr(),
                 o_file,
                 0,
                 ::core::ptr::null_mut::<variable_set>(),
@@ -840,7 +843,6 @@ unsafe fn mark_exported_names(
             )?;
         }
         v.as_mut().expect("export: null variable").set_export(flag);
-        p = find_next_token(&raw mut cp, &raw mut l);
     }
     Ok(())
 }
@@ -1172,7 +1174,12 @@ pub unsafe fn eval(
                                 p2,
                                 ::core::ptr::null_mut::<File>(),
                             )?;
-                            let marked = mark_exported_names(ctx, ap, exporting, fstart);
+                            let marked = mark_exported_names(
+                                ctx,
+                                CStr::from_ptr(ap),
+                                exporting != 0,
+                                fstart,
+                            );
                             // The expansion buffer is released before the
                             // rejection escapes, so a bad reference inside the
                             // name list does not leak it (#561).
@@ -1928,7 +1935,7 @@ pub unsafe fn eval(
                                                 // `*const c_char` for the rest of `eval`.
                                                 pattern = strcache_add_bytes(ctx, &target[0].name);
                                                 pattern_percent =
-                                                    find_percent_cached(ctx, &raw mut pattern);
+                                                    find_percent_cached(ctx, &mut pattern);
                                                 if pattern_percent.is_null() {
                                                     return Err(fatal_err(
                                                         ctx,
@@ -2511,7 +2518,7 @@ unsafe fn record_target_var(
         name_buf.push(0);
         let mut name: *const ::core::ffi::c_char = name_buf.as_ptr() as *const ::core::ffi::c_char;
         let p: *mut PatternVar;
-        let percent: *const ::core::ffi::c_char = find_percent_cached(ctx, &raw mut name);
+        let percent: *const ::core::ffi::c_char = find_percent_cached(ctx, &mut name);
         if !percent.is_null() {
             // `create_pattern_var` stores the `target`/`suffix` pointers
             // verbatim (it does not copy), so they must point into persistent
@@ -2992,7 +2999,7 @@ unsafe fn record_files(
         v
     };
     let mut name: *const ::core::ffi::c_char = name_buf.as_ptr() as *const ::core::ffi::c_char;
-    let implicit_percent: *const ::core::ffi::c_char = find_percent_cached(ctx, &raw mut name);
+    let implicit_percent: *const ::core::ffi::c_char = find_percent_cached(ctx, &mut name);
 
     // Build the recipe (the former `*mut Commands`) as an idiomatic `Recipe`.
     let recipe: Option<crate::recipe::Recipe> = if commands_idx > 0 {
@@ -3075,7 +3082,7 @@ unsafe fn record_files(
             nb.push(0);
             let mut np: *const ::core::ffi::c_char =
                 strcache_add(ctx, nb.as_ptr() as *const ::core::ffi::c_char);
-            let ip = find_percent_cached(ctx, &raw mut np);
+            let ip = find_percent_cached(ctx, &mut np);
             if ip.is_null() {
                 return Err(crate::output::fatal_err(
                     ctx,
@@ -3337,7 +3344,7 @@ unsafe fn record_files(
             v
         };
         name = name_buf.as_ptr() as *const ::core::ffi::c_char;
-        if !find_percent_cached(ctx, &raw mut name).is_null() {
+        if !find_percent_cached(ctx, &mut name).is_null() {
             error(
                 ctx,
                 flocp,
@@ -3481,36 +3488,35 @@ unsafe fn unescape_char(string: *mut ::core::ffi::c_char, c: u8) {
 pub unsafe fn find_percent(pattern: *mut ::core::ffi::c_char) -> *mut ::core::ffi::c_char {
     find_char_unquote(pattern, b'%')
 }
+/// Find the first unquoted `%` in the interned string `*string`.
+///
+/// If the `%` is escaped, the backslashes are collapsed into a new interned
+/// string and `*string` is updated to point at it. Returns a pointer to the
+/// `%` inside `*string`, or null if there is none.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `*string` must point to a valid NUL-terminated string that outlives the
+/// returned pointer (in practice, a `strcache` entry, which is never freed).
 pub unsafe fn find_percent_cached(
     ctx: &crate::execctx::ExecContext,
-    string: *mut *const ::core::ffi::c_char,
+    string: &mut *const ::core::ffi::c_char,
 ) -> *const ::core::ffi::c_char {
     let s = ::std::ffi::CStr::from_ptr(*string).to_bytes();
     match crate::parser::find_percent_cached(s) {
-        // No rewrite: the `%` (if any) is returned as a pointer into the
-        // unchanged interned string.
-        crate::parser::FindPercentCached::AsIs(None) => ::core::ptr::null::<::core::ffi::c_char>(),
-        crate::parser::FindPercentCached::AsIs(Some(i)) => {
-            ::core::slice::from_raw_parts(*string as *const u8, s.len())[i..].as_ptr()
-                as *const ::core::ffi::c_char
+        // No rewrite: the `%` (if any) points into the unchanged string.
+        crate::parser::FindPercentCached::AsIs(idx) => {
+            idx.map_or(::core::ptr::null(), |i| s[i..].as_ptr().cast())
         }
-        // Escaped `%`: intern the collapsed copy, update the caller's pointer,
-        // and map the percent index back into the interned string.
+        // Escaped `%`: intern the collapsed copy (up to its NUL), update the
+        // caller's pointer, and point at the `%` inside the interned string.
         crate::parser::FindPercentCached::Collapsed { buf, idx } => {
-            let cached = strcache_add(ctx, buf.as_ptr() as *const ::core::ffi::c_char);
-            *string = cached;
-            match idx {
-                Some(i) => ::core::slice::from_raw_parts(
-                    cached as *const u8,
-                    strlen(cached) as size_t,
-                )[i..]
-                    .as_ptr() as *const ::core::ffi::c_char,
-                None => ::core::ptr::null::<::core::ffi::c_char>(),
-            }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let cached = crate::strcache::strcache_intern(ctx, &buf[..len]);
+            *string = cached.as_ptr();
+            idx.map_or(::core::ptr::null(), |i| {
+                cached.to_bytes()[i..].as_ptr().cast()
+            })
         }
     }
 }
@@ -4209,6 +4215,131 @@ mod get_next_mword_unsafe_oracle {
 }
 
 #[cfg(test)]
+mod mark_exported_names_tests {
+    use {
+        super::*,
+        crate::{expand::VARIABLE_BUFFER_TEST_LOCK, misc::find_next_token},
+        std::ffi::CString,
+    };
+
+    /// Original c2rust implementation, preserved verbatim as a differential
+    /// oracle for the slice-tokenizing [`mark_exported_names`].
+    unsafe fn mark_exported_names_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        list: *const ::core::ffi::c_char,
+        exporting: i32,
+        fstart: *const Floc,
+    ) -> Result<(), crate::build_result::BuildError> {
+        let mut cp: *const ::core::ffi::c_char = list;
+        let mut l: size_t = 0;
+        let mut p = find_next_token(&raw mut cp, &raw mut l);
+        let flag = (if exporting != 0 {
+            v_export as i32
+        } else {
+            v_noexport as i32
+        }) as variable_export;
+        while !p.is_null() {
+            let mut v: *mut variable = lookup_variable(ctx, p, l)?;
+            if v.is_null() {
+                v = define_variable_in_set(
+                    ctx,
+                    p,
+                    l,
+                    b"\0" as *const u8 as *const ::core::ffi::c_char,
+                    o_file,
+                    0,
+                    ::core::ptr::null_mut::<variable_set>(),
+                    fstart,
+                )?;
+            }
+            v.as_mut().expect("export: null variable").set_export(flag);
+            p = find_next_token(&raw mut cp, &raw mut l);
+        }
+        Ok(())
+    }
+
+    fn fresh_ctx() -> crate::execctx::ExecContext {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: fresh context; each table is initialized once.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            crate::variable::init_hash_global_variable_set(&ctx);
+            crate::expand::initialize_variable_output(&ctx);
+        }
+        ctx
+    }
+
+    /// Run a sequence of `(list, exporting)` steps in a fresh context, then
+    /// report `(name, export flag)` for every name in `probe`.
+    fn run(steps: &[(&str, bool)], probe: &[&str], safe: bool) -> Vec<(String, Option<u32>)> {
+        let ctx = fresh_ctx();
+        for &(list, exporting) in steps {
+            let c = CString::new(list).unwrap();
+            // SAFETY: `c` is a live NUL-terminated buffer; the context's global
+            // set is initialized; a null `fstart` is accepted by definitions.
+            let res = unsafe {
+                if safe {
+                    mark_exported_names(&ctx, &c, exporting, ::core::ptr::null())
+                } else {
+                    mark_exported_names_unsafe_oracle(
+                        &ctx,
+                        c.as_ptr(),
+                        i32::from(exporting),
+                        ::core::ptr::null(),
+                    )
+                }
+            };
+            res.expect("plain names are accepted");
+        }
+        probe
+            .iter()
+            .map(|&name| {
+                // SAFETY: `name` points to `name.len()` live bytes.
+                let v = unsafe { lookup_variable(&ctx, name.as_ptr().cast(), name.len()) }
+                    .expect("plain name");
+                // SAFETY: a non-null result is a live variable in `ctx`.
+                let flag = unsafe { v.as_ref() }.map(variable::export);
+                (name.to_owned(), flag)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matches_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let probe = ["A", "B", "C", "D", "E", "F", "x\u{a0}y"];
+        let cases: &[&[(&str, bool)]] = &[
+            &[("", true)],
+            &[("   \t ", false)],
+            &[("A", true)],
+            &[("A B\tC", true)],
+            &[("  A \n B\r\x0b\x0cC  ", false)],
+            &[("A B C", true), ("B", false)],
+            &[("D E", false), ("E F", true)],
+            &[("x\u{a0}y A", true)],
+        ];
+        for &steps in cases {
+            assert_eq!(
+                run(steps, &probe, true),
+                run(steps, &probe, false),
+                "{steps:?}"
+            );
+        }
+        assert_eq!(
+            run(&[("A B", true), ("B", false)], &["A", "B", "C"], true),
+            vec![
+                ("A".to_owned(), Some(v_export)),
+                ("B".to_owned(), Some(v_noexport)),
+                ("C".to_owned(), None),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod file_seq_rejection_tests {
     //! Since #442 `parse_file_seq` returns `Result`: a `~` prefix whose home
     //! lookup cannot be expanded comes back as a rejection instead of ending
@@ -4741,5 +4872,71 @@ mod enter_prereqs_vec_unsafe_oracle {
         assert_eq!(got[1].0, "x%");
         assert_eq!((got[1].1.as_deref(), got[1].2), (None, false));
         assert!(run(&["%"], Some(b""), true).is_empty());
+    }
+}
+#[cfg(test)]
+mod find_percent_cached_unsafe_oracle {
+    use super::*;
+
+    /// The pre-cleanup raw-pointer implementation, kept verbatim as an oracle.
+    unsafe fn find_percent_cached_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        string: *mut *const ::core::ffi::c_char,
+    ) -> *const ::core::ffi::c_char {
+        let s = ::std::ffi::CStr::from_ptr(*string).to_bytes();
+        match crate::parser::find_percent_cached(s) {
+            crate::parser::FindPercentCached::AsIs(None) => {
+                ::core::ptr::null::<::core::ffi::c_char>()
+            }
+            crate::parser::FindPercentCached::AsIs(Some(i)) => {
+                ::core::slice::from_raw_parts(*string as *const u8, s.len())[i..].as_ptr()
+                    as *const ::core::ffi::c_char
+            }
+            crate::parser::FindPercentCached::Collapsed { buf, idx } => {
+                let cached = strcache_add(ctx, buf.as_ptr() as *const ::core::ffi::c_char);
+                *string = cached;
+                match idx {
+                    Some(i) => ::core::slice::from_raw_parts(
+                        cached as *const u8,
+                        strlen(cached) as size_t,
+                    )[i..]
+                        .as_ptr() as *const ::core::ffi::c_char,
+                    None => ::core::ptr::null::<::core::ffi::c_char>(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let ctx = crate::execctx::ExecContext::default();
+        let inputs: &[&[u8]] = &[
+            b"",
+            b"abc",
+            b"%",
+            b"%abc",
+            b"a%b",
+            b"a\\%b",
+            b"a\\\\%b",
+            b"a\\\\\\%b",
+            b"a\\%b%c",
+            b"a\\%b\\%c",
+            b"\\%",
+            b"lib\\%.a(%.o)",
+        ];
+        for &input in inputs {
+            let orig = crate::strcache::strcache_intern(&ctx, input).as_ptr();
+            let mut new_s = orig;
+            let mut old_s = orig;
+            // SAFETY: `orig` is a NUL-terminated strcache entry that is never freed.
+            let (new_p, old_p) = unsafe {
+                (
+                    find_percent_cached(&ctx, &mut new_s),
+                    find_percent_cached_unsafe_oracle(&ctx, &raw mut old_s),
+                )
+            };
+            assert_eq!(new_s, old_s, "rewritten string for {input:?}");
+            assert_eq!(new_p, old_p, "percent pointer for {input:?}");
+        }
     }
 }

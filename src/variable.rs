@@ -69,7 +69,7 @@ use crate::{
     function::func_shell_base,
     hash::{
         hash_delete_at, hash_deleted_item, hash_find_item, hash_find_slot, hash_free, hash_init,
-        hash_insert_at, hash_map, hash_map_arg, hash_print_stats, jhash,
+        hash_insert_at, hash_map, hash_map_arg, hash_print_stats, is_real_item, jhash,
     },
     job::default_shell,
     misc::{concat, cstr_bytes_or_empty},
@@ -844,9 +844,9 @@ pub unsafe fn free_variable_set(list: *mut variable_set_list) {
     // pointer through a checked reference, then take the table address through
     // a checked reference (no raw-pointer field derefs).
     let set = list.as_ref().expect("variable_set_list is non-null").set;
-    let table = &raw mut set.as_mut().expect("variable_set is non-null").table;
+    let table = &mut set.as_mut().expect("variable_set is non-null").table;
     hash_map(table, Some(free_variable_name_and_value));
-    hash_free(table, 1);
+    hash_free(table, true);
     free(set as *mut ::core::ffi::c_void);
     free(list as *mut ::core::ffi::c_void);
 }
@@ -859,20 +859,33 @@ pub unsafe fn undefine_variable_in_set(
     flocp: *const Floc,
     name: *const ::core::ffi::c_char,
     length: size_t,
-    mut origin: variable_origin,
+    origin: variable_origin,
     set: *mut variable_set,
 ) -> Result<(), crate::build_result::BuildError> {
-    let v: *mut variable;
-    let var_slot: *mut *mut variable;
-    let mut var_key: variable = variable {
-        name: ::core::ptr::null::<::core::ffi::c_char>() as *mut ::core::ffi::c_char,
-        value: ::core::ptr::null::<::core::ffi::c_char>() as *mut ::core::ffi::c_char,
+    check_valid_name(ctx, flocp, name, length)?;
+    let env_overrides = crate::entry::env_overrides(ctx);
+    // `-e` promotes an environment-origin undefine to env-override strength.
+    let origin = if env_overrides && origin == o_env {
+        o_env_override
+    } else {
+        origin
+    };
+    // A null SET means the global set.
+    let global = ctx.variable_globals.global_variable_set.as_ptr();
+    let set_ptr = if set.is_null() { global } else { set };
+    let set = set_ptr
+        .as_mut()
+        .expect("variable set pointer is non-null after the null-to-global fallback");
+    // Only `name`/`length` take part in hashing and comparison.
+    let var_key = variable {
+        name: name.cast_mut(),
+        value: ::core::ptr::null_mut(),
         fileinfo: Floc {
             filenm: None,
             lineno: 0,
             offset: 0,
         },
-        length: 0,
+        length: u32::try_from(length).expect("variable name length fits in u32"),
         recursive: 0,
         append: 0,
         conditional: 0,
@@ -886,46 +899,26 @@ pub unsafe fn undefine_variable_in_set(
         origin: 0,
         export: 0,
     };
-    check_valid_name(ctx, flocp, name, length)?;
-    // Route SET through a checked reference; null means the global set.
-    let set = if set.is_null() {
-        ctx.variable_globals.global_variable_set.as_ptr()
-    } else {
-        set
-    };
-    let set: &mut variable_set = set
-        .as_mut()
-        .expect("variable set pointer is non-null after the null-to-global fallback");
-    var_key.name = name as *mut ::core::ffi::c_char;
-    var_key.length = length as ::core::ffi::c_uint;
-    var_slot = hash_find_slot(
-        &raw mut set.table,
-        &raw mut var_key as *const ::core::ffi::c_void,
-    ) as *mut *mut variable;
-    if crate::entry::env_overrides(ctx)
-        && origin as ::core::ffi::c_uint == o_env as i32 as ::core::ffi::c_uint
-    {
-        origin = o_env_override;
+    let var_slot = hash_find_slot(&raw mut set.table, (&raw const var_key).cast());
+    let v = *var_slot;
+    if !is_real_item(v) {
+        return Ok(());
     }
-    v = *var_slot;
-    if !(v.is_null()
-        || v as *mut ::core::ffi::c_void == hash_deleted_item as *mut ::core::ffi::c_void)
-    {
-        if crate::entry::env_overrides(ctx) && (*v).origin() as i32 == o_env as i32 {
-            (*v).set_origin(o_env_override as variable_origin);
-        }
-        if origin as i32 >= (*v).origin() as i32 {
-            hash_delete_at(&raw mut set.table, var_slot as *const ::core::ffi::c_void);
-            free_variable_name_and_value(v as *const ::core::ffi::c_void);
-            free(v as *mut ::core::ffi::c_void);
-            if ::core::ptr::eq(
-                &raw const *set,
-                ctx.variable_globals.global_variable_set.as_ptr() as *const variable_set,
-            ) {
-                ctx.variable_changenum
-                    .0
-                    .fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
-            }
+    let existing = v
+        .cast::<variable>()
+        .as_mut()
+        .expect("a real hash item is a non-null variable");
+    if env_overrides && existing.origin() == o_env {
+        existing.set_origin(o_env_override);
+    }
+    if origin >= existing.origin() {
+        hash_delete_at(&raw mut set.table, var_slot.cast_const().cast());
+        free_variable_name_and_value(v);
+        free(v);
+        if ::core::ptr::eq(set_ptr, global) {
+            ctx.variable_changenum
+                .0
+                .fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
         }
     }
     Ok(())
@@ -1306,7 +1299,7 @@ pub unsafe fn pop_variable_scope(ctx: &crate::execctx::ExecContext) {
     }
     free(setlist as *mut ::core::ffi::c_void);
     hash_map(&raw mut (*set).table, Some(free_variable_name_and_value));
-    hash_free(&raw mut (*set).table, 1);
+    hash_free(&mut (*set).table, true);
     free(set as *mut ::core::ffi::c_void);
 }
 /// # Safety
@@ -1777,23 +1770,15 @@ unsafe fn write_make_version(ctx: &crate::execctx::ExecContext, buf: *mut ::core
 unsafe fn seed_shell_and_makefiles(
     ctx: &crate::execctx::ExecContext,
 ) -> Result<(), crate::build_result::BuildError> {
-    let v = define_named(ctx, b"SHELL\0", default_shell, o_default, 0)?;
-    if *(*v).value as i32 == 0
-        || (*v).origin() as i32 == o_env as i32
-        || (*v).origin() as i32 == o_env_override as i32
-    {
-        free((*v).value as *mut ::core::ffi::c_void);
-        (*v).set_origin(o_file as variable_origin);
-        (*v).value = xstrdup(default_shell);
+    // `define_named` hands back the live, non-null entry in the global set.
+    let shell = &mut *define_named(ctx, b"SHELL\0", default_shell, o_default, 0)?;
+    if *shell.value == 0 || matches!(shell.origin(), o_env | o_env_override) {
+        free(shell.value.cast());
+        shell.set_origin(o_file);
+        shell.value = xstrdup(default_shell);
     }
-    let v = define_named(
-        ctx,
-        b"MAKEFILES\0",
-        b"\0" as *const u8 as *const ::core::ffi::c_char,
-        o_default,
-        0,
-    )?;
-    (*v).set_export(v_ifset as variable_export);
+    let makefiles = &mut *define_named(ctx, b"MAKEFILES\0", c"".as_ptr(), o_default, 0)?;
+    makefiles.set_export(v_ifset);
     Ok(())
 }
 /// NUL-terminated so they can be handed straight to the variable layer.
@@ -2232,7 +2217,7 @@ pub unsafe fn target_environment(
         *fresh12 = xstrdup(&raw mut val_0 as *mut ::core::ffi::c_char);
     }
     *result = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    hash_free(&raw mut table, 0);
+    hash_free(&mut table, false);
     if file.is_none() {
         ctx.env_recursion
             .0
@@ -4184,6 +4169,58 @@ mod var_name_rejection_tests {
         assert!(matches!(outcome, Err(BuildError::Failure)));
     }
 
+    /// `undefine` only removes a variable whose origin is no stronger than the
+    /// requested one, treats a null set as the global set, bumps the global
+    /// change counter on removal, and is a no-op for an unknown name.
+    #[test]
+    fn undefine_respects_origin_and_defaults_to_global_set() {
+        let ctx = fresh_ctx();
+        let name = CString::new("UNDEF_ME").unwrap();
+        let value = CString::new("v").unwrap();
+        let global = ctx.variable_globals.global_variable_set.as_ptr();
+        let changenum = || {
+            ctx.variable_changenum
+                .0
+                .load(::std::sync::atomic::Ordering::Relaxed)
+        };
+        // SAFETY: `name`/`value` are NUL-terminated and outlive every call;
+        // the global set is initialized by `fresh_ctx`.
+        unsafe {
+            super::define_variable_in_set(
+                &ctx,
+                name.as_ptr(),
+                8,
+                value.as_ptr(),
+                super::o_override,
+                0,
+                global,
+                ::core::ptr::null(),
+            ).expect("well-formed definition");
+            let undefine = |origin| {
+                super::undefine_variable_in_set(
+                    &ctx,
+                    ::core::ptr::null(),
+                    name.as_ptr(),
+                    8,
+                    origin,
+                    ::core::ptr::null_mut(),
+                ).expect("well-formed name")
+            };
+            let before = changenum();
+            // A weaker origin leaves the override in place.
+            undefine(super::o_file);
+            assert!(!lookup_variable(&ctx, name.as_ptr(), 8).unwrap().is_null());
+            assert_eq!(changenum(), before);
+            // An equal origin removes it and bumps the counter.
+            undefine(super::o_override);
+            assert!(lookup_variable(&ctx, name.as_ptr(), 8).unwrap().is_null());
+            assert_eq!(changenum(), before + 1);
+            // Undefining a missing name changes nothing.
+            undefine(super::o_override);
+            assert_eq!(changenum(), before + 1);
+        }
+    }
+
     /// A well-formed definition still lands, so the flip did not turn ordinary
     /// assignment into an error.
     #[test]
@@ -4983,5 +5020,115 @@ mod merge_variable_sets_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod seed_shell_and_makefiles_tests {
+    use super::{
+        default_shell, define_named, free, lookup_variable, o_default, o_env, o_env_override,
+        o_file, seed_shell_and_makefiles, v_ifset, variable_export, variable_origin, xstrdup,
+    };
+    use crate::execctx::ExecContext;
+    use std::ffi::CStr;
+
+    /// The c2rust shape of [`seed_shell_and_makefiles`], preserved verbatim as
+    /// the differential oracle for the reference-based rewrite.
+    ///
+    /// # Safety
+    /// As the original: `ctx` must have its global variable set initialized.
+    unsafe fn seed_shell_and_makefiles_unsafe_oracle(
+        ctx: &ExecContext,
+    ) -> Result<(), crate::build_result::BuildError> {
+        let v = define_named(ctx, b"SHELL\0", default_shell, o_default, 0)?;
+        if *(*v).value as i32 == 0
+            || (*v).origin() as i32 == o_env as i32
+            || (*v).origin() as i32 == o_env_override as i32
+        {
+            free((*v).value as *mut ::core::ffi::c_void);
+            (*v).set_origin(o_file as variable_origin);
+            (*v).value = xstrdup(default_shell);
+        }
+        let v = define_named(
+            ctx,
+            b"MAKEFILES\0",
+            b"\0" as *const u8 as *const ::core::ffi::c_char,
+            o_default,
+            0,
+        )?;
+        (*v).set_export(v_ifset as variable_export);
+        Ok(())
+    }
+
+    /// `(value, origin, export)` of a variable after seeding.
+    type Seen = (Vec<u8>, variable_origin, variable_export);
+
+    fn seen(ctx: &ExecContext, name: &CStr) -> Seen {
+        // SAFETY: `name` is NUL-terminated and the context's global set is
+        // initialized; the returned entry is live for the context's lifetime.
+        unsafe {
+            let v = &*lookup_variable(ctx, name.as_ptr(), name.count_bytes()).expect("lookup");
+            (
+                CStr::from_ptr(v.value).to_bytes().to_vec(),
+                v.origin(),
+                v.export(),
+            )
+        }
+    }
+
+    /// Run `seed` on a fresh context whose `SHELL` was optionally pre-set to
+    /// `preset` at `origin`, and report what `SHELL` and `MAKEFILES` became.
+    fn run(
+        preset: Option<(&CStr, variable_origin)>,
+        seed: unsafe fn(&ExecContext) -> Result<(), crate::build_result::BuildError>,
+    ) -> (Seen, Seen) {
+        crate::entry::initialize_stopchar_map();
+        let ctx = ExecContext::default();
+        // SAFETY: the standard prelude — initialize the function table and the
+        // global variable set before defining anything through make's own
+        // entry point.
+        unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            super::init_hash_global_variable_set(&ctx);
+            if let Some((value, origin)) = preset {
+                define_named(&ctx, b"SHELL\0", value.as_ptr(), origin, 0).expect("preset SHELL");
+            }
+            seed(&ctx).expect("seed");
+        }
+        (seen(&ctx, c"SHELL"), seen(&ctx, c"MAKEFILES"))
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let cases: [Option<(&CStr, variable_origin)>; 6] = [
+            None,
+            Some((c"", o_file)),
+            Some((c"/bin/zsh", o_env)),
+            Some((c"/bin/zsh", o_env_override)),
+            Some((c"/bin/zsh", o_file)),
+            Some((c"", o_env)),
+        ];
+        for preset in cases {
+            let new = run(preset, seed_shell_and_makefiles);
+            let old = run(preset, seed_shell_and_makefiles_unsafe_oracle);
+            assert_eq!(new, old, "preset {preset:?}");
+        }
+    }
+
+    #[test]
+    fn environment_shell_is_replaced_by_default() {
+        let ((shell, origin, _), (makefiles, _, export)) =
+            run(Some((c"/bin/zsh", o_env)), seed_shell_and_makefiles);
+        assert_eq!(shell, b"/bin/sh");
+        assert_eq!(origin, o_file);
+        assert!(makefiles.is_empty());
+        assert_eq!(export, v_ifset);
+    }
+
+    #[test]
+    fn makefile_shell_is_kept() {
+        let ((shell, origin, _), _) = run(Some((c"/bin/zsh", o_file)), seed_shell_and_makefiles);
+        assert_eq!(shell, b"/bin/zsh");
+        assert_eq!(origin, o_file);
     }
 }
