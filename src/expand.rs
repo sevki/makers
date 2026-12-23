@@ -803,23 +803,33 @@ pub fn expand_string_for_file(
         claim_expansion(expanded.map(|_| ()), result).map(|p| owned_nul_bytes(p))
     }
 }
+/// Expand `string` (in `file`'s variable context, or the global one when
+/// `file` is null) into a fresh buffer the caller owns and must `free`.
+///
+/// The caller's in-progress variable buffer is set aside for the duration
+/// and swapped back in afterwards, on the error path as well.
+///
 /// # Safety
 ///
-/// C-style API operating on raw pointers inherited from the c2rust
-/// translation; all pointer arguments must be valid for the call.
+/// `string` must point to a NUL-terminated string, and `file` must be null
+/// or point to a live `File` for the duration of the call.
 pub unsafe fn allocated_expand_string_for_file(
     ctx: &crate::execctx::ExecContext,
     string: *const ::core::ffi::c_char,
     file: *mut File,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut olen: size_t = 0;
-    install_variable_buffer(ctx, &raw mut obuf, &raw mut olen);
+    // Set the caller's buffer aside and start a fresh one to expand into.
+    let (saved, saved_len) = ctx.variable_buffer.take_raw();
+    initialize_variable_output(ctx);
     // Held rather than `?`-ed on the spot: the swap has to run on the error
     // path too, or a failed expansion would leave the caller's variable buffer
     // swapped out (the cleanup-paths contract from #561).
     let expanded = expand_string_for_file_c(ctx, string, file);
-    claim_expansion(expanded.map(|_| ()), swap_variable_buffer(ctx, obuf, olen))
+    let saved = saved.map_or(::core::ptr::null_mut(), ::core::ptr::NonNull::as_ptr);
+    claim_expansion(
+        expanded.map(|_| ()),
+        swap_variable_buffer(ctx, saved, saved_len),
+    )
 }
 
 /// Hand the buffer a completed variable-buffer swap produced to the caller, or
@@ -1631,6 +1641,69 @@ mod expander_cleanup_path_tests {
             ).expect("well-formed");
             assert_eq!(::std::ffi::CStr::from_ptr(p).to_bytes(), b"plain");
             libc::free(p as *mut ::core::ffi::c_void);
+        }
+    }
+
+    /// The pre-cleanup body of `allocated_expand_string_for_file`, kept
+    /// verbatim as a differential oracle for the out-param-free rewrite.
+    unsafe fn allocated_expand_string_for_file_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        string: *const ::core::ffi::c_char,
+        file: *mut File,
+    ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
+        let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
+        let mut olen: size_t = 0;
+        install_variable_buffer(ctx, &raw mut obuf, &raw mut olen);
+        let expanded = super::expand_string_for_file_c(ctx, string, file);
+        super::claim_expansion(
+            expanded.map(|_| ()),
+            super::swap_variable_buffer(ctx, obuf, olen),
+        )
+    }
+
+    /// The rewrite and the oracle agree on output, on rejection, and on
+    /// leaving the caller's buffer (pointer and length) in place.
+    #[test]
+    fn allocated_expansion_matches_unsafe_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ctx = fresh_ctx();
+        let inputs = [
+            "",
+            "plain",
+            "$(subst a,b,banana) x",
+            "$(word 1)",
+            "a$$b",
+            "$(foo",
+        ];
+        // SAFETY: NUL-terminated sources; null file means the global context;
+        // each returned buffer is freed exactly once.
+        unsafe {
+            let mut obuf: *mut ::core::ffi::c_char = ::core::ptr::null_mut();
+            let mut olen: size_t = 0;
+            install_variable_buffer(&ctx, &raw mut obuf, &raw mut olen);
+            let outer = (ctx.variable_buffer.ptr(), ctx.variable_buffer.length());
+            for src in inputs {
+                let c = CString::new(src).unwrap();
+                let run = |f: unsafe fn(
+                    &crate::execctx::ExecContext,
+                    *const ::core::ffi::c_char,
+                    *mut File,
+                ) -> Result<*mut ::core::ffi::c_char, BuildError>| {
+                    let r = f(&ctx, c.as_ptr(), ::core::ptr::null_mut()).map(|p| {
+                        let bytes = ::std::ffi::CStr::from_ptr(p).to_bytes().to_vec();
+                        libc::free(p.cast());
+                        bytes
+                    });
+                    let after = (ctx.variable_buffer.ptr(), ctx.variable_buffer.length());
+                    (r.map_err(|e| format!("{e:?}")), after)
+                };
+                let new = run(allocated_expand_string_for_file);
+                let old = run(allocated_expand_string_for_file_unsafe_oracle);
+                assert_eq!(new, old, "divergence on {src:?}");
+                assert_eq!(new.1, outer, "caller buffer not restored for {src:?}");
+            }
         }
     }
 
