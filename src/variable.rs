@@ -62,7 +62,7 @@ use crate::{
     entry::stopchar_map,
     execctx::ExecContext,
     expand::{
-        allocated_expand_string_for_file, allocated_expand_variable, install_variable_buffer,
+        allocated_expand_string_for_file, allocated_expand_variable, initialize_variable_output,
         recursively_expand_for_file, swap_variable_buffer,
     },
     floc::Floc,
@@ -2365,11 +2365,10 @@ pub unsafe fn shell_result(
     ctx: &crate::execctx::ExecContext,
     p: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut buf: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut len: size_t = 0;
     let mut args: [*mut ::core::ffi::c_char; 2] =
         [::core::ptr::null_mut::<::core::ffi::c_char>(); 2];
-    install_variable_buffer(ctx, &raw mut buf, &raw mut len);
+    let saved = ctx.variable_buffer.take();
+    initialize_variable_output(ctx);
     args[0_i32 as usize] = p as *mut ::core::ffi::c_char;
     args[1_i32 as usize] = ::core::ptr::null_mut::<::core::ffi::c_char>();
     let outcome = func_shell_base(
@@ -2380,7 +2379,7 @@ pub unsafe fn shell_result(
     );
     // The installed buffer is swapped back before the rejection escapes, so the
     // caller's expansion buffer is never left displaced by this shell.
-    crate::expand::claim_expansion(outcome.map(|_| ()), swap_variable_buffer(ctx, buf, len))
+    crate::expand::claim_expansion(outcome.map(|_| ()), swap_variable_buffer(ctx, saved))
 }
 /// How a variable definition is to be applied: where it came from, which
 /// assignment operator produced it, whether it was a conditional (`?=`)
@@ -2772,6 +2771,9 @@ pub unsafe fn try_variable_definition(
 // mutated afterward): `const` avoids the `Sync` bound a `static` would need
 // for the raw-pointer `name` fields, and drops the ctor machinery entirely —
 // same treatment as job.rs's `default_shell`/`sh_chars`/`sh_cmds`.
+// Kept only for the `warn_undefined` test oracle; the shipping code uses the
+// safe `BUILTIN_VAR_NAMES`.
+#[cfg(test)]
 const DEFINED_VARS: [DefinedVars; 13] = [
     DefinedVars {
         name: b"MAKECMDGOALS\0" as *const u8 as *const ::core::ffi::c_char,
@@ -2826,47 +2828,46 @@ const DEFINED_VARS: [DefinedVars; 13] = [
         len: 0,
     },
 ];
+/// Variables that GNU make treats as always defined for the purposes of
+/// `warn_undefined`, even when nothing has set them.
+const BUILTIN_VAR_NAMES: [&[u8]; 12] = [
+    b"MAKECMDGOALS",
+    b"MAKE_RESTARTS",
+    b"MAKE_TERMOUT",
+    b"MAKE_TERMERR",
+    b"MAKEOVERRIDES",
+    b".DEFAULT",
+    b"-*-command-variables-*-",
+    b"-*-eval-flags-*-",
+    b"VPATH",
+    b"GPATH",
+    b".WARNINGS",
+    b"GNUMAKEFLAGS",
+];
+
+/// Whether `name` is one of the always-defined [`BUILTIN_VAR_NAMES`].
+fn is_builtin_var(name: &[u8]) -> bool {
+    BUILTIN_VAR_NAMES.contains(&name)
+}
+
 /// Emit a "reference to undefined variable" warning for `name`, unless `name`
-/// is one of the built-in always-defined variables in the `DEFINED_VARS`
-/// table, or the warning is inactive.
+/// is one of the [`BUILTIN_VAR_NAMES`], or the warning is inactive.
 pub fn warn_undefined(
     ctx: &crate::execctx::ExecContext,
     name: &[u8],
 ) -> Result<(), crate::build_result::BuildError> {
-    if warning::is_active(ctx, Type::UndefinedVar) {
-        // SAFETY: `DEFINED_VARS` is a NUL-terminated table of built-in
-        // variable names. We only read it here, walking until the sentinel
-        // null `name`, and compare each entry's bytes against `name`.
-        let is_builtin = unsafe {
-            let mut dp = DEFINED_VARS.as_ptr();
-            let mut found = false;
-            while !(*dp).name.is_null() {
-                if (*dp).len == name.len()
-                    && ::core::slice::from_raw_parts((*dp).name as *const u8, (*dp).len) == name
-                {
-                    found = true;
-                    break;
-                }
-                dp = dp.offset(1);
-            }
-            found
-        };
-        if is_builtin {
-            return Ok(());
-        }
-        if warning::is_active(ctx, Type::UndefinedVar) {
-            return emit_var_name_warning(
-                ctx,
-                // SAFETY: `reading_file` is a pointer to the current Floc,
-                // set during makefile evaluation; read-only here.
-                unsafe { ctx.reading_file.0.get().as_ref() },
-                warning::action(ctx, Type::UndefinedVar) == Action::Error,
-                "reference to undefined variable",
-                name,
-            );
-        }
+    if !warning::is_active(ctx, Type::UndefinedVar) || is_builtin_var(name) {
+        return Ok(());
     }
-    Ok(())
+    emit_var_name_warning(
+        ctx,
+        // SAFETY: `reading_file` is a pointer to the current Floc,
+        // set during makefile evaluation; read-only here.
+        unsafe { ctx.reading_file.0.get().as_ref() },
+        warning::action(ctx, Type::UndefinedVar) == Action::Error,
+        "reference to undefined variable",
+        name,
+    )
 }
 
 #[cfg(test)]
@@ -2906,24 +2907,6 @@ mod warn_undefined_unsafe_oracle {
                     ::core::slice::from_raw_parts(name as *const u8, len),
                 ).unwrap_or_else(|e| crate::output::exit_on_err(e));
             }
-        }
-    }
-
-    /// Membership decision mirroring the safe `warn_undefined`'s scan.
-    fn is_builtin_safe(name: &[u8]) -> bool {
-        // SAFETY: read-only walk of the process-wide built-in table; see
-        // `warn_undefined`.
-        unsafe {
-            let mut dp = DEFINED_VARS.as_ptr();
-            while !(*dp).name.is_null() {
-                if (*dp).len == name.len()
-                    && ::core::slice::from_raw_parts((*dp).name as *const u8, (*dp).len) == name
-                {
-                    return true;
-                }
-                dp = dp.offset(1);
-            }
-            false
         }
     }
 
@@ -2967,9 +2950,12 @@ mod warn_undefined_unsafe_oracle {
             b"definitely-not-a-builtin",
             &[0x80, 0xff],
             &[b'M', b'A', b'K', b'E', 0xff],
+            b"MAKECMDGOAL",
+            b"GNUMAKEFLAGSX",
+            b"VPATH\0",
         ];
-        for &c in cases {
-            let safe = is_builtin_safe(c);
+        for &c in cases.iter().chain(BUILTIN_VAR_NAMES.iter()) {
+            let safe = is_builtin_var(c);
             let oracle = is_builtin_oracle(c.as_ptr() as *const ::core::ffi::c_char, c.len());
             assert_eq!(safe, oracle, "membership mismatch for {c:?}");
         }

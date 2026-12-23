@@ -990,9 +990,7 @@ fn update_file_1(
     'amake: for &amid in &amake_targets {
         if second_expansion(ctx) {
             // lock: guard dropped before expand_deps.
-            unsafe {
-                expand_deps(ctx, amid)?;
-            }
+            expand_deps(ctx, amid)?;
         }
         // Snapshot the deps Vec (trick #1: index-based writeback).
         let mut deps: Vec<DepNode> = ctx
@@ -1728,9 +1726,7 @@ pub fn check_dep(
             }
             if second_expansion(ctx) {
                 // lock: guard dropped before expand_deps.
-                unsafe {
-                    expand_deps(ctx, file)?;
-                }
+                expand_deps(ctx, file)?;
             }
             // Snapshot the deps; walk by index while recursing into check_dep.
             let mut deps: Vec<DepNode> = ctx

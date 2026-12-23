@@ -614,14 +614,8 @@ fn parse_dep_names(
         return Ok(Vec::new());
     }
     let mut buf: Vec<u8> = dep.to_vec();
-    if buf.last() != Some(&0) {
-        buf.push(0);
-    }
-    let mut p: *mut ::core::ffi::c_char = buf.as_mut_ptr().cast();
-    // SAFETY: `parse_file_seq` reads through `p` until the NUL; `buf` is
-    // NUL-terminated and lives for the call. MAP_NUL=1, PARSEFS_NONE=0.
-    let parsed =
-        unsafe { crate::read::parse_file_seq(ctx, &raw mut p, 0, 0x1, ::core::ptr::null(), 0) }?;
+    // MAP_NUL=1, PARSEFS_NONE=0.
+    let (parsed, _) = crate::read::parse_file_seq_buf(ctx, &mut buf, 0, 0x1, 0)?;
     Ok(
         parsed
             .into_iter()

@@ -2457,11 +2457,11 @@ unsafe fn spawn_child(
         }
     }
     let cmd: *mut ::core::ffi::c_char = find_in_given_path(
-        *argv.offset(0),
-        p,
-        ::core::ptr::null::<::core::ffi::c_char>(),
+        ::core::ffi::CStr::from_ptr(*argv.offset(0)),
+        (!p.is_null()).then(|| ::core::ffi::CStr::from_ptr(p)),
+        None,
         false,
-    ) as *mut ::core::ffi::c_char;
+    ).cast_mut();
     if cmd.is_null() {
         return *__errno_location();
     }

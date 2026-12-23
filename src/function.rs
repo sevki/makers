@@ -967,61 +967,43 @@ mod func_join_tests {
 }
 /// `$(origin NAME)` result text for a variable with the given C
 /// `variable_origin` discriminant (`None` for a lookup miss). Mirrors the
-/// original C `switch`; `o_invalid` (7) aborts and is handled by the caller
-/// before reaching this table, so it never appears here.
-fn origin_message(origin: Option<i32>) -> Option<&'static [u8]> {
+/// original C `switch`, including its abort on `o_invalid`, which is never
+/// stored on a live variable.
+fn origin_message(origin: Option<variable_origin>) -> Option<&'static [u8]> {
+    let Some(origin) = origin else {
+        return Some(b"undefined");
+    };
     match origin {
-        None => Some(b"undefined"),
-        Some(0) => Some(b"default"),
-        Some(1) => Some(b"environment"),
-        Some(2) => Some(b"file"),
-        Some(3) => Some(b"environment override"),
-        Some(4) => Some(b"command line"),
-        Some(5) => Some(b"override"),
-        Some(6) => Some(b"automatic"),
-        Some(_) => None,
+        o_default => Some(b"default"),
+        o_env => Some(b"environment"),
+        o_file => Some(b"file"),
+        o_env_override => Some(b"environment override"),
+        o_command => Some(b"command line"),
+        o_override => Some(b"override"),
+        o_automatic => Some(b"automatic"),
+        o_invalid => unreachable!("variable has the invalid origin"),
+        _ => None,
     }
 }
 fn func_origin(
     ctx: &crate::execctx::ExecContext,
-    mut o: *mut ::core::ffi::c_char,
+    o: *mut ::core::ffi::c_char,
     argv: *mut *mut ::core::ffi::c_char,
-    mut _funcname: *const ::core::ffi::c_char,
+    _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
     // SAFETY: the dispatcher passes an `argv` of at least `maximum_args`
-    // NUL-terminated C strings (`origin` has min = max = 1), so `argv[0]`
-    // and its `strlen` are valid inputs to `lookup_variable`.
-    let v: *mut variable = unsafe {
-        lookup_variable(
-            ctx,
-            *argv.offset(0_i32 as isize),
-            strlen(*argv.offset(0_i32 as isize)) as size_t,
-        )
-    }?;
-    let origin = if v.is_null() {
-        None
-    } else {
-        // SAFETY: `v` is non-null, so it's a valid pointer to a live
-        // `variable` returned by `lookup_variable`.
-        Some(unsafe { (*v).origin() as i32 })
-    };
-    // o_invalid: never stored on a live variable (the C original aborts here).
-    if origin == Some(7) {
-        unreachable!("variable has the invalid origin");
+    // NUL-terminated C strings (`origin` has min = max = 1), so `argv[0]` and
+    // its `strlen` are valid inputs to `lookup_variable`, whose result is
+    // null or a live `variable`. `o` is the caller's variable-buffer output
+    // cursor and `msg` is a static byte string of the given length.
+    unsafe {
+        let name = *argv;
+        let v = lookup_variable(ctx, name, strlen(name))?.as_ref();
+        Ok(match origin_message(v.map(variable::origin)) {
+            Some(msg) => variable_buffer_output(ctx, o, msg.as_ptr().cast(), msg.len()),
+            None => o,
+        })
     }
-    if let Some(msg) = origin_message(origin) {
-        // SAFETY: `o` is the caller's variable-buffer output cursor and
-        // `msg` is a valid byte buffer of the given length.
-        o = unsafe {
-            variable_buffer_output(
-                ctx,
-                o,
-                msg.as_ptr() as *const ::core::ffi::c_char,
-                msg.len() as size_t,
-            )
-        };
-    }
-    Ok(o)
 }
 /// `$(flavor NAME)` result text: `None` for a lookup miss, `Some(true)`/
 /// `Some(false)` for a recursively/simply expanded variable.
@@ -1034,38 +1016,25 @@ fn flavor_message(recursive: Option<bool>) -> &'static [u8] {
 }
 fn func_flavor(
     ctx: &crate::execctx::ExecContext,
-    mut o: *mut ::core::ffi::c_char,
+    o: *mut ::core::ffi::c_char,
     argv: *mut *mut ::core::ffi::c_char,
-    mut _funcname: *const ::core::ffi::c_char,
+    _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
     // SAFETY: as in `func_origin`, `argv[0]` is a valid NUL-terminated
-    // string owned by the dispatcher for the call's duration.
-    let v: *mut variable = unsafe {
-        lookup_variable(
-            ctx,
-            *argv.offset(0_i32 as isize),
-            strlen(*argv.offset(0_i32 as isize)) as size_t,
-        )
-    }?;
-    let recursive = if v.is_null() {
-        None
-    } else {
-        // SAFETY: `v` is non-null, so it's a valid pointer to a live
-        // `variable` returned by `lookup_variable`.
-        Some(unsafe { (*v).recursive() != 0 })
-    };
-    let msg = flavor_message(recursive);
-    // SAFETY: `o` is the caller's variable-buffer output cursor and `msg`
-    // is a valid byte buffer of the given length.
-    o = unsafe {
-        variable_buffer_output(
+    // string owned by the dispatcher for the call's duration; a non-null
+    // `lookup_variable` result points at a live `variable`; and `o` is the
+    // caller's variable-buffer output cursor while `msg` is a valid byte
+    // buffer of the given length.
+    unsafe {
+        let v = lookup_variable(ctx, *argv, strlen(*argv))?;
+        let msg = flavor_message(v.as_ref().map(|v| v.recursive() != 0));
+        Ok(variable_buffer_output(
             ctx,
             o,
-            msg.as_ptr() as *const ::core::ffi::c_char,
-            msg.len() as size_t,
-        )
-    };
-    Ok(o)
+            msg.as_ptr().cast(),
+            msg.len(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1110,11 +1079,16 @@ mod func_origin_flavor_tests {
         assert_eq!(origin_message(Some(4)), Some(&b"command line"[..]));
         assert_eq!(origin_message(Some(5)), Some(&b"override"[..]));
         assert_eq!(origin_message(Some(6)), Some(&b"automatic"[..]));
-        // `o_invalid` (7) is rejected by the caller (`unreachable!`) before
-        // reaching this table; any other out-of-range value is the C
-        // switch's silent-no-output default.
+        // Any out-of-range value other than `o_invalid` is the C switch's
+        // silent-no-output default.
         assert_eq!(origin_message(Some(8)), None);
-        assert_eq!(origin_message(Some(-1)), None);
+        assert_eq!(origin_message(Some(u32::MAX)), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid origin")]
+    fn origin_message_rejects_invalid_origin() {
+        origin_message(Some(super::o_invalid));
     }
 
     #[test]
@@ -2174,38 +2148,37 @@ unsafe fn parse_numeric(
 /// [`BuildError::Failure`](crate::build_result::BuildError::Failure) on
 /// empty / out-of-range / otherwise-invalid input instead of exiting the
 /// process (#432 Phase B).
-unsafe fn parse_numeric_err(
+fn parse_numeric_err(
     ctx: &crate::execctx::ExecContext,
     s: &::core::ffi::CStr,
     msg: &::core::ffi::CStr,
 ) -> Result<i64, crate::build_result::BuildError> {
     match classify_numeric(s.to_bytes()) {
         NumParse::Ok(n) => Ok(n),
-        NumParse::Empty => Err(fatal_err(
-            ctx,
-            ctx.expanding_var_floc(),
-            msg.to_bytes().len() as size_t,
-            c"%s: empty value".as_ptr(),
-            &[FmtArg::Str((msg.as_ptr()) as *const ::core::ffi::c_char)],
-        )),
-        other => {
-            let fmt = if other == NumParse::OutOfRange {
-                c"%s: '%s' out of range"
-            } else {
-                c"%s: '%s'"
-            };
-            Err(fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                (msg.to_bytes().len() + s.to_bytes().len()) as size_t,
-                fmt.as_ptr(),
-                &[
-                    FmtArg::Str((msg.as_ptr()) as *const ::core::ffi::c_char),
-                    FmtArg::Str((s.as_ptr()) as *const ::core::ffi::c_char),
-                ],
-            ))
-        }
+        NumParse::Empty => Err(fatal_with_strs(ctx, c"%s: empty value", &[msg])),
+        NumParse::OutOfRange => Err(fatal_with_strs(ctx, c"%s: '%s' out of range", &[msg, s])),
+        NumParse::Invalid => Err(fatal_with_strs(ctx, c"%s: '%s'", &[msg, s])),
     }
+}
+
+/// Report a fatal error at the current expansion location, formatting `fmt`
+/// with string-only arguments, and return the resulting
+/// [`BuildError`](crate::build_result::BuildError) (see [`fatal_err`]).
+///
+/// Safe because every pointer handed to `fatal_err` comes from a borrowed
+/// `CStr` (valid and NUL-terminated for the call), the location is owned by
+/// `ctx`, and the formatter tolerates any specifier/argument mismatch.
+fn fatal_with_strs(
+    ctx: &crate::execctx::ExecContext,
+    fmt: &::core::ffi::CStr,
+    args: &[&::core::ffi::CStr],
+) -> crate::build_result::BuildError {
+    let len = args.iter().map(|a| a.to_bytes().len()).sum();
+    let fmt_args: Vec<FmtArg> = args.iter().map(|a| FmtArg::Str(a.as_ptr())).collect();
+    // SAFETY: `fmt` and every `fmt_args` pointer borrow live `CStr`s that
+    // outlive the call, and `expanding_var_floc` is null or points at a
+    // `Floc` owned by `ctx`.
+    unsafe { fatal_err(ctx, ctx.expanding_var_floc(), len, fmt.as_ptr(), &fmt_args) }
 }
 fn func_word(
     ctx: &crate::execctx::ExecContext,
@@ -2222,9 +2195,7 @@ fn func_word(
         let args = ::core::slice::from_raw_parts(argv.cast_const(), 2);
         (CStr::from_ptr(args[0]), CStr::from_ptr(args[1]))
     };
-    // SAFETY: `index` and the message are valid `CStr`s that
-    // `parse_numeric_err` only reads.
-    let i = unsafe { parse_numeric_err(ctx, index, c"invalid first argument to 'word' function") }?;
+    let i = parse_numeric_err(ctx, index, c"invalid first argument to 'word' function")?;
     if i < 1 {
         // SAFETY: the format string is a NUL-terminated literal with no
         // conversion specifiers, so the empty argument list matches it.
@@ -2272,25 +2243,12 @@ fn func_wordlist(
     // Parse `arg` as an integer of at least `min`, reporting the same
     // `MSG: 'N'` fatal error C make emits when it is below the bound.
     let bounded = |arg: &CStr, min: i64, msg: &CStr| {
-        // SAFETY: `arg` and `msg` are valid `CStr`s; `parse_numeric_err` only
-        // reads them.
-        let n = unsafe { parse_numeric_err(ctx, arg, msg) }?;
+        let n = parse_numeric_err(ctx, arg, msg)?;
         if n >= min {
             return Ok(n);
         }
-        let text = format!("{}: '{n}'", msg.to_string_lossy());
-        let text = ::std::ffi::CString::new(text).expect("no interior NUL in message");
-        // SAFETY: `text` is a NUL-terminated string that outlives the call
-        // and the `%s` format consumes exactly that one string argument.
-        Err(unsafe {
-            fatal_err(
-                ctx,
-                ctx.expanding_var_floc(),
-                text.as_bytes().len(),
-                c"%s".as_ptr(),
-                &[FmtArg::Str(text.as_ptr())],
-            )
-        })
+        let n = ::std::ffi::CString::new(n.to_string()).expect("digits contain no NUL");
+        Err(fatal_with_strs(ctx, c"%s: '%s'", &[msg, &n]))
     };
     let start = bounded(first, 1, c"invalid first argument to 'wordlist' function")?;
     let stop = bounded(second, 0, c"invalid second argument to 'wordlist' function")?;
@@ -7142,6 +7100,11 @@ mod builtin_rejection_tests {
         // Both bounds have their own diagnostic: start < 1 and stop < 0.
         assert!(unsafe { drive(func_wordlist, "wordlist", &["0", "2", "a b c"]) }.is_err());
         assert!(unsafe { drive(func_wordlist, "wordlist", &["1", "-1", "a b c"]) }.is_err());
+        // Each `parse_numeric_err` diagnostic: empty, invalid, out of range.
+        assert!(unsafe { drive(func_wordlist, "wordlist", &["", "2", "a b c"]) }.is_err());
+        assert!(unsafe { drive(func_wordlist, "wordlist", &["1", "x", "a b c"]) }.is_err());
+        let huge = "99999999999999999999";
+        assert!(unsafe { drive(func_wordlist, "wordlist", &[huge, "2", "a b c"]) }.is_err());
         let ok = unsafe { drive(func_wordlist, "wordlist", &["2", "3", "a b c"]) }
             .expect("2..3 is in range");
         assert_eq!(ok, b"b c");

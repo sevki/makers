@@ -1,4 +1,4 @@
-use crate::expand::variable_buffer_output;
+use crate::expand::variable_buffer_append;
 use crate::floc::Floc;
 use crate::output::msg;
 
@@ -242,24 +242,22 @@ impl Data {
 
 /// Render the current `--warn` flag value into the variable buffer at `fp`,
 /// returning the new buffer end pointer. Returns `fp` unchanged if no
-/// flag-level overrides are active.
-///
-/// # Safety
-/// `fp` must point into a valid variable_buffer location; the underlying
-/// buffer is grown as needed by `variable_buffer_output`.
-pub unsafe fn encode_flag(
+/// flag-level overrides are active. The buffer is grown as needed by
+/// [`variable_buffer_append`], which panics if `fp` is not a cursor into it.
+pub fn encode_flag(
     ctx: &crate::execctx::ExecContext,
     fp: *mut ::core::ffi::c_char,
 ) -> *mut ::core::ffi::c_char {
     match ctx.warning_state.get().flag.flag_text() {
         None => fp,
-        Some(text) => variable_buffer_output(ctx, fp, text.as_ptr().cast(), text.len()),
+        Some(text) => variable_buffer_append(ctx, fp, text.as_bytes()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::expand::variable_buffer_output;
 
     /// `warning_state` lives on `ExecContext` now (no longer a shared
     /// process-global), so each test just builds its own isolated context —
@@ -325,10 +323,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let ctx = crate::execctx::ExecContext::default();
-        unsafe {
-            let fp = crate::expand::initialize_variable_output(&ctx);
-            assert_eq!(encode_flag(&ctx, fp), fp);
-        }
+        let fp = crate::expand::initialize_variable_output(&ctx);
+        assert_eq!(encode_flag(&ctx, fp), fp);
     }
 
     #[test]

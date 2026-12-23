@@ -136,25 +136,15 @@ fn find_in_path(
 /// Returns a `malloc`ed pathname to the executable (owned by the caller), the
 /// `progname` pointer itself when `optimize_for_exec` lets the caller exec it
 /// directly, or NULL with `errno` set when nothing executable is found.
-///
-/// # Safety
-///
-/// `progname` must be a valid NUL-terminated C string. `path` and `directory`
-/// must each be either NULL or a valid NUL-terminated C string. A non-NULL,
+/// `None` for `path` or `directory` stands for the C API's NULL. A non-NULL,
 /// non-identity return value is a `malloc`ed buffer the caller must `free`.
-pub unsafe fn find_in_given_path(
-    progname: *const c_char,
-    path: *const c_char,
-    directory: *const c_char,
+pub fn find_in_given_path(
+    progname: &CStr,
+    path: Option<&CStr>,
+    directory: Option<&CStr>,
     optimize_for_exec: bool,
 ) -> *const c_char {
-    let found = find_in_path(
-        CStr::from_ptr(progname),
-        (!path.is_null()).then(|| CStr::from_ptr(path)),
-        (!directory.is_null()).then(|| CStr::from_ptr(directory)),
-        optimize_for_exec,
-    );
-    found.unwrap_or_else(|errno| {
+    find_in_path(progname, path, directory, optimize_for_exec).unwrap_or_else(|errno| {
         crate::entry::set_errno(errno);
         ::core::ptr::null()
     })
@@ -344,23 +334,33 @@ mod find_in_given_path_unsafe_oracle {
         Missing(i32),
     }
 
+    /// The oracle behind the safe signature: `None` becomes NULL.
+    fn oracle_safe(
+        progname: &CStr,
+        path: Option<&CStr>,
+        directory: Option<&CStr>,
+        optimize_for_exec: bool,
+    ) -> *const c_char {
+        // SAFETY: every pointer is NULL or a live NUL-terminated C string.
+        unsafe {
+            oracle(
+                progname.as_ptr(),
+                path.map_or(::core::ptr::null(), CStr::as_ptr),
+                directory.map_or(::core::ptr::null(), CStr::as_ptr),
+                optimize_for_exec,
+            )
+        }
+    }
+
     fn observe(
-        f: unsafe fn(*const c_char, *const c_char, *const c_char, bool) -> *const c_char,
+        f: fn(&CStr, Option<&CStr>, Option<&CStr>, bool) -> *const c_char,
         progname: &CStr,
         path: Option<&CStr>,
         directory: Option<&CStr>,
         optimize_for_exec: bool,
     ) -> Outcome {
         crate::entry::set_errno(0);
-        // SAFETY: every pointer is NULL or a live NUL-terminated C string.
-        let r = unsafe {
-            f(
-                progname.as_ptr(),
-                path.map_or(::core::ptr::null(), CStr::as_ptr),
-                directory.map_or(::core::ptr::null(), CStr::as_ptr),
-                optimize_for_exec,
-            )
-        };
+        let r = f(progname, path, directory, optimize_for_exec);
         if r.is_null() {
             return Outcome::Missing(std::io::Error::last_os_error().raw_os_error().unwrap());
         }
@@ -413,7 +413,7 @@ mod find_in_given_path_unsafe_oracle {
                 for dir in dirs {
                     for opt in [false, true] {
                         let safe = observe(find_in_given_path, prog, path, dir, opt);
-                        let old = observe(oracle, prog, path, dir, opt);
+                        let old = observe(oracle_safe, prog, path, dir, opt);
                         assert_eq!(
                             safe, old,
                             "prog={prog:?} path={path:?} dir={dir:?} opt={opt}"

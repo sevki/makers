@@ -1680,6 +1680,18 @@ impl VariableBuffer {
         (::core::ptr::NonNull::new(ptr), len)
     }
 
+    /// Detach the current contents as an owned `Vec`, leaving this buffer
+    /// empty. The safe counterpart of [`Self::take_raw`] for callers that park
+    /// the buffer and later hand it back through [`Self::replace`].
+    pub fn take(&self) -> Vec<u8> {
+        self.0.take()
+    }
+
+    /// Install `contents` as the active buffer and return the previous one.
+    pub fn replace(&self, contents: Vec<u8>) -> Vec<u8> {
+        self.0.replace(contents)
+    }
+
     /// Like [`Self::take_raw`], but for callers whose buffer is guaranteed
     /// (by the `initialize_variable_output`/`install_variable_buffer`
     /// convention) to already be non-empty at this point -- e.g.
