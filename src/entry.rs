@@ -13,7 +13,7 @@ use {
             set_default_suffixes, undefine_default_variables,
         },
         dir::print_dir_data_base,
-        file::{NameSeq, UpdateStatus, VariableSet, VariableSetList, file, us_success},
+        file::{NameSeq, UpdateStatus, VariableSet, VariableSetList, us_success},
         floc::Floc,
         load::unload_all,
         misc::{get_tmpdir, get_tmpfile, make_toui, spin, xstrdup},
@@ -3116,14 +3116,7 @@ pub unsafe fn main_0(
                         .unwrap_or(false);
                     if unloaded {
                         let floc = goal_floc(&ctx, d_2);
-                        if load_file(
-                            &ctx,
-                            floc.as_ref()
-                                .map_or(::core::ptr::null(), |f| f as *const Floc),
-                            ::core::ptr::null_mut::<file>(),
-                            0,
-                        ) == 0
-                        {
+                        if load_file(&ctx, floc.as_ref(), 0) == 0 {
                             let mut nm = goal_name_bytes(&ctx, d_2);
                             nm.push(0);
                             return Err(fatal_err(

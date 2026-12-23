@@ -1517,7 +1517,7 @@ pub unsafe fn eval(
                                     init
                                 };
                                 file.name = name;
-                                r = load_file(ctx, &raw mut (*ebuf).floc, &raw mut file, noerror_0);
+                                r = load_file(ctx, Some(&(*ebuf).floc), noerror_0);
                                 if r == 0 && noerror_0 == 0 {
                                     return Err(fatal_err(
                                         ctx,

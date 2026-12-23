@@ -12,21 +12,10 @@ pub type file = crate::file::File;
 
 /// Report that `load` is unsupported, dying unless `noerror` is set.
 ///
-/// # Safety
-///
-/// `flocp` must be null or point to a valid location record.
-pub unsafe fn load_file(
-    ctx: &crate::execctx::ExecContext,
-    flocp: *const Floc,
-    _file: *mut file,
-    noerror: i32,
-) -> i32 {
+/// Returns 0 (nothing was loaded) when `noerror` is non-zero.
+pub fn load_file(ctx: &crate::execctx::ExecContext, flocp: Option<&Floc>, noerror: i32) -> i32 {
     if noerror == 0 {
-        fatal!(
-            ctx,
-            flocp.as_ref(),
-            "'load' is not supported on this platform"
-        );
+        fatal!(ctx, flocp, "'load' is not supported on this platform");
     }
     0
 }
@@ -57,5 +46,18 @@ mod tests {
     fn unload_all_is_a_safe_noop() {
         // Callable from safe code (no `unsafe`); does nothing.
         unload_all();
+    }
+
+    #[test]
+    fn load_file_with_noerror_reports_nothing_loaded() {
+        // Safe to call; with `noerror` set it returns 0 instead of dying.
+        let ctx = crate::execctx::ExecContext::default();
+        let floc = Floc {
+            filenm: Some(c"Makefile"),
+            lineno: 3,
+            offset: 0,
+        };
+        assert_eq!(load_file(&ctx, Some(&floc), 1), 0);
+        assert_eq!(load_file(&ctx, None, 1), 0);
     }
 }
