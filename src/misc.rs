@@ -499,14 +499,14 @@ pub unsafe fn writebuf(fd: i32, buffer: *const c_void, len: size_t) -> ssize_t {
     }
 }
 
-/// Read up to `len` bytes from `fd` into `buffer`, retrying on EINTR and
-/// short reads. Returns the number of bytes read (stopping early only at
-/// EOF), or -1 on any failure — even after a partial read, like the C loop.
+/// Fill `buf` from `fd`, retrying on EINTR and short reads. Returns the
+/// number of bytes read, which is short of `buf.len()` only at EOF. Any read
+/// error is returned, even after a partial read, as the C loop did.
 /// # Safety
-/// `buffer` must be valid for writes of `len` bytes; `fd` must be open.
-pub unsafe fn readbuf(fd: i32, buffer: *mut c_void, len: size_t) -> ssize_t {
+/// `fd` must be an open descriptor that stays open for the whole call; it is
+/// borrowed, never closed.
+pub unsafe fn readbuf(fd: i32, buf: &mut [u8]) -> std::io::Result<usize> {
     use std::io::Read;
-    let buf = ::core::slice::from_raw_parts_mut(buffer as *mut u8, len);
     // Borrow the fd as a File without taking ownership.
     let mut f =
         ::core::mem::ManuallyDrop::new(<std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd));
@@ -516,10 +516,10 @@ pub unsafe fn readbuf(fd: i32, buffer: *mut c_void, len: size_t) -> ssize_t {
             Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return -1,
+            Err(e) => return Err(e),
         }
     }
-    done as ssize_t
+    Ok(done)
 }
 
 /// Free a chain of `nameseq` structures (the names themselves are cached and
@@ -903,13 +903,76 @@ mod bufio_tests {
             assert_eq!(n, data.len() as isize);
             f.rewind().expect("rewind");
             let mut buf = [0u8; 64];
-            let n = readbuf(f.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len());
-            assert_eq!(n, data.len() as isize, "short count at EOF, not -1");
+            let n = readbuf(f.as_raw_fd(), &mut buf).expect("readbuf");
+            assert_eq!(n, data.len(), "short count at EOF, not an error");
             assert_eq!(&buf[..data.len()], data);
         }
     }
 
-    /// Both return -1 on a descriptor opened the wrong way (EBADF from the
+    /// The pre-cleanup raw-pointer `readbuf`, kept verbatim as a test oracle.
+    unsafe fn readbuf_unsafe_oracle(
+        fd: i32,
+        buffer: *mut ::core::ffi::c_void,
+        len: usize,
+    ) -> isize {
+        use std::io::Read;
+        let buf = ::core::slice::from_raw_parts_mut(buffer as *mut u8, len);
+        // Borrow the fd as a File without taking ownership.
+        let mut f = ::core::mem::ManuallyDrop::new(
+            <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd),
+        );
+        let mut done = 0usize;
+        while done < buf.len() {
+            match f.read(&mut buf[done..]) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return -1,
+            }
+        }
+        done as isize
+    }
+
+    /// The slice-based `readbuf` matches the raw-pointer oracle on full
+    /// reads, short reads at EOF, empty buffers and read errors.
+    #[test]
+    fn readbuf_matches_unsafe_oracle() {
+        use std::io::{Seek, Write};
+        let mut f = tempfile_for_test();
+        let data: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        f.write_all(&data).expect("write");
+        for len in [0usize, 1, 7, 60, 999, 1000, 1001, 4096] {
+            f.rewind().expect("rewind");
+            let mut new_buf = vec![0xAAu8; len];
+            // SAFETY: `f` is open for the whole call.
+            let new = unsafe { readbuf(f.as_raw_fd(), &mut new_buf) };
+            f.rewind().expect("rewind");
+            let mut old_buf = vec![0xAAu8; len];
+            // SAFETY: `old_buf` is valid for `len` writes; `f` is open.
+            let old =
+                unsafe { readbuf_unsafe_oracle(f.as_raw_fd(), old_buf.as_mut_ptr().cast(), len) };
+            let new = new.map_or(-1, |n| isize::try_from(n).expect("fits"));
+            assert_eq!(new, old, "len {len}");
+            assert_eq!(new_buf, old_buf, "len {len}");
+        }
+        let wr = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open wo");
+        let mut buf = [0u8; 4];
+        // SAFETY: `wr` is open; `buf` is valid for 4 writes.
+        let (new, old) = unsafe {
+            (
+                readbuf(wr.as_raw_fd(), &mut buf).is_err(),
+                readbuf_unsafe_oracle(wr.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()),
+            )
+        };
+        assert!(new);
+        assert_eq!(old, -1);
+    }
+
+    /// writebuf returns -1 and readbuf an error on a descriptor opened the
+    /// wrong way (EBADF from the
     /// kernel — the C loops' failure path), without touching valid fds.
     #[test]
     fn writebuf_readbuf_report_failure_as_minus_one() {
@@ -921,10 +984,7 @@ mod bufio_tests {
         let mut buf = [0u8; 4];
         unsafe {
             assert_eq!(writebuf(rd.as_raw_fd(), buf.as_ptr().cast(), buf.len()), -1);
-            assert_eq!(
-                readbuf(wr.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()),
-                -1
-            );
+            assert!(readbuf(wr.as_raw_fd(), &mut buf).is_err());
         }
     }
 

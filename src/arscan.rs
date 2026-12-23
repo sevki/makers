@@ -75,6 +75,28 @@ pub struct ArHdr {
     pub ar_size: [::core::ffi::c_char; 10],
     pub ar_fmag: [::core::ffi::c_char; 2],
 }
+
+impl ArHdr {
+    /// Decode a header from the `AR_HDR_SIZE` bytes it occupies on disk
+    /// (fields laid out back to back, in declaration order).
+    fn from_bytes(raw: &[u8; AR_HDR_SIZE]) -> Self {
+        let mut rest: &[u8] = raw;
+        fn take<const N: usize>(rest: &mut &[u8]) -> [::core::ffi::c_char; N] {
+            let (head, tail) = rest.split_at(N);
+            *rest = tail;
+            ::core::array::from_fn(|i| ::core::ffi::c_char::from_ne_bytes([head[i]]))
+        }
+        ArHdr {
+            ar_name: take(&mut rest),
+            ar_date: take(&mut rest),
+            ar_uid: take(&mut rest),
+            ar_gid: take(&mut rest),
+            ar_mode: take(&mut rest),
+            ar_size: take(&mut rest),
+            ar_fmag: take(&mut rest),
+        }
+    }
+}
 pub const EINTR: i32 = 4;
 pub const INT_MAX: i32 = __INT_MAX__;
 pub const CHAR_BIT: i32 = __CHAR_BIT__;
@@ -155,23 +177,17 @@ pub unsafe fn ar_scan(
     if desc < 0 {
         return -1_i32 as intmax_t;
     }
-    let mut buf: [::core::ffi::c_char; 8] = [0; 8];
-    let nread: i32;
-    nread = readbuf(
-        desc,
-        &raw mut buf as *mut ::core::ffi::c_char as *mut ::core::ffi::c_void,
-        SARMAG as size_t,
-    ) as i32;
-    if !(nread != SARMAG
+    let mut buf = [0u8; 8];
+    let magic_read = readbuf(desc, &mut buf);
+    if !(magic_read.ok() != Some(buf.len())
         || memcmp(
-            &raw mut buf as *mut ::core::ffi::c_char as *const ::core::ffi::c_void,
+            buf.as_ptr().cast(),
             ARMAG.as_ptr() as *const ::core::ffi::c_void,
             SARMAG as size_t,
         ) != 0)
     {
         let mut member_offset: ::core::ffi::c_long = SARMAG as ::core::ffi::c_long;
         loop {
-            let mut nread_0: ssize_t;
             let mut member_header: ArHdr = ArHdr {
                 ar_name: [0; 16],
                 ar_date: [0; 12],
@@ -201,23 +217,22 @@ pub unsafe fn ar_scan(
             if o < 0 as off_t {
                 break;
             }
-            nread_0 = readbuf(
-                desc,
-                &raw mut member_header as *mut ::core::ffi::c_void,
-                AR_HDR_SIZE,
-            );
-            if nread_0 == 0 as ssize_t {
+            let mut raw_header = [0u8; AR_HDR_SIZE];
+            let hdr_read = readbuf(desc, &mut raw_header);
+            if matches!(hdr_read, Ok(0)) {
                 close(desc);
                 return 0 as intmax_t;
             }
-            if nread_0 as usize != AR_HDR_SIZE
-                || memcmp(
-                    &raw mut member_header.ar_fmag
-                        as *mut ::core::ffi::c_char as *const ::core::ffi::c_void,
-                    ARFMAG.as_ptr() as *const ::core::ffi::c_void,
-                    2,
-                ) != 0
-                    && 1 != 0
+            if hdr_read.ok() != Some(AR_HDR_SIZE) {
+                break;
+            }
+            member_header = ArHdr::from_bytes(&raw_header);
+            if memcmp(
+                &raw mut member_header.ar_fmag
+                    as *mut ::core::ffi::c_char as *const ::core::ffi::c_void,
+                ARFMAG.as_ptr() as *const ::core::ffi::c_void,
+                2,
+            ) != 0
             {
                 break;
             }
@@ -274,12 +289,13 @@ pub unsafe fn ar_scan(
                     0,
                     name_len_0.wrapping_add(1) as ::core::ffi::c_ulong as usize,
                 ));
-                name =
-                    alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
-                nread_0 = readbuf(desc, name as *mut ::core::ffi::c_void, name_len_0 as size_t);
-                if nread_0 < 0 as ssize_t || nread_0 as ::core::ffi::c_uint != name_len_0 {
+                let long_name_buf = alloca_allocations.last_mut().unwrap();
+                // Read the name, leaving the final byte as its NUL terminator.
+                let want = long_name_buf.len() - 1;
+                if readbuf(desc, &mut long_name_buf[..want]).ok() != Some(want) {
                     break;
                 }
+                name = long_name_buf.as_mut_ptr().cast::<::core::ffi::c_char>();
                 *name.offset(name_len_0 as isize) = 0;
                 long_name = 1;
             }
@@ -356,12 +372,13 @@ pub unsafe fn ar_scan(
                 alloca_allocations.push(
                     ::std::vec::from_elem(0, (eltsize + 1) as ::core::ffi::c_ulong as usize),
                 );
-                namemap =
-                    alloca_allocations.last_mut().unwrap().as_mut_ptr() as *mut ::core::ffi::c_char;
-                nread_0 = readbuf(desc, namemap as *mut ::core::ffi::c_void, eltsize as size_t);
-                if nread_0 != eltsize as ssize_t {
+                let namemap_buf = alloca_allocations.last_mut().unwrap();
+                // Read `eltsize` bytes, leaving the final byte for the NUL.
+                let want = namemap_buf.len() - 1;
+                if readbuf(desc, &mut namemap_buf[..want]).ok() != Some(want) {
                     break;
                 }
+                namemap = namemap_buf.as_mut_ptr().cast::<::core::ffi::c_char>();
                 namemap_size = eltsize as ::core::ffi::c_uint;
                 limit = namemap.offset(eltsize as isize);
                 clear = namemap;
@@ -464,15 +481,6 @@ pub unsafe fn ar_member_touch(
     );
     let opos: off_t;
     let mut fd: i32;
-    let mut ar_hdr: ArHdr = ArHdr {
-        ar_name: [0; 16],
-        ar_date: [0; 12],
-        ar_uid: [0; 6],
-        ar_gid: [0; 6],
-        ar_mode: [0; 8],
-        ar_size: [0; 10],
-        ar_fmag: [0; 2],
-    };
     let mut o: off_t;
     let mut r: i32;
     let datelen: i32;
@@ -499,8 +507,9 @@ pub unsafe fn ar_member_touch(
         }
     }
     if !(o < 0 as off_t) {
-        r = readbuf(fd, &raw mut ar_hdr as *mut ::core::ffi::c_void, AR_HDR_SIZE) as i32;
-        if !(r as usize != AR_HDR_SIZE) {
+        let mut raw_header = [0u8; AR_HDR_SIZE];
+        if readbuf(fd, &mut raw_header).ok() == Some(AR_HDR_SIZE) {
+            let mut ar_hdr = ArHdr::from_bytes(&raw_header);
             // The member's date is stamped from the archive file's own
             // mtime; a filesystem that reports none leaves the header
             // untouched, as a failed `fstat` did.
@@ -553,6 +562,32 @@ pub unsafe fn ar_member_touch(
 }
 pub const __CHAR_BIT__: i32 = 8;
 pub const __INT_MAX__: i32 = 2147483647_i32;
+
+#[cfg(test)]
+mod ar_hdr_tests {
+    use super::{AR_HDR_SIZE, ArHdr};
+
+    /// `from_bytes` splits the on-disk header into its fields in order,
+    /// matching the `repr(C)` layout the old in-place read relied on.
+    #[test]
+    fn from_bytes_splits_fields_in_layout_order() {
+        let raw: &[u8; AR_HDR_SIZE] =
+            b"name.o/         1700000000  1000  100   100644  1234      `\n";
+        let hdr = ArHdr::from_bytes(raw);
+        let bytes = |f: &[::core::ffi::c_char]| -> Vec<u8> {
+            f.iter()
+                .map(|&c| u8::from_ne_bytes(c.to_ne_bytes()))
+                .collect()
+        };
+        assert_eq!(bytes(&hdr.ar_name), b"name.o/         ");
+        assert_eq!(bytes(&hdr.ar_date), b"1700000000  ");
+        assert_eq!(bytes(&hdr.ar_uid), b"1000  ");
+        assert_eq!(bytes(&hdr.ar_gid), b"100   ");
+        assert_eq!(bytes(&hdr.ar_mode), b"100644  ");
+        assert_eq!(bytes(&hdr.ar_size), b"1234      ");
+        assert_eq!(bytes(&hdr.ar_fmag), b"`\n");
+    }
+}
 
 #[cfg(test)]
 mod ar_name_equal_tests {
