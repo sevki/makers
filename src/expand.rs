@@ -89,21 +89,17 @@ pub const VARIABLE_BUFFER_ZONE: usize = 5;
 /// modules share this single lock so they never race on the buffer.
 #[cfg(test)]
 pub static VARIABLE_BUFFER_TEST_LOCK: ::std::sync::Mutex<()> = ::std::sync::Mutex::new(());
-/// Append `length` bytes from `string` at the cursor `ptr` in
-/// `ctx.variable_buffer`, growing the buffer if needed, NUL-terminate, and
-/// return the cursor just past the copied bytes (at the NUL).
+/// Append `bytes` at the cursor `ptr` in `ctx.variable_buffer`, growing the
+/// buffer if needed, NUL-terminate, and return the cursor just past the
+/// copied bytes (at the NUL).
 ///
-/// # Safety
-///
-/// `ptr` must be a cursor previously returned by this function (or
-/// [`initialize_variable_output`]) into `ctx.variable_buffer`'s current
-/// allocation, and `string` must be valid for reads of `length` bytes and
-/// must not point into `ctx.variable_buffer`.
-pub unsafe fn variable_buffer_output(
+/// `ptr` is only used for its address: it is converted to an offset into the
+/// buffer (panicking if it lies outside the current allocation) and never
+/// dereferenced, so this is safe to call with any cursor.
+pub fn variable_buffer_append(
     ctx: &crate::execctx::ExecContext,
     ptr: *mut ::core::ffi::c_char,
-    string: *const ::core::ffi::c_char,
-    length: size_t,
+    bytes: &[u8],
 ) -> *mut ::core::ffi::c_char {
     let buf = &ctx.variable_buffer;
     let cur_len = buf.length();
@@ -112,16 +108,31 @@ pub unsafe fn variable_buffer_output(
         .checked_sub(buf.ptr().addr())
         .expect("output cursor before the buffer");
     assert!(offset < cur_len, "output cursor past the buffer");
-    let newlen = length + offset;
+    let newlen = bytes.len() + offset;
 
     if newlen + VARIABLE_BUFFER_ZONE + 1 > cur_len {
         buf.ensure_len(newlen + 100);
     }
-    // SAFETY: the caller guarantees `string` is valid for `length` bytes and
-    // does not alias the variable buffer, which the write below mutates.
-    let src = unsafe { ::core::slice::from_raw_parts(string.cast::<u8>(), length) };
-    buf.write_nul_terminated_at(offset, src);
+    buf.write_nul_terminated_at(offset, bytes);
     buf.ptr().wrapping_add(newlen)
+}
+/// Raw-pointer form of [`variable_buffer_append`] for callers that still
+/// hold a `char *` + length pair.
+///
+/// # Safety
+///
+/// `string` must be valid for reads of `length` bytes and must not point
+/// into `ctx.variable_buffer`.
+pub unsafe fn variable_buffer_output(
+    ctx: &crate::execctx::ExecContext,
+    ptr: *mut ::core::ffi::c_char,
+    string: *const ::core::ffi::c_char,
+    length: size_t,
+) -> *mut ::core::ffi::c_char {
+    // SAFETY: the caller guarantees `string` is valid for `length` bytes and
+    // does not alias the variable buffer, which the append mutates.
+    let src = unsafe { ::core::slice::from_raw_parts(string.cast::<u8>(), length) };
+    variable_buffer_append(ctx, ptr, src)
 }
 /// Ensure the buffer is allocated (200 bytes, the former initial `xmalloc`
 /// size) and NUL-terminate it at the start, returning the base pointer.
@@ -1323,6 +1334,38 @@ mod variable_buffer_output_unsafe_oracle {
             let oracle = drive(variable_buffer_output_unsafe_oracle, chunks);
             assert_eq!(safe, oracle, "mismatch for chunks {chunks:?}");
         }
+    }
+
+    /// The safe slice entry point produces the same buffer as the oracle.
+    #[test]
+    fn slice_append_matches_oracle() {
+        let _g = VARIABLE_BUFFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let big = vec![b'q'; 300];
+        let chunks: &[&[u8]] = &[b"one", b"", &big, b"\x00\xfe", b"tail"];
+        let ctx = crate::execctx::ExecContext::default();
+        let mut o = initialize_variable_output(&ctx);
+        let mut offsets = Vec::new();
+        for c in chunks {
+            o = super::variable_buffer_append(&ctx, o, c);
+            offsets.push(o.addr() - ctx.variable_buffer.ptr().addr());
+        }
+        let end = *offsets.last().unwrap_or(&0);
+        let bytes: Vec<u8> = (0..=end)
+            .map(|i| ctx.variable_buffer.byte_at(i).to_ne_bytes()[0])
+            .collect();
+        let safe = (bytes, offsets, ctx.variable_buffer.length());
+        assert_eq!(safe, drive(variable_buffer_output_unsafe_oracle, chunks));
+    }
+
+    /// A cursor outside the buffer is rejected rather than written through.
+    #[test]
+    #[should_panic(expected = "output cursor before the buffer")]
+    fn slice_append_rejects_foreign_cursor() {
+        let ctx = crate::execctx::ExecContext::default();
+        initialize_variable_output(&ctx);
+        super::variable_buffer_append(&ctx, ::core::ptr::null_mut(), b"x");
     }
 }
 
