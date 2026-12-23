@@ -4474,12 +4474,7 @@ unsafe fn decode_env_switches(
     len: size_t,
     origin: variable_origin,
 ) -> Result<(), crate::build_result::BuildError> {
-    let value = expand_variable_buf(
-        ctx,
-        ::core::ptr::null_mut::<::core::ffi::c_char>(),
-        envar,
-        len,
-    )?;
+    let value = expand_variable_buf(ctx, ::core::slice::from_raw_parts(envar.cast::<u8>(), len))?;
     let mut bytes = ::core::ffi::CStr::from_ptr(value).to_bytes();
     while !bytes.is_empty() && stopchar_map()[bytes[0] as usize] & (0x2 | 0x4) != 0 {
         bytes = &bytes[1..];

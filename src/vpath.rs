@@ -145,12 +145,9 @@ unsafe fn vpath_from_variable(
     // `map` rather than `?`: everything downstream of the expansion is in
     // `vpath_chain_from_expansion`, so the `Result` seam #442 introduced does
     // not add a branch to the chain-building logic itself.
-    expand_variable_buf(
-        ctx,
-        null_mut(),
-        name.as_ptr() as *const c_char,
-        (name.len() - 1) as size_t,
-    ).and_then(|p| vpath_chain_from_expansion(ctx, p))
+    // `name` carries its NUL terminator; the variable name is everything before it.
+    expand_variable_buf(ctx, &name[..name.len() - 1])
+        .and_then(|p| vpath_chain_from_expansion(ctx, p))
 }
 
 /// Build a `%`-pattern vpath chain from an already-expanded search path.
