@@ -158,12 +158,28 @@ pub unsafe fn install_variable_buffer(
     }
     initialize_variable_output(ctx);
 }
+/// Park the active variable buffer and start a fresh one, returning the
+/// parked contents for a later [`restore_variable_buffer`].
+pub fn park_variable_buffer(ctx: &crate::execctx::ExecContext) -> Vec<u8> {
+    let saved = ctx.variable_buffer.take();
+    initialize_variable_output(ctx);
+    saved
+}
+/// Reinstate `saved` (a buffer parked with [`park_variable_buffer`]) as the
+/// active variable buffer, dropping whatever was active.
+pub fn restore_variable_buffer(ctx: &crate::execctx::ExecContext, saved: Vec<u8>) {
+    drop(ctx.variable_buffer.replace(saved));
+}
+/// The pre-cleanup raw-pointer `restore_variable_buffer`, kept verbatim as a
+/// differential oracle for the `Vec`-taking version.
+///
 /// # Safety
 ///
 /// `buf`/`len` must be exactly a pair previously produced by
 /// [`crate::execctx::VariableBuffer::take_raw`] (e.g. via
 /// [`install_variable_buffer`]'s out-params).
-pub unsafe fn restore_variable_buffer(
+#[cfg(test)]
+pub unsafe fn restore_variable_buffer_unsafe_oracle(
     ctx: &crate::execctx::ExecContext,
     buf: *mut ::core::ffi::c_char,
     len: size_t,
@@ -279,6 +295,53 @@ mod swap_variable_buffer_oracle {
     fn swap_of_empty_buffer_panics() {
         let ctx = crate::execctx::ExecContext::default();
         swap_variable_buffer(&ctx, Vec::new());
+    }
+
+    fn contents(ctx: &crate::execctx::ExecContext) -> Vec<u8> {
+        (0..ctx.variable_buffer.length())
+            .map(|i| ctx.variable_buffer.byte_at(i).to_ne_bytes()[0])
+            .collect()
+    }
+
+    #[test]
+    fn safe_park_restore_matches_oracle() {
+        use super::{
+            install_variable_buffer, park_variable_buffer, restore_variable_buffer,
+            restore_variable_buffer_unsafe_oracle,
+        };
+        for outer in [None, Some(&b""[..]), Some(&b"outer text"[..])] {
+            for inner in [&b""[..], b"x", &[b'y'; 500][..]] {
+                let seed = |ctx: &crate::execctx::ExecContext| {
+                    if let Some(o) = outer {
+                        fill(ctx, o);
+                    }
+                };
+                let ctx = crate::execctx::ExecContext::default();
+                seed(&ctx);
+                let saved = park_variable_buffer(&ctx);
+                let parked_new = contents(&ctx);
+                fill(&ctx, inner);
+                restore_variable_buffer(&ctx, saved);
+                let new = (parked_new, contents(&ctx));
+
+                let ctx = crate::execctx::ExecContext::default();
+                seed(&ctx);
+                let mut buf: *mut ::core::ffi::c_char = ::core::ptr::null_mut();
+                let mut len = 0;
+                // SAFETY: `buf`/`len` are live locals; the pair goes straight
+                // back through the oracle.
+                unsafe {
+                    install_variable_buffer(&ctx, &raw mut buf, &raw mut len);
+                }
+                let parked_old = contents(&ctx);
+                fill(&ctx, inner);
+                // SAFETY: `buf`/`len` came straight from `install_variable_buffer`.
+                unsafe { restore_variable_buffer_unsafe_oracle(&ctx, buf, len) };
+                let old = (parked_old, contents(&ctx));
+
+                assert_eq!(new, old, "outer {outer:?}, inner len {}", inner.len());
+            }
+        }
     }
 }
 /// Read one byte from the variable expansion buffer at `off`.

@@ -123,7 +123,7 @@ use {
         entry::{db_level, stopchar_map},
         expand::{
             allocated_expand_string_for_file, expand_argument, expand_string_buf,
-            expand_variable_output, install_variable_buffer, restore_variable_buffer,
+            expand_variable_output, park_variable_buffer, restore_variable_buffer,
             variable_buffer_output,
         },
         hash::{hash_find_item, hash_init, hash_insert, hash_load, jhash},
@@ -4185,16 +4185,14 @@ unsafe fn func_eval(
     argv: *mut *mut ::core::ffi::c_char,
     mut _funcname: *const ::core::ffi::c_char,
 ) -> Result<*mut ::core::ffi::c_char, crate::build_result::BuildError> {
-    let mut buf: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut len: size_t = 0;
-    install_variable_buffer(ctx, &raw mut buf, &raw mut len);
+    let saved = park_variable_buffer(ctx);
     // #563 left this bridging through `exit_on_err` because the dispatch ABI
     // could not carry a `Result`; since #442 flipped it, a failed `$(eval …)`
     // propagates instead. The result is still held rather than `?`-ed on the
     // spot so the variable buffer is restored first — the error path must not
     // leave it swapped out (#432 Phase B).
     let evaluated = eval_buffer(ctx, *argv.offset(0_i32 as isize));
-    restore_variable_buffer(ctx, buf, len);
+    restore_variable_buffer(ctx, saved);
     evaluated?;
     Ok(o)
 }

@@ -316,7 +316,7 @@ pub const flag: OptionArgKind = 0;
 use crate::{
     commands::{fatal_error_signal, handling_fatal_signal},
     expand::{
-        expand_string_buf, expand_variable_buf, initialize_variable_output, install_variable_buffer,
+        expand_string_buf, expand_variable_buf, initialize_variable_output, park_variable_buffer,
         restore_variable_buffer, variable_buffer_output,
     },
     file::{
@@ -5003,11 +5003,9 @@ pub unsafe fn define_makeflags(
     let switches = options.switches.borrow();
     let mut cs: *const CommandSwitch;
     let mut v: *mut variable;
-    let mut bufsave: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut lensave: size_t = 0;
     let mut fp: *mut ::core::ffi::c_char;
     let mut c: [::core::ffi::c_char; 3] = [0; 3];
-    install_variable_buffer(ctx, &raw mut bufsave, &raw mut lensave);
+    let mut saved = park_variable_buffer(ctx);
     fp = variable_buffer_output(
         ctx,
         ctx.variable_buffer.ptr(),
@@ -5344,7 +5342,8 @@ pub unsafe fn define_makeflags(
     // `inspect_err` rather than a bare `?`: the tail restores the variable
     // buffer this frame swapped out, and that has to run on the rejection path
     // too or the caller's expansion buffer is left displaced (#561).
-    v = lookup_variable(ctx, r, l).inspect_err(|_| restore_variable_buffer(ctx, bufsave, lensave))?;
+    v = lookup_variable(ctx, r, l)
+        .inspect_err(|_| restore_variable_buffer(ctx, ::core::mem::take(&mut saved)))?;
     if v.as_ref()
         .is_some_and(|vr| !vr.value.is_null() && *vr.value.offset(0) as i32 != 0)
     {
@@ -5382,9 +5381,9 @@ pub unsafe fn define_makeflags(
         1,
         (*ctx.variable_globals.current_variable_set_list.get()).set,
         NILF,
-    ).inspect_err(|_| restore_variable_buffer(ctx, bufsave, lensave))?;
+    ).inspect_err(|_| restore_variable_buffer(ctx, ::core::mem::take(&mut saved)))?;
     (*v).set_special(1 as ::core::ffi::c_uint as ::core::ffi::c_uint);
-    restore_variable_buffer(ctx, bufsave, lensave);
+    restore_variable_buffer(ctx, saved);
     Ok(v)
 }
 /// Decide whether `make` should announce directory changes.
