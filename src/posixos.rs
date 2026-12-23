@@ -1169,7 +1169,7 @@ fn anon_unlinked_tmp() -> std::io::Result<std::fs::File> {
 mod tests {
     use super::*;
     use crate::output::{INTSTR_LENGTH, error};
-    use libc::{O_RDONLY, O_RDWR, sscanf, strncmp};
+    use libc::{O_RDONLY, O_RDWR, perror, sscanf, strncmp};
 
     /// The c2rust `osync_release`, kept verbatim as a differential oracle.
     unsafe fn osync_release_unsafe_oracle(ctx: &crate::execctx::ExecContext) {
