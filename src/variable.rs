@@ -1354,53 +1354,50 @@ pub unsafe fn restore_file_context(
 /// records (the FileNode's `variables` / `pat_variables`). Each entry is
 /// inserted via `define_variable_in_set` and then has its full flag set copied
 /// across so the resulting `variable` is faithful to the idiomatic record.
+///
+/// # Safety
+/// `set` must point at a live, initialised `variable_set` for the call.
 unsafe fn populate_set_from_targets(
     ctx: &crate::execctx::ExecContext,
     set: *mut variable_set,
     targets: &[TargetVariable],
 ) -> Result<(), crate::build_result::BuildError> {
     for tv in targets {
-        let mut name_buf = tv.name.clone();
-        name_buf.push(0);
-        let mut value_buf = tv.value.clone();
-        value_buf.push(0);
-        // For synthetic entries (no recorded source file) keep the floc fully
-        // zeroed, matching the previous null-pointer path where the callee left
-        // `fileinfo` untouched apart from clearing `filenm`.
-        let mut floc_storage = Floc {
-            filenm: None,
-            lineno: 0,
+        let name_buf: Vec<u8> = tv.name.iter().copied().chain([0]).collect();
+        let value_buf: Vec<u8> = tv.value.iter().copied().chain([0]).collect();
+        // A synthetic entry (no recorded source file) gets a fully zeroed
+        // floc; the callee always receives a real `Floc`, never null.
+        let floc = Floc {
+            filenm: tv
+                .defined_in
+                .as_ref()
+                .map(|f| crate::strcache::strcache_intern(ctx, f)),
+            lineno: if tv.defined_in.is_some() {
+                tv.defined_lineno
+            } else {
+                0
+            },
             offset: 0,
         };
-        if let Some(ref f) = tv.defined_in {
-            floc_storage.filenm = Some(crate::strcache::strcache_intern(ctx, f));
-            floc_storage.lineno = tv.defined_lineno;
-        }
-        // Always hand `define_variable_in_set` a pointer to the on-stack
-        // `floc_storage`, never a null pointer. When the target variable has no
-        // recorded source file, `floc_storage.filenm` is already null, so the
-        // resulting `fileinfo` is equivalent to the previous null-pointer path
-        // without ever flowing a null pointer into the callee's deref.
-        let flocp: *const Floc = &raw const floc_storage;
         let v = define_variable_in_set(
             ctx,
-            name_buf.as_ptr() as *const ::core::ffi::c_char,
+            name_buf.as_ptr().cast(),
             tv.name.len() as size_t,
-            value_buf.as_ptr() as *const ::core::ffi::c_char,
-            tv.origin as i32 as variable_origin,
-            tv.recursive as i32,
+            value_buf.as_ptr().cast(),
+            tv.origin as variable_origin,
+            i32::from(tv.recursive),
             set,
-            flocp,
+            &raw const floc,
         )?;
-        if !v.is_null() {
-            (*v).set_flavor(tv.flavor as i32 as variable_flavor);
-            (*v).set_export(tv.export as i32 as variable_export);
-            (*v).set_append(tv.append as ::core::ffi::c_uint);
-            (*v).set_conditional(tv.conditional as ::core::ffi::c_uint);
-            (*v).set_per_target(tv.per_target as ::core::ffi::c_uint);
-            (*v).set_special(tv.special as ::core::ffi::c_uint);
-            (*v).set_exportable(tv.exportable as ::core::ffi::c_uint);
-            (*v).set_private_var(tv.private_var as ::core::ffi::c_uint);
+        if let Some(v) = v.as_mut() {
+            v.set_flavor(tv.flavor as variable_flavor);
+            v.set_export(tv.export as variable_export);
+            v.set_append(u32::from(tv.append));
+            v.set_conditional(u32::from(tv.conditional));
+            v.set_per_target(u32::from(tv.per_target));
+            v.set_special(u32::from(tv.special));
+            v.set_exportable(u32::from(tv.exportable));
+            v.set_private_var(u32::from(tv.private_var));
         }
     }
     Ok(())
@@ -5130,5 +5127,141 @@ mod seed_shell_and_makefiles_tests {
         let ((shell, origin, _), _) = run(Some((c"/bin/zsh", o_file)), seed_shell_and_makefiles);
         assert_eq!(shell, b"/bin/zsh");
         assert_eq!(origin, o_file);
+    }
+}
+
+#[cfg(test)]
+mod populate_set_from_targets_tests {
+    use super::*;
+    use crate::target_var::{VarExport, VarFlavor};
+
+    /// The pre-cleanup c2rust shape of [`populate_set_from_targets`], kept
+    /// verbatim as the differential oracle AGENTS.md requires.
+    unsafe fn populate_set_from_targets_unsafe_oracle(
+        ctx: &crate::execctx::ExecContext,
+        set: *mut variable_set,
+        targets: &[TargetVariable],
+    ) -> Result<(), crate::build_result::BuildError> {
+        for tv in targets {
+            let mut name_buf = tv.name.clone();
+            name_buf.push(0);
+            let mut value_buf = tv.value.clone();
+            value_buf.push(0);
+            let mut floc_storage = Floc {
+                filenm: None,
+                lineno: 0,
+                offset: 0,
+            };
+            if let Some(ref f) = tv.defined_in {
+                floc_storage.filenm = Some(crate::strcache::strcache_intern(ctx, f));
+                floc_storage.lineno = tv.defined_lineno;
+            }
+            let flocp: *const Floc = &raw const floc_storage;
+            let v = define_variable_in_set(
+                ctx,
+                name_buf.as_ptr() as *const ::core::ffi::c_char,
+                tv.name.len() as size_t,
+                value_buf.as_ptr() as *const ::core::ffi::c_char,
+                tv.origin as i32 as variable_origin,
+                tv.recursive as i32,
+                set,
+                flocp,
+            )?;
+            if !v.is_null() {
+                (*v).set_flavor(tv.flavor as i32 as variable_flavor);
+                (*v).set_export(tv.export as i32 as variable_export);
+                (*v).set_append(tv.append as ::core::ffi::c_uint);
+                (*v).set_conditional(tv.conditional as ::core::ffi::c_uint);
+                (*v).set_per_target(tv.per_target as ::core::ffi::c_uint);
+                (*v).set_special(tv.special as ::core::ffi::c_uint);
+                (*v).set_exportable(tv.exportable as ::core::ffi::c_uint);
+                (*v).set_private_var(tv.private_var as ::core::ffi::c_uint);
+            }
+        }
+        Ok(())
+    }
+
+    fn targets() -> Vec<TargetVariable> {
+        vec![
+            TargetVariable {
+                name: b"CFLAGS".to_vec(),
+                value: b"-O2 -g".to_vec(),
+                defined_in: Some(b"Makefile".to_vec()),
+                defined_lineno: 12,
+                flavor: VarFlavor::Simple,
+                origin: VarOrigin::File,
+                export: VarExport::Export,
+                append: true,
+                per_target: true,
+                ..TargetVariable::default()
+            },
+            // Synthetic: no source file, so the stray line number must not
+            // leak into the stored floc.
+            TargetVariable {
+                name: b"SYNTH".to_vec(),
+                value: b"$(CFLAGS)".to_vec(),
+                defined_in: None,
+                defined_lineno: 99,
+                flavor: VarFlavor::Recursive,
+                origin: VarOrigin::Override,
+                export: VarExport::IfSet,
+                recursive: true,
+                conditional: true,
+                special: true,
+                exportable: true,
+                private_var: true,
+                ..TargetVariable::default()
+            },
+            TargetVariable {
+                name: b"EMPTY".to_vec(),
+                origin: VarOrigin::Command,
+                export: VarExport::NoExport,
+                ..TargetVariable::default()
+            },
+            // A later definition of the same name overrides the earlier one.
+            TargetVariable {
+                name: b"CFLAGS".to_vec(),
+                value: b"-O0".to_vec(),
+                defined_in: Some(b"other.mk".to_vec()),
+                defined_lineno: 3,
+                flavor: VarFlavor::Append,
+                origin: VarOrigin::Override,
+                ..TargetVariable::default()
+            },
+        ]
+    }
+
+    type Populate = unsafe fn(
+        &crate::execctx::ExecContext,
+        *mut variable_set,
+        &[TargetVariable],
+    ) -> Result<(), crate::build_result::BuildError>;
+
+    fn run(populate: Populate) -> Vec<TargetVariable> {
+        crate::entry::initialize_stopchar_map();
+        let ctx = crate::execctx::ExecContext::default();
+        // SAFETY: the standard test prelude; the fresh set from
+        // `create_new_variable_set` is live for the populate and snapshot.
+        let mut vars = unsafe {
+            crate::function::hash_init_function_table(&ctx);
+            init_hash_global_variable_set(&ctx);
+            let set = (*create_new_variable_set(&ctx)).set;
+            populate(&ctx, set, &targets()).expect("populate");
+            snapshot_set_to_targets(set)
+        };
+        vars.sort_by(|a, b| a.name.cmp(&b.name));
+        vars
+    }
+
+    #[test]
+    fn matches_unsafe_oracle() {
+        let new = run(populate_set_from_targets);
+        let old = run(populate_set_from_targets_unsafe_oracle);
+        assert_eq!(new, old);
+        assert_eq!(new.len(), 3);
+        let synth = new.iter().find(|v| v.name == b"SYNTH").expect("SYNTH");
+        assert_eq!(synth.defined_in, None);
+        assert_eq!(synth.defined_lineno, 0);
+        assert!(synth.private_var && synth.special && synth.recursive);
     }
 }
